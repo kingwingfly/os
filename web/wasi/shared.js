@@ -23,6 +23,21 @@ export const HOLDERS_MAX = 64;
 const USED = 0, REFS = 1, POS = 2, LOCK = 4, GEN = 5, HOLDERS = 6;
 const SLOT = HOLDERS + HOLDERS_MAX * 2, SLOTS = 512;
 
+// Composite 32-bit lock holder key distinguishing sibling threads `(pid, tid)` within one TGID
+// while preserving exact `pid` compatibility for single-threaded processes and enabling
+// `release(pid)` to recover every lock held by a killed process's threads.
+export function threadLockKey(pid, tid = pid) {
+  const p = pid | 0;
+  const t = (tid == null ? p : tid) | 0;
+  if (t === p || t <= 0) return p;
+  return (0x80000000 | ((p & 0x7fff) << 16) | (t & 0xffff)) | 0;
+}
+
+export function lockKeyPid(key) {
+  const k = key | 0;
+  return k < 0 ? ((k >>> 16) & 0x7fff) : k;
+}
+
 // Wait on `words[at]` while it is `value`, for at most `ms`, where a Worker may; `meanwhile`
 // is called between waits (a signal to heed).
 function waitOn(words, at, value, ms, meanwhile) {
@@ -100,11 +115,17 @@ export class Shares {
   // descriptions it held the last references to ({slot, gen}), for its host to close, and the
   // locks it held, let go.
   release(pid) {
+    const p = pid | 0;
     const closed = [];
     for (let slot = 0; slot < this.slots; slot++) {
       if (Atomics.load(this.words, this.at(slot, USED)) === 0) continue;
-      if (Atomics.compareExchange(this.words, this.at(slot, LOCK), pid, 0) === pid) Atomics.notify(this.words, this.at(slot, LOCK));
-      const at = this.holder(slot, pid, false);
+      const curLock = Atomics.load(this.words, this.at(slot, LOCK));
+      if (curLock !== 0 && lockKeyPid(curLock) === p) {
+        if (Atomics.compareExchange(this.words, this.at(slot, LOCK), curLock, 0) === curLock) {
+          Atomics.notify(this.words, this.at(slot, LOCK));
+        }
+      }
+      const at = this.holder(slot, p, false);
       if (at < 0) continue;
       const count = Atomics.exchange(this.words, at, 0);
       Atomics.store(this.words, at - 1, 0);
@@ -113,6 +134,16 @@ export class Shares {
       if (this.left(slot, Atomics.sub(this.words, this.at(slot, REFS), count) - count) <= 0) closed.push({ slot, gen });
     }
     return closed;
+  }
+  // Release only locks held by one exiting thread `(pid, tid)` without dropping the TGID's fd refs.
+  releaseThread(pid, tid) {
+    const key = threadLockKey(pid, tid);
+    for (let slot = 0; slot < this.slots; slot++) {
+      if (Atomics.load(this.words, this.at(slot, USED)) === 0) continue;
+      if (Atomics.compareExchange(this.words, this.at(slot, LOCK), key, 0) === key) {
+        Atomics.notify(this.words, this.at(slot, LOCK));
+      }
+    }
   }
   // The offset of `slot`, read or set where its lock is held.
   pos(slot) {
@@ -212,9 +243,17 @@ export class Bytes {
     }
   }
   unlock() { Atomics.store(this.words, HOLDER, 0); Atomics.notify(this.words, HOLDER); }
-  // What a killed process `pid` held, let go.
+  // What a killed process `pid` (or any of its sibling threads) held, let go.
   release(pid) {
-    if (Atomics.compareExchange(this.words, HOLDER, pid, 0) === pid) Atomics.notify(this.words, HOLDER);
+    const p = pid | 0;
+    const cur = Atomics.load(this.words, HOLDER);
+    if (cur !== 0 && lockKeyPid(cur) === p) {
+      if (Atomics.compareExchange(this.words, HOLDER, cur, 0) === cur) Atomics.notify(this.words, HOLDER);
+    }
+  }
+  releaseThread(pid, tid) {
+    const key = threadLockKey(pid, tid);
+    if (Atomics.compareExchange(this.words, HOLDER, key, 0) === key) Atomics.notify(this.words, HOLDER);
   }
   // What another process needs to hold them too.
   get transferable() { return this.state; }

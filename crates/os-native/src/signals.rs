@@ -106,7 +106,9 @@ impl NativeCgroupRuntime {
                 && proc.state != abi::ProcState::Zombie
             {
                 let nodes = cgroups.ancestors_sched_nodes(&proc.cgroup);
-                inner.pid_ancestors.insert(pid, nodes);
+                for tid in tbl.live_tids(pid) {
+                    inner.pid_ancestors.insert(tid, nodes.clone());
+                }
             }
         }
     }
@@ -326,6 +328,10 @@ impl SignalControl {
     pub fn wait_timeout(&self, dur: Duration) {
         let g = self.lock.lock().unwrap();
         let _ = self.cv.wait_timeout(g, dur);
+    }
+
+    pub fn mark_killed(&self, sig: u8) {
+        self.kill(sig);
     }
 
     fn kill(&self, sig: u8) {

@@ -4,8 +4,11 @@
 use crate::pipes::PipeHandle;
 use crate::pty::{PtyMasterHandle, PtySlaveHandle, PtyTable};
 use crate::signals::{SignalControl, SignalSnapshot};
+use abi::io_uring::IoUringSqe;
 use abi::socket::PeerCred;
 use abi::{Call, Creds, Errno, Error, Stat, StatFs, Time};
+use os_kernel::futex::FutexTable;
+use os_kernel::io_uring::CompletedRingEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -274,6 +277,79 @@ pub type PreparedSpawn = (
 
 /// `(uid, gid, controlling_tty)` tuple returned by `KernelCmd::GetProcCredAndCtty`.
 pub type ProcCredAndCtty = (u32, u32, Option<u32>);
+
+/// Prepared thread metadata returned by `KernelCmd::SpawnThread`.
+#[derive(Clone)]
+pub struct PreparedThread {
+    pub tgid: u32,
+    pub tid: u32,
+    pub addr_space_id: u64,
+    pub addr_space_gen: u64,
+    pub sig_ctrl: Arc<SignalControl>,
+    pub frozen: bool,
+    pub freeze_gen: u64,
+}
+
+/// Reply returned by `KernelCmd::ThreadExited`.
+#[derive(Clone, Debug)]
+pub struct ThreadExitedReply {
+    pub was_last_thread: bool,
+    pub clear_child_tid: Option<u32>,
+    pub group_exit_code: i32,
+    pub group_exit_signal: Option<u8>,
+}
+
+/// Pre-resolved kernel descriptor target for one `io_uring` SQE.
+#[derive(Clone)]
+pub enum NativeUringTarget {
+    None,
+    Kfd(u32),
+    UnixSock(u64),
+    Pipe(PipeHandle),
+}
+
+/// Snapshotted SQE submission payload transferred from guest linear memory to the Kernel Actor.
+#[derive(Clone)]
+pub struct NativeUringOp {
+    pub sqe: IoUringSqe,
+    pub target: NativeUringTarget,
+    /// Pre-snapshotted write/send payload (bounded by `MAX_RING_RW_BYTES`).
+    pub write_data: Vec<u8>,
+    /// Pre-snapshotted read/recv/readv guest destinations `(guest_ptr, max_len)`.
+    pub read_segments: Vec<(u32, usize)>,
+    /// Parsed `TIMEOUT` duration when `opcode == Timeout`.
+    pub timeout: Option<Duration>,
+}
+
+/// Live ring layout metadata returned by `KernelCmd::UringGetRingMeta`.
+#[derive(Clone, Debug)]
+pub struct NativeUringMeta {
+    pub ring_id: u64,
+    pub addr_space_id: u64,
+    pub addr_space_gen: u64,
+    pub ring_addr: u32,
+    pub ring_bytes: u32,
+    pub sq_entries: u32,
+    pub cq_entries: u32,
+    pub sq_ring_off: u32,
+    pub cq_ring_off: u32,
+    pub sq_head: u32,
+    pub cq_tail: u32,
+    pub fixed_files: Vec<Option<u32>>,
+}
+
+/// Result returned by `KernelCmd::UringEnter`.
+#[derive(Clone, Debug)]
+pub struct NativeUringEnterReply {
+    pub submitted: u32,
+    pub completed: Vec<CompletedRingEntry>,
+    /// `(completed_index, sock_id, sock_type, nonblock)` for successful `IORING_OP_ACCEPT` ops.
+    pub accepted_socks: Vec<(usize, u64, u32, bool)>,
+    pub sq_head: u32,
+    pub cq_tail: u32,
+    pub cq_overflow: u32,
+    pub dropped: u32,
+}
 
 pub enum KernelCmd {
     // ---- VFS Operations ----
@@ -802,6 +878,69 @@ pub enum KernelCmd {
         signal: Option<u8>,
         reply: oneshot::Sender<()>,
     },
+    /// Admit a new worker thread in thread group `tgid` (enforcing `pids.max` per task/thread).
+    SpawnThread {
+        tgid: u32,
+        clear_child_tid: Option<u32>,
+        tls_base: u32,
+        stack_ptr: u32,
+        initial_mask: u32,
+        reply: oneshot::Sender<Result<PreparedThread, Errno>>,
+    },
+    /// Notify the kernel that one worker or leader thread exited.
+    ThreadExited {
+        tgid: u32,
+        tid: u32,
+        code: i32,
+        reply: oneshot::Sender<ThreadExitedReply>,
+    },
+    /// Initiate process-wide `exit_group`: blocks new thread spawns and kills/interrupts siblings.
+    ExitGroup {
+        tgid: u32,
+        caller_tid: u32,
+        code: i32,
+        signal: Option<u8>,
+        reply: oneshot::Sender<Result<Vec<u32>, Errno>>,
+    },
+    /// Send a thread-directed signal (`tgkill(tgid, tid, signal)`).
+    Tgkill {
+        caller_tgid: u32,
+        target_tgid: u32,
+        target_tid: u32,
+        signal: u8,
+        reply: oneshot::Sender<Result<(), Errno>>,
+    },
+    /// Query `(addr_space_id, addr_space_gen)` for process `pid`.
+    GetAddrSpace {
+        pid: u32,
+        reply: oneshot::Sender<Option<(u64, u64)>>,
+    },
+    /// Query live layout & fixed-file bindings for an `anon_inode:[io_uring]` kernel fd.
+    UringGetRingMeta {
+        tgid: u32,
+        ring_kfd: u32,
+        reply: oneshot::Sender<Result<NativeUringMeta, Errno>>,
+    },
+    /// Submit snapshotted `io_uring` SQEs onto the nonblocking `LocalSet` reactor and collect CQEs.
+    UringEnter {
+        tgid: u32,
+        tid: u32,
+        addr_space_gen: u64,
+        ring_kfd: u32,
+        expected_ring_id: u64,
+        expected_sq_head: Option<u32>,
+        guest_cq_head: u32,
+        ops: Vec<NativeUringOp>,
+        min_complete: u32,
+        flags: u32,
+        reply: oneshot::Sender<Result<NativeUringEnterReply, Errno>>,
+    },
+    /// Poll readiness on an `anon_inodefs` descriptor (e.g. `eventfd`, `timerfd`, `io_uring`).
+    AnonPoll {
+        pid: u32,
+        kfd: u32,
+        reply: oneshot::Sender<Result<u32, Errno>>,
+    },
     SetTty {
         pid: u32,
         tty: Option<u32>,
@@ -856,6 +995,7 @@ pub struct KernelClient {
     pub tx: mpsc::UnboundedSender<KernelCmd>,
     pub wake: Arc<WakeBus>,
     pub ptys: Arc<PtyTable>,
+    pub futexes: Arc<FutexTable>,
 }
 
 impl KernelClient {

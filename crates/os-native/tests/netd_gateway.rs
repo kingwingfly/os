@@ -20,7 +20,7 @@ use os_native::pty::PtyTable;
 use os_native::signals::{ProcessSignals, SignalControl};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1140,14 +1140,30 @@ fn nt07_wasix_udp_raw_and_inbound_refusal() {
         tx,
         wake: WakeBus::new(),
         ptys: PtyTable::new(Arc::new(|_, _| {}), Arc::new(|_, _, _| {})),
+        futexes: os_kernel::futex::FutexTable::new(),
     };
+    let sig_ctrl = SignalControl::new();
+    let shared_fds = os_native::proc_runner::SharedGuestFds::new();
+    let shared_group = os_native::proc_runner::SharedThreadGroup::new(
+        10,
+        10,
+        1,
+        shared_fds.clone(),
+        Arc::clone(&sig_ctrl),
+        None,
+    );
     let host = ProcessHost {
         pid: 10,
+        tid: 10,
+        addr_space_id: 10,
+        addr_space_gen: 1,
+        is_worker_thread: false,
         argv: vec!["probe".into()],
         env: vec![],
         umask: 0o022,
-        fds: BTreeMap::new(),
-        signals: ProcessSignals::new(SignalControl::new(), None, false),
+        fds: shared_fds,
+        shared_group,
+        signals: ProcessSignals::new(sig_ctrl, None, false),
         sys_reply: Vec::new(),
         main_mem: None,
         asyncify: Default::default(),
@@ -1465,6 +1481,7 @@ async fn nt07_wasix_tcp_outbound_echo_end_to_end() {
                 tx,
                 wake: wake.clone(),
                 ptys: PtyTable::new(Arc::new(|_, _| {}), Arc::new(|_, _, _| {})),
+                futexes: os_kernel::futex::FutexTable::new(),
             };
             let payload = b"wasix-tcp-e2e-echo-ok!";
             let target_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
@@ -1477,13 +1494,28 @@ async fn nt07_wasix_tcp_outbound_echo_end_to_end() {
                 let mut linker = wasmtime::Linker::new(&runtime.engine);
                 linker.allow_shadowing(true);
                 os_native::wasi_host::register_all(&mut linker).expect("register_all");
+                let sig_ctrl = SignalControl::new();
+                let shared_fds = os_native::proc_runner::SharedGuestFds::new();
+                let shared_group = os_native::proc_runner::SharedThreadGroup::new(
+                    CLIENT_PID,
+                    u64::from(CLIENT_PID),
+                    1,
+                    shared_fds.clone(),
+                    Arc::clone(&sig_ctrl),
+                    None,
+                );
                 let host = ProcessHost {
                     pid: CLIENT_PID,
+                    tid: CLIENT_PID,
+                    addr_space_id: u64::from(CLIENT_PID),
+                    addr_space_gen: 1,
+                    is_worker_thread: false,
                     argv: vec!["wasix-echo".into()],
                     env: vec![],
                     umask: 0o022,
-                    fds: BTreeMap::new(),
-                    signals: ProcessSignals::new(SignalControl::new(), None, false),
+                    fds: shared_fds,
+                    shared_group,
+                    signals: ProcessSignals::new(sig_ctrl, None, false),
                     sys_reply: Vec::new(),
                     main_mem: None,
                     asyncify: Default::default(),

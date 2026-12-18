@@ -97,6 +97,11 @@ pub trait CgroupBridge {
     fn subtree_control(&self, path: &str) -> Result<String> {
         Ok(self.stat_cgroup(path)?.controllers)
     }
+    /// Direct live thread IDs (TIDs) assigned to `path` for `cgroup.threads` rendering.
+    /// Defaults to `direct_pids` for single-threaded bridges.
+    fn direct_threads(&self, path: &str) -> Result<Vec<u32>> {
+        Ok(self.stat_cgroup(path)?.direct_pids)
+    }
     fn list_children(&self, path: &str) -> Result<Vec<String>>;
     fn create_cgroup(&self, cred: &Cred, path: &str) -> Result<()>;
     fn remove_cgroup(&self, cred: &Cred, path: &str) -> Result<()>;
@@ -993,12 +998,24 @@ impl CgroupFs {
                 format!("nr_descendants {nr}\n")
             }
             "cgroup.freeze" => format!("{}\n", if info.requested_freeze { 1 } else { 0 }),
-            "cgroup.procs" | "cgroup.threads" => {
+            "cgroup.procs" => {
                 let mut pids = info.direct_pids.clone();
                 pids.sort_unstable();
                 let mut out = String::new();
                 for pid in pids {
                     out.push_str(&format!("{pid}\n"));
+                }
+                out
+            }
+            "cgroup.threads" => {
+                let mut tids = self
+                    .bridge
+                    .direct_threads(&info.path)
+                    .unwrap_or_else(|_| info.direct_pids.clone());
+                tids.sort_unstable();
+                let mut out = String::new();
+                for tid in tids {
+                    out.push_str(&format!("{tid}\n"));
                 }
                 out
             }

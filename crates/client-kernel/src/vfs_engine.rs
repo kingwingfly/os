@@ -2403,6 +2403,9 @@ pub(crate) struct VfsRuntime {
     next_read_stream: u32,
     pub(crate) lock_waits: HashMap<(u32, u32), Rc<LockCancel>>,
     pub(crate) unix_sock: Rc<RefCell<vfs::unix_sock::UnixSocketTable>>,
+    pub(crate) io_urings: Rc<RefCell<kernel::io_uring::IoUringTable>>,
+    pub(crate) io_uring_fds: Rc<RefCell<HashMap<u64, Rc<vfs::fs::anon_inodes::IoUringFd>>>>,
+    pub(crate) io_uring_accepted: Rc<RefCell<HashMap<(u64, u64), Value>>>,
     pub(crate) pending_sock_cleanup: crate::unix_sock_bridge::PendingSockCleanup,
     pub(crate) uid_names: HashMap<u32, String>,
     pub(crate) gid_names: HashMap<u32, String>,
@@ -3481,6 +3484,14 @@ impl CgroupBridge for BrowserCgroupBridge {
             .subtree_control)
     }
 
+    fn direct_threads(&self, path: &str) -> vfs::Result<Vec<u32>> {
+        self.state
+            .borrow()
+            .table
+            .direct_tids_in_cgroup(path)
+            .map_err(|e| e.errno)
+    }
+
     fn list_children(&self, path: &str) -> vfs::Result<Vec<String>> {
         self.state
             .borrow()
@@ -3776,6 +3787,10 @@ async fn construct_vfs(
         let cg_bridge: Rc<dyn CgroupBridge> = Rc::new(BrowserCgroupBridge::new(Rc::clone(&state)));
         vfs.set_io_hook(Rc::new(BrowserVfsIoHook {
             state: Rc::clone(&state),
+        }));
+        let proc_threads_state = Rc::clone(&state);
+        vfs.set_proc_threads_hook(Rc::new(move |pid: u32| {
+            proc_threads_state.borrow().table.live_tids(pid)
         }));
 
         let sys_provider_mounter = sys_provider.clone();
@@ -4303,6 +4318,9 @@ impl VfsRuntime {
             next_read_stream: 1,
             lock_waits: HashMap::new(),
             unix_sock: Rc::new(RefCell::new(vfs::unix_sock::UnixSocketTable::new())),
+            io_urings: Rc::new(RefCell::new(kernel::io_uring::IoUringTable::new())),
+            io_uring_fds: Rc::new(RefCell::new(HashMap::new())),
+            io_uring_accepted: Rc::new(RefCell::new(HashMap::new())),
             pending_sock_cleanup: crate::unix_sock_bridge::PendingSockCleanup::default(),
             uid_names: default_uid_names(),
             gid_names: default_gid_names(),
@@ -5245,6 +5263,16 @@ impl Kernel {
         self.close_process_server_fds(pid).await;
         let (vfs, cloud_mount, waits, unix_sock) = {
             let mut rt = self.vfs_rt.borrow_mut();
+            let _ = rt.io_urings.borrow_mut().close_for_tgid(pid);
+            {
+                let urings = rt.io_urings.borrow();
+                rt.io_uring_fds
+                    .borrow_mut()
+                    .retain(|id, _| urings.get(*id).is_some());
+                rt.io_uring_accepted
+                    .borrow_mut()
+                    .retain(|(rid, _), _| urings.get(*rid).is_some());
+            }
             rt.gui_pinned_fds
                 .borrow_mut()
                 .retain(|_, p| p.owner_pid != pid);
@@ -8649,6 +8677,16 @@ impl Kernel {
         self.close_process_server_fds(pid).await;
         let (vfs, cloud_mount, waits, unix_sock) = {
             let mut rt = self.vfs_rt.borrow_mut();
+            let _ = rt.io_urings.borrow_mut().close_for_tgid(pid);
+            {
+                let urings = rt.io_urings.borrow();
+                rt.io_uring_fds
+                    .borrow_mut()
+                    .retain(|id, _| urings.get(*id).is_some());
+                rt.io_uring_accepted
+                    .borrow_mut()
+                    .retain(|(rid, _), _| urings.get(*rid).is_some());
+            }
             rt.gui_pinned_fds
                 .borrow_mut()
                 .retain(|_, p| p.owner_pid != pid);
@@ -16567,6 +16605,9 @@ impl Kernel {
         }
         if abi::tpm_ctl::is_tpm_ctl_ioctl(request) {
             return Box::pin(self.tpm_ctl_ioctl(vfs, pid, raw_fd, request, arg)).await;
+        }
+        if abi::io_uring::is_io_uring_ioctl(request) {
+            return Box::pin(self.io_uring_ioctl(vfs, pid, raw_fd, request, arg)).await;
         }
         if matches!(
             request,

@@ -54,8 +54,9 @@ pub use context::{FsContext, PathAnchor, SharedFdTable, SharedFsContext};
 pub use fdtable::{FD_MAX, Fd, FdTable};
 pub use file::{File, FileRef, MountNsFile, ReleaseQueue};
 pub use fs::anon_inodes::{
-    AnonInodeFile, AnonInodeOps, EpollEntry, EpollFd, EventFd, PidFd, QueuedSignal,
-    SIGNALFD_SIGINFO_SIZE, SignalFd, TimerFd,
+    AnonInodeFile, AnonInodeOps, EpollEntry, EpollFd, EventFd, IoUringFd, POLLERR, POLLHUP, POLLIN,
+    POLLNVAL, POLLOUT, POLLPRI, POLLRDHUP, PidFd, QueuedSignal, SIGNALFD_SIGINFO_SIZE, SignalFd,
+    TimerFd,
 };
 pub use fs::cgroupfs::{
     CgroupBridge, CgroupCpuStat, CgroupDirInfo, CgroupFs, CgroupIoDeviceStat, CgroupMemoryEvents,

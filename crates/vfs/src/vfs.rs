@@ -7,7 +7,9 @@ use crate::mount::{
     FsType, MountAttachment, MountBacking, MountEntry, MountFlags, MountId, MountPin, MountSlot,
     NamespaceId,
 };
-use crate::fs::anon_inodes::{AnonInodeFile, EpollFd, EventFd, PidFd, SignalFd, TimerFd};
+use crate::fs::anon_inodes::{
+    AnonInodeFile, EpollFd, EventFd, IoUringFd, PidFd, SignalFd, TimerFd,
+};
 use crate::fs::pipefs::PipeChannel;
 use crate::fs::sockfs::SocketTransport;
 use crate::fs::KernMounts;
@@ -312,6 +314,7 @@ pub struct ResolvedExec {
 
 pub type ProcSnapshotHook = Rc<dyn Fn(u32) -> Option<ProcMetaSnapshot>>;
 pub type ProcListHook = Rc<dyn Fn() -> Vec<u32>>;
+pub type ProcThreadsHook = Rc<dyn Fn(u32) -> Vec<u32>>;
 pub type UptimeHook = Rc<dyn Fn() -> u64>;
 pub type CmdlineHook = Rc<dyn Fn() -> String>;
 
@@ -402,6 +405,7 @@ struct VfsInner {
     processes: RefCell<BTreeMap<u32, ProcessCtx>>,
     proc_snapshot: RefCell<Option<ProcSnapshotHook>>,
     proc_list: RefCell<Option<ProcListHook>>,
+    proc_threads: RefCell<Option<ProcThreadsHook>>,
     uptime_clock: RefCell<Option<UptimeHook>>,
     cmdline: RefCell<Option<CmdlineHook>>,
     io_hook: RefCell<Option<Rc<dyn VfsIoHook>>>,
@@ -503,6 +507,16 @@ impl ProcBridge for VfsInner {
             .borrow()
             .as_ref()
             .map_or(0, |clock| clock())
+    }
+
+    fn thread_ids(&self, pid: u32) -> Vec<u32> {
+        if let Some(hook) = self.proc_threads.borrow().as_ref() {
+            let tids = hook(pid);
+            if !tids.is_empty() {
+                return tids;
+            }
+        }
+        vec![pid]
     }
 
     fn cmdline(&self) -> String {
@@ -660,6 +674,7 @@ impl Vfs {
                 processes: RefCell::new(processes),
                 proc_snapshot: RefCell::new(None),
                 proc_list: RefCell::new(None),
+                proc_threads: RefCell::new(None),
                 uptime_clock: RefCell::new(None),
                 cmdline: RefCell::new(None),
                 io_hook: RefCell::new(None),
@@ -995,6 +1010,24 @@ impl Vfs {
         Ok((fd, pfd))
     }
 
+    /// Create an `anon_inodefs`-backed Linux `io_uring` descriptor (`anon_inode:[io_uring]`).
+    pub fn io_uring_fd(
+        &self,
+        pid: u32,
+        ring_id: u64,
+        on_close: Option<Rc<dyn Fn(u64)>>,
+    ) -> Result<(Fd, Rc<IoUringFd>)> {
+        let ufd = IoUringFd::new(ring_id, on_close);
+        let fd = self.alloc_anon_inode_fd(
+            pid,
+            Rc::clone(&ufd).into_file(),
+            Access::ReadWrite,
+            true,
+            false,
+        )?;
+        Ok((fd, ufd))
+    }
+
     pub fn proc_bridge(&self) -> Weak<dyn ProcBridge> {
         let rc: Rc<dyn ProcBridge> = self.inner.clone();
         Rc::downgrade(&rc)
@@ -1010,6 +1043,11 @@ impl Vfs {
     /// enumerates live and zombie processes 100% locally.
     pub fn set_proc_list_hook(&self, hook: ProcListHook) {
         *self.inner.proc_list.borrow_mut() = Some(hook);
+    }
+
+    /// Install a dynamic thread-list hook (`tgid -> live TIDs`) for `/proc/<pid>/task` and `Threads:`.
+    pub fn set_proc_threads_hook(&self, hook: ProcThreadsHook) {
+        *self.inner.proc_threads.borrow_mut() = Some(hook);
     }
 
     /// Install an instance uptime clock (seconds since boot) for local `/proc/uptime` rendering.

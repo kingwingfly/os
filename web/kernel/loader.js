@@ -422,6 +422,7 @@ function validateImports(imports) {
   let memory = false;
   for (const entry of imports) {
     if (entry.kind === 'function' && NAMESPACES.has(entry.module)) continue;
+    if (entry.kind === 'function' && entry.module === 'wasi' && entry.name === 'thread-spawn') continue;
     if (entry.kind === 'memory' && entry.module === MEMORY.module && entry.name === MEMORY.name) {
       if (memory) fail(`duplicate import ${entry.module}.${entry.name}`);
       memory = true;
@@ -438,6 +439,7 @@ function validateTransformedImports(imports) {
   let memory = false;
   for (const entry of imports) {
     if (entry.kind === 'function' && NAMESPACES.has(entry.module)) continue;
+    if (entry.kind === 'function' && entry.module === 'wasi' && entry.name === 'thread-spawn') continue;
     if (entry.kind === 'function' && entry.module === 'os_runtime' && RUNTIME_IMPORTS.has(entry.name)) continue;
     if (entry.kind === 'memory' && entry.module === MEMORY.module && entry.name === MEMORY.name) {
       if (memory) fail(`duplicate import ${entry.module}.${entry.name}`);

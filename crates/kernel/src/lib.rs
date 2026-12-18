@@ -7,17 +7,21 @@
 //! is SQLite in its Durable Object; tests use `MemStore`.
 pub mod accounts;
 pub mod cgroup_accounting;
+pub mod futex;
 pub mod homed;
 pub mod init;
+pub mod io_uring;
 pub mod lifecycle;
 pub mod local_cgroups;
 pub mod login;
 mod namei;
 pub mod proc_table;
+pub mod reactor;
 pub mod registry;
 pub mod resource;
 pub mod scheduler;
 pub mod startup;
+pub mod task_table;
 pub mod watch;
 mod xattr;
 

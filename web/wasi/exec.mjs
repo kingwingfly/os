@@ -22,6 +22,9 @@ import { Pty, TtyState, IOCTL, LF, IF } from '../kernel/pty.js';
 import { PtyDevices } from '../kernel/ptmx.js';
 import { Bytes, Shares } from './shared.js';
 const kernelCall = (type, args) => globalThis.kernelRequest(type, args);
+// Global cap on browser thread Workers across all processes to prevent Worker OOM loops.
+const MAX_BROWSER_THREADS = 32;
+let activeThreadWorkers = 0;
 import { load, loadLocalBytes } from '../kernel/loader.js';
 import { STRERROR } from '../http.mjs';
 import { requireExecutionSupport } from '../kernel/capabilities.js';
@@ -1126,7 +1129,7 @@ export async function exec(stages, options = {}) {
     }
     const channel = isolated ? new SharedArrayBuffer(8 + CHANNEL) : null;
     const ids = new Int32Array(isolated ? new SharedArrayBuffer(12) : new ArrayBuffer(12));
-    const process = { worker, uid: (membership ?? memberships.get(pid)).uid, received: new Map(), pid, ppid, token, files, control, signalWaiters: new Set(), stopped: false, ended: false, forked, exited, membershipVersion: 0,
+    const process = { worker, threads: new Map(), uid: (membership ?? memberships.get(pid)).uid, received: new Map(), pid, ppid, token, files, control, signalWaiters: new Set(), stopped: false, ended: false, forked, exited, membershipVersion: 0,
       get pgid() { return Atomics.load(ids, 0); }, get sid() { return Atomics.load(ids, 1); },
       get ctty() { return Atomics.load(ids, 2); }, set ctty(value) { Atomics.store(ids, 2, value); },
       membership(row) {
@@ -1164,6 +1167,12 @@ export async function exec(stages, options = {}) {
       const hangup = terminal && ((ownsTerminal && !processes.includes(process)) ||
         (processes.includes(process) && processes.length === stages.length && processes.every(stage => stage.ended))) ? releaseTerminal(false) : Promise.resolve();
       worker.terminate();
+      for (const [tid, tw] of process.threads) {
+        try { tw.worker.terminate(); } catch {}
+        activeThreadWorkers = Math.max(0, activeThreadWorkers - 1);
+        files?.shares.releaseThread(pid, tid);
+      }
+      process.threads.clear();
       changed();
       // Recover any abandoned guest-Worker ring mutexes across ALL SockArena slots (streams AND
       // arena-pipes) without disturbing active host-side transactions tagged with `HOST_LOCK_BIT`.
@@ -1193,12 +1202,25 @@ export async function exec(stages, options = {}) {
       if (status != null || killing != null) return;
       process.ending = true;
       if (!control || signal === SIG.KILL) {
+        for (const tw of process.threads.values()) {
+          if (tw.control && tw.control.length > WORD_WAKE_SEQ) {
+            Atomics.or(tw.control, WORD_EXEC_FLAGS, EXEC_KILLED);
+            Atomics.add(tw.control, WORD_WAKE_SEQ, 1);
+            Atomics.notify(tw.control, WORD_WAKE_SEQ);
+          }
+        }
         if (control && control.length > WORD_WAKE_SEQ) {
           Atomics.or(control, WORD_EXEC_FLAGS, EXEC_KILLED);
           Atomics.add(control, WORD_WAKE_SEQ, 1);
           Atomics.notify(control, WORD_WAKE_SEQ);
         }
         return end(killedBy(signal), true);
+      }
+      for (const tw of process.threads.values()) {
+        if (tw.control) {
+          Atomics.store(tw.control, 0, KILLED | signal);
+          Atomics.notify(tw.control, 0);
+        }
       }
       Atomics.store(control, 0, KILLED | signal);
       Atomics.notify(control, 0);
@@ -1210,6 +1232,9 @@ export async function exec(stages, options = {}) {
       switch (args.op) {
         case 'gui_poll': return { ready: globalThis.kernel.gui_poll(pid, args.kfd, !!args.writing) };
         case 'tun_poll': return globalThis.kernel.tun_poll(pid, args.kfd, !!args.writing);
+        case 'anon_poll': return { mask: await kernelCall('anon_poll', { pid, kfd: args.kfd }) };
+        case 'uring_ring_meta': return await kernelCall('uring_ring_meta', { pid, ringKfd: args.ringKfd });
+        case 'uring_enter': return await kernelCall('uring_enter', { pid, ringKfd: args.ringKfd, req: args.req });
         case 'openat': return await kernelCall('proc_openat', { pid, dirfd: args.dirfd, path: args.path, oflags: args.oflags, mode: args.mode, cloexec: !!args.cloexec });
         case 'statat': return await kernelCall('proc_statat', { pid, dirfd: args.dirfd, path: args.path, follow: args.follow !== false });
         case 'accessat': await kernelCall('proc_accessat', { pid, dirfd: args.dirfd, path: args.path, amode: args.amode, follow: args.follow !== false }); return {};
@@ -1333,6 +1358,114 @@ export async function exec(stages, options = {}) {
         else if (type === 'tty') reply = await ttyRequest(process, args);
         else if (type === 'pty') reply = await ptyRequest(process, args);
         else if (type === 'sock') reply = await sockRequest(process, args);
+        else if (type === 'addr_space') reply = await kernelCall('addr_space', { pid });
+        else if (type === 'thread_spawn') {
+          if (!isolated || typeof SharedArrayBuffer !== 'function' || !(args?.wasmMemory?.buffer instanceof SharedArrayBuffer)) {
+            throw { errno: 'EOPNOTSUPP' };
+          }
+          if (process.ended || process.ending || activeThreadWorkers >= MAX_BROWSER_THREADS) {
+            throw { errno: 'EAGAIN' };
+          }
+          const spawned = await kernelCall('thread_spawn', {
+            tgid: pid,
+            clearChildTid: args.clearChildTid ?? null,
+            initialMask: args.initialMask ?? 0,
+          });
+          const tid = spawned.tid;
+          const tControl = new Int32Array(new SharedArrayBuffer(CONTROL_WORDS * 4));
+          if (control && control.length > WORD_WAKE_SEQ) {
+            const flags = Atomics.load(control, WORD_EXEC_FLAGS);
+            if (flags & EXEC_FREEZE_REQ) {
+              Atomics.store(tControl, WORD_SCHED_GEN, Atomics.load(control, WORD_SCHED_GEN));
+              Atomics.or(tControl, WORD_EXEC_FLAGS, EXEC_FREEZE_REQ);
+            }
+          }
+          const tChannel = new SharedArrayBuffer(8 + CHANNEL);
+          const tWorker = new Worker(workerScript, { name: `wasi-thread-${pid}-${tid}` });
+          activeThreadWorkers++;
+          const tw = { tid, worker: tWorker, control: tControl, channel: tChannel };
+          process.threads.set(tid, tw);
+          const cleanupThread = async () => {
+            if (!process.threads.delete(tid)) return;
+            activeThreadWorkers = Math.max(0, activeThreadWorkers - 1);
+            try { tWorker.terminate(); } catch {}
+            files?.shares.releaseThread(pid, tid);
+            await kernelCall('thread_exit', { tgid: pid, tid }).catch(() => {});
+          };
+          tWorker.onmessage = ({ data }) => {
+            if (data.host) void answer({ ...data.host, replyBuffer: tChannel });
+            else if (data.cgroupFreezeAck) {
+              void kernelCall('ack_freeze', {
+                pid: tid,
+                freeze_gen: Number(data.cgroupFreezeAck.gen ?? 0),
+                parked: !!data.cgroupFreezeAck.parked,
+              }).catch(() => {});
+            } else if (data.threadExit) {
+              void cleanupThread();
+            } else if (data.exitGroup) {
+              void cleanupThread().finally(() => end({ code: data.exitGroup.code ?? 0, signal: data.exitGroup.signal ?? undefined }));
+            } else if (data.write) {
+              const text = decoders[data.write.fd]?.decode(new Uint8Array(data.write.data), { stream: true }) ?? '';
+              if (text) void publish(data.write.fd, text, data.write.tty);
+            }
+          };
+          tWorker.onerror = event => {
+            onOutput(2, `${argv[0]}[tid=${tid}]: ${event.message}\n`);
+            void cleanupThread().finally(() => end(killedBy(SIG.ABRT), true));
+          };
+          tWorker.postMessage({
+            mode: 'thread',
+            pid,
+            tid,
+            ppid,
+            startArg: args.startArg | 0,
+            module: process.image.module,
+            wasmMemory: args.wasmMemory,
+            argv,
+            env: args.env ?? [],
+            umask,
+            sudo,
+            proc: token,
+            control: tControl.buffer,
+            channel: tChannel,
+            vfsBinary: true,
+            membership: ids.buffer,
+            shares: files?.shares.buffer,
+            sockArena,
+            sockNotify: sockNotify?.buffer,
+            fdsState: args.fdsState ?? null,
+            addrSpaceId: spawned.addr_space_id,
+            addrSpaceGen: spawned.addr_space_gen,
+          });
+          reply = { tid, addr_space_id: spawned.addr_space_id, addr_space_gen: spawned.addr_space_gen };
+        }
+        else if (type === 'thread_exit') {
+          reply = await kernelCall('thread_exit', { tgid: pid, tid: args.tid });
+        }
+        else if (type === 'exit_group') {
+          reply = await kernelCall('exit_group', {
+            tgid: pid,
+            callerTid: args.callerTid ?? pid,
+            code: args.code ?? 0,
+            signal: args.signal ?? null,
+          });
+          end({ code: args.code ?? 0, signal: args.signal ?? undefined });
+        }
+        else if (type === 'tgkill') {
+          reply = await kernelCall('tgkill', {
+            callerTgid: pid,
+            targetTgid: args.targetTgid ?? pid,
+            targetTid: args.targetTid ?? pid,
+            signal: args.signal ?? 0,
+          });
+          const targetTw = process.threads.get(args.targetTid);
+          if (targetTw?.control && valid(args.signal)) {
+            Atomics.or(targetTw.control, 1, bit(args.signal));
+            Atomics.notify(targetTw.control, 0);
+          } else if (args.targetTid === pid) {
+            signal(args.signal);
+          }
+        }
         else reply = { errno: 'ENOSYS' };
       } catch (error) {
         reply = { errno: error.errno ?? 'EIO' };
@@ -1661,24 +1794,36 @@ export async function exec(stages, options = {}) {
       }
     };
     const setFreeze = (frozen, freezeGen = 0) => {
-      if (!control || control.length <= WORD_WAKE_SEQ) return;
-      Atomics.store(control, WORD_SCHED_GEN, freezeGen | 0);
-      if (frozen) Atomics.or(control, WORD_EXEC_FLAGS, EXEC_FREEZE_REQ);
-      else Atomics.and(control, WORD_EXEC_FLAGS, ~EXEC_FREEZE_REQ);
-      Atomics.add(control, WORD_WAKE_SEQ, 1);
-      Atomics.notify(control, WORD_WAKE_SEQ);
+      const apply = ctl => {
+        if (!ctl || ctl.length <= WORD_WAKE_SEQ) return;
+        Atomics.store(ctl, WORD_SCHED_GEN, freezeGen | 0);
+        if (frozen) Atomics.or(ctl, WORD_EXEC_FLAGS, EXEC_FREEZE_REQ);
+        else Atomics.and(ctl, WORD_EXEC_FLAGS, ~EXEC_FREEZE_REQ);
+        Atomics.add(ctl, WORD_WAKE_SEQ, 1);
+        Atomics.notify(ctl, WORD_WAKE_SEQ);
+      };
+      apply(control);
+      for (const tw of process.threads.values()) apply(tw.control);
     };
     const setThrottle = throttled => {
-      if (!control || control.length <= WORD_WAKE_SEQ) return;
-      if (throttled) Atomics.or(control, WORD_EXEC_FLAGS, EXEC_THROTTLED);
-      else Atomics.and(control, WORD_EXEC_FLAGS, ~EXEC_THROTTLED);
-      Atomics.add(control, WORD_WAKE_SEQ, 1);
-      Atomics.notify(control, WORD_WAKE_SEQ);
+      const apply = ctl => {
+        if (!ctl || ctl.length <= WORD_WAKE_SEQ) return;
+        if (throttled) Atomics.or(ctl, WORD_EXEC_FLAGS, EXEC_THROTTLED);
+        else Atomics.and(ctl, WORD_EXEC_FLAGS, ~EXEC_THROTTLED);
+        Atomics.add(ctl, WORD_WAKE_SEQ, 1);
+        Atomics.notify(ctl, WORD_WAKE_SEQ);
+      };
+      apply(control);
+      for (const tw of process.threads.values()) apply(tw.control);
     };
     const notifySched = () => {
-      if (!control || control.length <= WORD_WAKE_SEQ) return;
-      Atomics.add(control, WORD_WAKE_SEQ, 1);
-      Atomics.notify(control, WORD_WAKE_SEQ);
+      const apply = ctl => {
+        if (!ctl || ctl.length <= WORD_WAKE_SEQ) return;
+        Atomics.add(ctl, WORD_WAKE_SEQ, 1);
+        Atomics.notify(ctl, WORD_WAKE_SEQ);
+      };
+      apply(control);
+      for (const tw of process.threads.values()) apply(tw.control);
     };
     Object.assign(process, { kill, signal, setFreeze, setThrottle, notifySched });
     hosted.set(pid, process);

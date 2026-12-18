@@ -591,6 +591,7 @@ pub struct KernelActor {
     pub wake: Arc<WakeBus>,
     pub ptys: Arc<PtyTable>,
     pub clock: Rc<dyn Fn() -> Timespec>,
+    pub concurrency: crate::io_uring_actor::NativeConcurrencyRuntime,
     pub closed: bool,
 }
 
@@ -933,15 +934,30 @@ pub(crate) fn apply_native_cgroup_effects(
             .map(|(_, c)| Arc::clone(c))
     };
     for ft in &batch.freeze_transitions {
-        if let Some(ctrl) = lookup_ctrl(ft.pid) {
-            ctrl.set_freeze(ft.frozen, ft.freeze_gen);
-            should_wake = true;
+        let tids = proc_table.borrow().live_tids(ft.pid);
+        let targets: Vec<u32> = if tids.is_empty() { vec![ft.pid] } else { tids };
+        for tid in targets {
+            if let Some(ctrl) = lookup_ctrl(tid) {
+                ctrl.set_freeze(ft.frozen, ft.freeze_gen);
+                should_wake = true;
+            }
         }
     }
     for d in &batch.signals {
-        if let Some(ctrl) = lookup_ctrl(d.pid) {
-            ctrl.deliver(d.signal);
-            should_wake = true;
+        let tids = if d.signal == abi::SIGKILL
+            || d.signal == abi::SIGSTOP
+            || d.signal == abi::SIGCONT
+        {
+            let t = proc_table.borrow().live_tids(d.pid);
+            if t.is_empty() { vec![d.pid] } else { t }
+        } else {
+            vec![d.pid]
+        };
+        for tid in tids {
+            if let Some(ctrl) = lookup_ctrl(tid) {
+                ctrl.deliver(d.signal);
+                should_wake = true;
+            }
         }
     }
     if batch.scheduler_dirty {
@@ -960,8 +976,8 @@ pub(crate) fn apply_native_cgroup_effects(
 
 #[derive(Default)]
 pub struct NativeIoPaceControl {
-    pub skip_once: Cell<bool>,
-    pub defer_sleep: Cell<bool>,
+    pub skip_once_pid: Cell<Option<u32>>,
+    pub defer_sleep: Rc<Cell<bool>>,
     pub deferred_sleep_ms: Cell<u64>,
 }
 
@@ -980,7 +996,11 @@ impl VfsIoHook for NativeVfsIoHook {
         bytes: u64,
         nonblock: bool,
     ) -> vfs::BoxFuture<'a, ()> {
-        if self.pace.skip_once.replace(false) || bytes == 0 {
+        if self.pace.skip_once_pid.get() == Some(pid) {
+            self.pace.skip_once_pid.set(None);
+            return Box::pin(async { Ok(()) });
+        }
+        if bytes == 0 {
             return Box::pin(async { Ok(()) });
         }
         let dir = if is_write {
@@ -1109,6 +1129,13 @@ impl CgroupBridge for NativeCgroupBridge {
             .cgroup_snapshot(path)
             .map_err(|e| e.errno)?
             .subtree_control)
+    }
+
+    fn direct_threads(&self, path: &str) -> vfs::Result<Vec<u32>> {
+        self.proc_table
+            .borrow()
+            .direct_tids_in_cgroup(path)
+            .map_err(|e| e.errno)
     }
 
     fn list_children(&self, path: &str) -> vfs::Result<Vec<String>> {
@@ -5158,6 +5185,12 @@ impl KernelActor {
                     .map(|tbl| tbl.all_pids())
                     .unwrap_or_default()
             }));
+            let pt_t = Rc::clone(&proc_table);
+            vfs.set_proc_threads_hook(Rc::new(move |pid| {
+                pt_t.try_borrow()
+                    .map(|tbl| tbl.live_tids(pid))
+                    .unwrap_or_else(|_| vec![pid])
+            }));
             let pt3 = Rc::clone(&proc_table);
             let clk = Rc::clone(&clock);
             vfs.set_uptime_hook(Rc::new(move || {
@@ -5992,6 +6025,7 @@ impl KernelActor {
             wake,
             ptys,
             clock,
+            concurrency: crate::io_uring_actor::NativeConcurrencyRuntime::new(),
             closed: false,
         };
         if let Some(policy) = initial_locked_policy {
@@ -6060,9 +6094,36 @@ impl KernelActor {
         let mut any = false;
         let map = self.sig_ctrls.borrow();
         for d in deliveries {
-            if let Some(ctrl) = map.get(&d.pid) {
-                ctrl.deliver(d.signal);
-                any = true;
+            let tids = if d.signal == abi::SIGKILL
+                || d.signal == abi::SIGSTOP
+                || d.signal == abi::SIGCONT
+            {
+                let t = self.proc_table.borrow().live_tids(d.pid);
+                if t.is_empty() { vec![d.pid] } else { t }
+            } else {
+                // Route ordinary process-directed signals to the first live thread that does NOT
+                // currently mask `d.signal` (falling back to leader `d.pid` if all threads mask it).
+                let live = self.proc_table.borrow().live_tids(d.pid);
+                let sig_bit = crate::signals::bit(d.signal);
+                let chosen = live
+                    .iter()
+                    .copied()
+                    .find(|tid| {
+                        map.get(tid).is_some_and(|ctrl| {
+                            (ctrl.mask.load(std::sync::atomic::Ordering::SeqCst) & sig_bit) == 0
+                        })
+                    })
+                    .unwrap_or(d.pid);
+                vec![chosen]
+            };
+            for tid in tids {
+                if let Some(ctrl) = map.get(&tid) {
+                    ctrl.deliver(d.signal);
+                    any = true;
+                }
+                if d.signal == abi::SIGKILL {
+                    self.concurrency.futexes.interrupt_tid(tid);
+                }
             }
         }
         drop(map);
@@ -6072,6 +6133,22 @@ impl KernelActor {
     }
 
     fn apply_cgroup_effects(&self, batch: CgroupEffectBatch) {
+        for ft in &batch.freeze_transitions {
+            if ft.frozen {
+                let tids = self.proc_table.borrow().live_tids(ft.pid);
+                for tid in tids {
+                    self.concurrency.futexes.interrupt_tid(tid);
+                }
+            }
+        }
+        for d in &batch.signals {
+            if d.signal == abi::SIGKILL {
+                let tids = self.proc_table.borrow().live_tids(d.pid);
+                for tid in tids {
+                    self.concurrency.futexes.interrupt_tid(tid);
+                }
+            }
+        }
         apply_native_cgroup_effects(
             &self.proc_table,
             &self.sig_ctrls,
@@ -6235,6 +6312,13 @@ impl KernelActor {
                 let picker = self.check_gui_pick_delivery(pid, sock_id, kfd)?;
                 let consumed_pick = picker.is_some();
                 let file = self.vfs.get_file(pid, kfd)?;
+                if file
+                    .anon_inode_file()
+                    .and_then(|a| a.ops.as_ref())
+                    .is_some_and(|ops| !ops.allow_scm_rights())
+                {
+                    return Err(Errno::EPERM);
+                }
                 let acc = file.access();
                 Ok((
                     InFlightFd::VfsFile {
@@ -6388,19 +6472,29 @@ impl KernelActor {
                 cmd = rx.recv() => {
                     match cmd {
                         Some(KernelCmd::Shutdown { reply }) => {
+                            self.concurrency.abort_all_bg_tasks();
                             self.overlay.shutdown_all();
-                            for ctrl in self.sig_ctrls.borrow().values() {
+                            for (&tid, ctrl) in self.sig_ctrls.borrow().iter() {
                                 ctrl.deliver(abi::SIGKILL);
+                                self.concurrency.futexes.interrupt_tid(tid);
                             }
                             self.wake.notify();
                             return Some(reply);
                         }
                         Some(other) => {
-                            self.handle_cmd(other).await;
+                            self.dispatch_cmd(other).await;
                             let _ = self.drain_detached_dm_cowfs_to_close().await;
                             self.overlay.drain_pending(&self.tun_reg);
+                            crate::io_uring_actor::drive_pending_sock_uring(
+                                &self.vfs,
+                                &mut self.socks,
+                                &self.proc_table,
+                                &self.concurrency,
+                                &self.wake,
+                            );
                         }
                         None => {
+                            self.concurrency.abort_all_bg_tasks();
                             self.overlay.shutdown_all();
                             return None;
                         }
@@ -8224,33 +8318,31 @@ impl KernelActor {
                 cloexec,
                 reply,
             } => {
-                self.gui_caller.set(Some(pid));
-                let res = async {
-                    let kfd = self
-                        .vfs
-                        .openat(pid, Self::anchor_to_start(anchor), &path, flags, mode)
-                        .await?;
-                    if cloexec {
-                        let _ = self
-                            .vfs
-                            .process_fds(pid)?
-                            .borrow_mut()
-                            .set_cloexec(kfd, true);
-                    }
-                    let stat = self.vfs.fstat(pid, kfd).await?;
-                    let is_dir = stat.is_dir();
-                    let path_only = (flags & abi::O_PATH) != 0;
-                    let device = stat.rdev.clone();
-                    Ok(OpenFileReply {
-                        kfd,
-                        is_dir,
-                        path_only,
-                        device,
-                        stat,
-                    })
-                }
+                let vfs = self.vfs.clone();
+                let res = crate::io_uring_actor::WithCellValue::new(
+                    Rc::clone(&self.gui_caller),
+                    Some(pid),
+                    async move {
+                        let kfd = vfs
+                            .openat(pid, Self::anchor_to_start(anchor), &path, flags, mode)
+                            .await?;
+                        if cloexec {
+                            let _ = vfs.process_fds(pid)?.borrow_mut().set_cloexec(kfd, true);
+                        }
+                        let stat = vfs.fstat(pid, kfd).await?;
+                        let is_dir = stat.is_dir();
+                        let path_only = (flags & abi::O_PATH) != 0;
+                        let device = stat.rdev.clone();
+                        Ok(OpenFileReply {
+                            kfd,
+                            is_dir,
+                            path_only,
+                            device,
+                            stat,
+                        })
+                    },
+                )
                 .await;
-                self.gui_caller.set(None);
                 let _ = reply.send(res);
             }
             KernelCmd::CloseKfd { pid, kfd, reply } => {
@@ -8346,22 +8438,32 @@ impl KernelActor {
                 already_paced,
                 reply,
             } => {
-                self.gui_caller.set(Some(pid));
-                if already_paced {
-                    self.io_pace.skip_once.set(true);
-                }
-                let capped = len.min(4 * 1024 * 1024);
-                let mut buf = vec![0u8; capped];
-                let res = match offset {
-                    Some(off) => self.vfs.pread(pid, kfd, &mut buf, off).await,
-                    None => self.vfs.read(pid, kfd, &mut buf).await,
-                }
-                .map(|n| {
-                    buf.truncate(n);
-                    buf
-                });
-                self.io_pace.skip_once.set(false);
-                self.gui_caller.set(None);
+                let vfs = self.vfs.clone();
+                let pace = Rc::clone(&self.io_pace);
+                let res = crate::io_uring_actor::WithCellValue::new(
+                    Rc::clone(&self.gui_caller),
+                    Some(pid),
+                    async move {
+                        if already_paced {
+                            pace.skip_once_pid.set(Some(pid));
+                        }
+                        let capped = len.min(4 * 1024 * 1024);
+                        let mut buf = vec![0u8; capped];
+                        let out = match offset {
+                            Some(off) => vfs.pread(pid, kfd, &mut buf, off).await,
+                            None => vfs.read(pid, kfd, &mut buf).await,
+                        }
+                        .map(|n| {
+                            buf.truncate(n);
+                            buf
+                        });
+                        if pace.skip_once_pid.get() == Some(pid) {
+                            pace.skip_once_pid.set(None);
+                        }
+                        out
+                    },
+                )
+                .await;
                 let _ = reply.send(res);
             }
             KernelCmd::WriteKfd {
@@ -8372,16 +8474,26 @@ impl KernelActor {
                 already_paced,
                 reply,
             } => {
-                self.gui_caller.set(Some(pid));
-                if already_paced {
-                    self.io_pace.skip_once.set(true);
-                }
-                let res = match offset {
-                    Some(off) => self.vfs.pwrite(pid, kfd, &data, off).await,
-                    None => self.vfs.write(pid, kfd, &data).await,
-                };
-                self.io_pace.skip_once.set(false);
-                self.gui_caller.set(None);
+                let vfs = self.vfs.clone();
+                let pace = Rc::clone(&self.io_pace);
+                let res = crate::io_uring_actor::WithCellValue::new(
+                    Rc::clone(&self.gui_caller),
+                    Some(pid),
+                    async move {
+                        if already_paced {
+                            pace.skip_once_pid.set(Some(pid));
+                        }
+                        let out = match offset {
+                            Some(off) => vfs.pwrite(pid, kfd, &data, off).await,
+                            None => vfs.write(pid, kfd, &data).await,
+                        };
+                        if pace.skip_once_pid.get() == Some(pid) {
+                            pace.skip_once_pid.set(None);
+                        }
+                        out
+                    },
+                )
+                .await;
                 let _ = reply.send(res);
             }
             KernelCmd::SeekKfd {
@@ -9334,10 +9446,13 @@ impl KernelActor {
                 guest_fds,
                 reply,
             } => {
-                self.io_pace.defer_sleep.set(true);
                 self.io_pace.deferred_sleep_ms.set(0);
-                let results = self.eval_batch(pid, umask, calls, &guest_fds).await;
-                self.io_pace.defer_sleep.set(false);
+                let results = crate::io_uring_actor::WithCellValue::new(
+                    Rc::clone(&self.io_pace.defer_sleep),
+                    true,
+                    self.eval_batch(pid, umask, calls, &guest_fds),
+                )
+                .await;
                 let deferred_io_sleep_ms = self.io_pace.deferred_sleep_ms.replace(0);
                 let _ = reply.send((results, deferred_io_sleep_ms));
             }
@@ -9414,16 +9529,17 @@ impl KernelActor {
                 let _ = reply.send(res);
             }
             KernelCmd::KillPgrp { pgrp, signal } => {
-                if pgrp != 0
-                    && let Ok(deliveries) = self.proc_table.borrow_mut().kill(
+                if pgrp != 0 {
+                    let kill_res = self.proc_table.borrow_mut().kill(
                         &Identity::root(),
                         None,
                         Target::Group(pgrp),
                         signal,
                         now_secs(),
-                    )
-                {
-                    self.deliver_signals(deliveries);
+                    );
+                    if let Ok(deliveries) = kill_res {
+                        self.deliver_signals(deliveries);
+                    }
                 }
             }
             KernelCmd::ReportStopped { pid, signal } => {
@@ -9585,6 +9701,278 @@ impl KernelActor {
             } => {
                 self.handle_process_exit(pid, code, signal).await;
                 let _ = reply.send(());
+            }
+            KernelCmd::SpawnThread {
+                tgid,
+                clear_child_tid,
+                tls_base,
+                stack_ptr,
+                initial_mask,
+                reply,
+            } => {
+                let spawned = {
+                    self.proc_table
+                        .borrow_mut()
+                        .spawn_thread(
+                            HOST_LABEL,
+                            tgid,
+                            clear_child_tid,
+                            tls_base,
+                            stack_ptr,
+                            initial_mask,
+                        )
+                        .map_err(|e| e.errno)
+                };
+                let res = spawned.map(|info| {
+                    let ctrl = SignalControl::new();
+                    ctrl.bind_cgroup_runtime(Arc::clone(&self.cgroup_rt));
+                    if info.frozen {
+                        ctrl.set_freeze(true, info.freeze_gen);
+                    }
+                    self.sig_ctrls
+                        .borrow_mut()
+                        .insert(info.tid, Arc::clone(&ctrl));
+                    {
+                        let tbl = self.proc_table.borrow();
+                        self.cgroup_rt.sync_from_table(&tbl);
+                    }
+                    crate::kernel_rpc::PreparedThread {
+                        tgid: info.tgid,
+                        tid: info.tid,
+                        addr_space_id: info.addr_space_id,
+                        addr_space_gen: info.addr_space_gen,
+                        sig_ctrl: ctrl,
+                        frozen: info.frozen,
+                        freeze_gen: info.freeze_gen,
+                    }
+                });
+                let _ = reply.send(res);
+            }
+            KernelCmd::ThreadExited {
+                tgid,
+                tid,
+                code,
+                reply,
+            } => {
+                self.sig_ctrls.borrow_mut().remove(&tid);
+                self.cgroup_rt.remove_pid(tid);
+                self.concurrency.futexes.interrupt_tid(tid);
+                let out = self
+                    .proc_table
+                    .borrow_mut()
+                    .thread_exit(HOST_LABEL, tid, code, now_secs());
+                let resp = match out {
+                    Ok(dispatch) => {
+                        if let Some(proc_exit) = dispatch.process_exit {
+                            self.deliver_signals(proc_exit.signals);
+                        }
+                        crate::kernel_rpc::ThreadExitedReply {
+                            was_last_thread: dispatch.thread.was_last_thread,
+                            clear_child_tid: dispatch.thread.clear_child_tid,
+                            group_exit_code: dispatch.thread.group_exit_code,
+                            group_exit_signal: dispatch.thread.group_exit_signal,
+                        }
+                    }
+                    Err(_) => crate::kernel_rpc::ThreadExitedReply {
+                        was_last_thread: tid == tgid,
+                        clear_child_tid: None,
+                        group_exit_code: code,
+                        group_exit_signal: None,
+                    },
+                };
+                self.wake.notify();
+                let _ = reply.send(resp);
+            }
+            KernelCmd::ExitGroup {
+                tgid,
+                caller_tid,
+                code,
+                signal,
+                reply,
+            } => {
+                let res = self
+                    .proc_table
+                    .borrow_mut()
+                    .exit_group(HOST_LABEL, tgid, Some(caller_tid), code, signal)
+                    .map_err(|e| e.errno);
+                match res {
+                    Ok(out) => {
+                        self.concurrency
+                            .futexes
+                            .interrupt_addr_space(out.addr_space_id, out.addr_space_gen);
+                        let _ = self.concurrency.io_urings.borrow_mut().close_for_tgid(tgid);
+                        let _ = self.concurrency.reactor.borrow_mut().cancel_for_tgid(tgid);
+                        {
+                            let map = self.sig_ctrls.borrow();
+                            for &sib in &out.sibling_tids {
+                                if let Some(ctrl) = map.get(&sib) {
+                                    ctrl.deliver(abi::SIGKILL);
+                                }
+                            }
+                        }
+                        self.wake.notify();
+                        let _ = reply.send(Ok(out.sibling_tids));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            KernelCmd::Tgkill {
+                caller_tgid,
+                target_tgid,
+                target_tid,
+                signal,
+                reply,
+            } => {
+                let res = match self.identity_for(caller_tgid) {
+                    Ok(cred) => {
+                        let fatal = signal == abi::SIGKILL;
+                        let tgkill_res = self.proc_table.borrow_mut().tgkill(
+                            &cred,
+                            target_tgid,
+                            target_tid,
+                            signal,
+                            fatal,
+                        );
+                        match tgkill_res {
+                            Ok(os_kernel::task_table::SignalRoute::FatalGroup {
+                                tids,
+                                signal: s,
+                                ..
+                            }) => {
+                                let map = self.sig_ctrls.borrow();
+                                for tid in tids {
+                                    if let Some(ctrl) = map.get(&tid) {
+                                        ctrl.deliver(s);
+                                    }
+                                    self.concurrency.futexes.interrupt_tid(tid);
+                                }
+                                self.wake.notify();
+                                Ok(())
+                            }
+                            Ok(os_kernel::task_table::SignalRoute::DeliveredToTid {
+                                tid,
+                                signal: s,
+                                ..
+                            }) => {
+                                if let Some(ctrl) = self.sig_ctrls.borrow().get(&tid) {
+                                    ctrl.deliver(s);
+                                }
+                                self.concurrency.futexes.interrupt_tid(tid);
+                                self.wake.notify();
+                                Ok(())
+                            }
+                            Ok(os_kernel::task_table::SignalRoute::QueuedOnGroup { .. }) => Ok(()),
+                            Err(e) => Err(e.errno),
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                let _ = reply.send(res);
+            }
+            KernelCmd::GetAddrSpace { pid, reply } => {
+                let pair = self.proc_table.borrow().addr_space(pid);
+                let _ = reply.send(pair);
+            }
+            KernelCmd::UringGetRingMeta {
+                tgid,
+                ring_kfd,
+                reply,
+            } => {
+                let res = crate::io_uring_actor::query_ring_meta(
+                    &self.vfs,
+                    &self.proc_table,
+                    &self.concurrency,
+                    tgid,
+                    ring_kfd,
+                );
+                let _ = reply.send(res);
+            }
+            KernelCmd::UringEnter {
+                tgid,
+                tid: _,
+                addr_space_gen,
+                ring_kfd,
+                expected_ring_id,
+                expected_sq_head,
+                guest_cq_head,
+                ops,
+                min_complete,
+                flags,
+                reply,
+            } => {
+                let cred = match self.peer_cred_for(tgid) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                };
+                if (flags & !abi::io_uring::IORING_ENTER_VALID_FLAGS) != 0 {
+                    let _ = reply.send(Err(Errno::EINVAL));
+                    return;
+                }
+                match crate::io_uring_actor::admit_uring_batch_with_socks(
+                    &self.vfs,
+                    &mut self.socks,
+                    &self.proc_table,
+                    &self.concurrency,
+                    &self.wake,
+                    tgid,
+                    addr_space_gen,
+                    ring_kfd,
+                    expected_ring_id,
+                    expected_sq_head,
+                    guest_cq_head,
+                    ops,
+                    cred,
+                ) {
+                    Ok((ring_id, submitted)) => {
+                        let want_wait = (flags & abi::io_uring::IORING_ENTER_GETEVENTS) != 0
+                            || min_complete > 0;
+                        let pt = Rc::clone(&self.proc_table);
+                        let conc = self.concurrency.clone_handle();
+                        let wake = Arc::clone(&self.wake);
+                        let h = tokio::task::spawn_local(async move {
+                            // Yield once so immediate LocalSet ops (file reads/writes/fsync) run before draining.
+                            tokio::task::yield_now().await;
+                            if want_wait {
+                                crate::io_uring_actor::wait_for_ring_cqes(
+                                    &pt,
+                                    &conc,
+                                    tgid,
+                                    addr_space_gen,
+                                    ring_id,
+                                    min_complete,
+                                )
+                                .await;
+                            }
+                            let res = crate::io_uring_actor::collect_uring_enter_reply(
+                                &pt,
+                                &conc,
+                                &wake,
+                                tgid,
+                                addr_space_gen,
+                                ring_id,
+                                submitted,
+                            );
+                            let _ = reply.send(res);
+                        });
+                        self.concurrency.track_bg_task(h);
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            KernelCmd::AnonPoll { pid, kfd, reply } => {
+                let res = self.vfs.get_file(pid, kfd).and_then(|file| {
+                    let anon = file.anon_inode_file().ok_or(Errno::EINVAL)?;
+                    let ops = anon.ops.as_ref().ok_or(Errno::EINVAL)?;
+                    Ok(ops.poll_events())
+                });
+                let _ = reply.send(res);
             }
             KernelCmd::SetTty {
                 pid,
@@ -9798,31 +10186,14 @@ impl KernelActor {
         env: Vec<String>,
         search: bool,
     ) -> Result<LoadedImage, Errno> {
+        // Validate multi-thread exec restriction BEFORE mutating any VFS/CLOEXEC state (`#6`).
+        if self.proc_table.borrow().live_tids(pid).len() > 1 {
+            return Err(Errno::EAGAIN);
+        }
         let loaded = self.load_executable(pid, file, argv, env, search).await?;
-        let _ = self.vfs.exec_preserve(pid).await;
-        // `exec` NEVER grants `export_impersonate`; only PID 1 pivoting into Stage 2 `/usr/bin/init`
-        // acquires verified `init` status.
-        self.exportd_pids.remove(&pid);
-        self.init_pids.remove(&pid);
-        self.kubelet_pids.remove(&pid);
-        self.netd_pids.remove(&pid);
-        self.verified_gui_images.remove(&pid);
-        self.gui_unit_images.remove(&pid);
-        if let Some(img) =
-            verified_gui_service(&loaded.resolved_path, &loaded.raw_sha384, &self.trusted_gui_digests)
-        {
-            self.verified_gui_images.insert(pid, img);
-        }
-        if pid == 1
-            && loaded.resolved_path == "/usr/bin/init"
-            && self
-                .init_sha384
-                .as_deref()
-                .is_some_and(|h| h == loaded.raw_sha384)
-        {
-            self.init_pids.insert(1);
-        }
         let cwd = self.vfs.getcwd(pid).await.ok();
+        // Commit `proc_table.reexec` BEFORE closing CLOEXEC descriptors so any fallible error
+        // leaves the running process completely untouched.
         let _ = self
             .proc_table
             .borrow_mut()
@@ -9848,6 +10219,29 @@ impl KernelActor {
                 now_secs(),
             )
             .map_err(|e| e.errno)?;
+        let _ = self.vfs.exec_preserve(pid).await;
+        // `exec` NEVER grants `export_impersonate`; only PID 1 pivoting into Stage 2 `/usr/bin/init`
+        // acquires verified `init` status.
+        self.exportd_pids.remove(&pid);
+        self.init_pids.remove(&pid);
+        self.kubelet_pids.remove(&pid);
+        self.netd_pids.remove(&pid);
+        self.verified_gui_images.remove(&pid);
+        self.gui_unit_images.remove(&pid);
+        if let Some(img) =
+            verified_gui_service(&loaded.resolved_path, &loaded.raw_sha384, &self.trusted_gui_digests)
+        {
+            self.verified_gui_images.insert(pid, img);
+        }
+        if pid == 1
+            && loaded.resolved_path == "/usr/bin/init"
+            && self
+                .init_sha384
+                .as_deref()
+                .is_some_and(|h| h == loaded.raw_sha384)
+        {
+            self.init_pids.insert(1);
+        }
         // Once PID 1 pivots into Stage 2 `/usr/bin/init`, ensure `/run/mount/host.sock` is bound.
         // `/run/kubelet/host.sock` is bound LAZILY only when verified `/usr/bin/kubelet` runs!
         if pid == 1 {
@@ -10822,8 +11216,25 @@ impl KernelActor {
                     boot_menu: false,
                 });
         }
-        self.sig_ctrls.borrow_mut().remove(&pid);
+        let live_tids = self.proc_table.borrow().live_tids(pid);
+        let addr_space = self.proc_table.borrow().addr_space(pid);
+        self.concurrency
+            .on_process_exit(pid, addr_space, &self.wake);
+        {
+            let mut map = self.sig_ctrls.borrow_mut();
+            map.remove(&pid);
+            for tid in &live_tids {
+                if let Some(ctrl) = map.remove(tid) {
+                    ctrl.deliver(abi::SIGKILL);
+                }
+            }
+        }
         self.cgroup_rt.remove_pid(pid);
+        for tid in &live_tids {
+            if *tid != pid {
+                self.cgroup_rt.remove_pid(*tid);
+            }
+        }
         self.exportd_pids.remove(&pid);
         self.init_pids.remove(&pid);
         self.kubelet_pids.remove(&pid);
@@ -10842,11 +11253,11 @@ impl KernelActor {
             }
         }
         let _ = self.vfs.exit_process(pid).await;
-        if let Ok(report) =
-            self.proc_table
-                .borrow_mut()
-                .exit(HOST_LABEL, pid, code, signal, now_secs())
-        {
+        let exit_res = self
+            .proc_table
+            .borrow_mut()
+            .exit(HOST_LABEL, pid, code, signal, now_secs());
+        if let Ok(report) = exit_res {
             self.deliver_signals(report.signals);
         }
         self.wake.notify();
@@ -11344,9 +11755,13 @@ impl KernelActor {
                 mode,
             } => match Self::anchor_from_dirfd(dirfd, guest_fds, opened_kfds) {
                 Ok(anchor) => {
-                    self.gui_caller.set(Some(pid));
-                    let res = self.vfs.openat(pid, anchor, &path, flags, mode).await;
-                    self.gui_caller.set(None);
+                    let vfs = self.vfs.clone();
+                    let res = crate::io_uring_actor::WithCellValue::new(
+                        Rc::clone(&self.gui_caller),
+                        Some(pid),
+                        async move { vfs.openat(pid, anchor, &path, flags, mode).await },
+                    )
+                    .await;
                     match res {
                         Ok(kfd) => {
                             opened_kfds.insert(idx, kfd);
@@ -11540,12 +11955,13 @@ impl KernelActor {
             Call::Open {
                 path, flags, mode, ..
             } => {
-                self.gui_caller.set(Some(pid));
-                let res = self
-                    .vfs
-                    .openat(pid, StartAnchor::Root, &path, flags, mode)
-                    .await;
-                self.gui_caller.set(None);
+                let vfs = self.vfs.clone();
+                let res = crate::io_uring_actor::WithCellValue::new(
+                    Rc::clone(&self.gui_caller),
+                    Some(pid),
+                    async move { vfs.openat(pid, StartAnchor::Root, &path, flags, mode).await },
+                )
+                .await;
                 match res {
                     Ok(kfd) => {
                         opened_kfds.insert(idx, kfd);
@@ -12272,13 +12688,14 @@ impl KernelActor {
                     Err(e) => return ret_err(e),
                 };
                 let sig = signal.unwrap_or(abi::SIGTERM);
-                match self.proc_table.borrow_mut().kill(
+                let kill_res = self.proc_table.borrow_mut().kill(
                     &cred,
                     Some(pid),
                     Target::of(&target),
                     sig,
                     now_secs(),
-                ) {
+                );
+                match kill_res {
                     Ok(deliveries) => {
                         self.deliver_signals(deliveries);
                         ret_ok(Value::Null)
@@ -12543,6 +12960,28 @@ impl KernelActor {
                 .tpm_ctl
                 .handle_ioctl(&self.vfs, pid, kfd, request, arg)
                 .await
+            {
+                Ok(v) => ret_ok(v),
+                Err(e) => ret_err(e),
+            };
+        }
+
+        // Check `/dev/io-uring` & `anon_inode:[io_uring]` ioctls (`URING_IOC_*`, Phase 2 Priority 3).
+        if abi::io_uring::is_io_uring_ioctl(request)
+            || stat.rdev.as_deref() == Some(abi::io_uring::IO_URING_RDEV)
+        {
+            return match crate::io_uring_actor::handle_io_uring_ioctl(
+                &self.vfs,
+                &self.proc_table,
+                &self.concurrency,
+                &self.wake,
+                pid,
+                kfd,
+                request,
+                arg,
+                guest_fds,
+            )
+            .await
             {
                 Ok(v) => ret_ok(v),
                 Err(e) => ret_err(e),
@@ -15135,6 +15574,222 @@ impl KernelActor {
         }
     }
 
+    /// Nonblocking command dispatcher: spawns potentially blocking async VFS operations onto the
+    /// single-threaded `tokio::LocalSet` (bounded by `MAX_INFLIGHT_ACTOR_TASKS`) with poll-scoped
+    /// caller context (`WithCellValue`) so blocked I/O never stalls `Kill`, `AckFreeze`, `ExitGroup`,
+    /// `ThreadExited`, `Shutdown`, or independent peers.
+    pub(crate) async fn dispatch_cmd(&mut self, cmd: KernelCmd) {
+        if let Some(remaining) = self.try_dispatch_concurrent(cmd) {
+            self.handle_cmd(remaining).await;
+        }
+    }
+
+    fn try_dispatch_concurrent(&mut self, cmd: KernelCmd) -> Option<KernelCmd> {
+        if !self.concurrency.can_spawn_bg() {
+            return Some(cmd);
+        }
+        let vfs = self.vfs.clone();
+        let gui_caller = Rc::clone(&self.gui_caller);
+        let io_pace = Rc::clone(&self.io_pace);
+        let in_flight = Rc::clone(&self.concurrency.in_flight_io);
+
+        match cmd {
+            KernelCmd::OpenAt {
+                pid,
+                anchor,
+                path,
+                flags,
+                mode,
+                cloexec,
+                reply,
+            } => {
+                let h = tokio::task::spawn_local(async move {
+                    let _guard = crate::io_uring_actor::InFlightIoGuard::enter(in_flight);
+                    let res = crate::io_uring_actor::WithCellValue::new(
+                        gui_caller,
+                        Some(pid),
+                        async move {
+                            let kfd = vfs
+                                .openat(pid, Self::anchor_to_start(anchor), &path, flags, mode)
+                                .await?;
+                            if cloexec {
+                                let _ = vfs.process_fds(pid)?.borrow_mut().set_cloexec(kfd, true);
+                            }
+                            let stat = vfs.fstat(pid, kfd).await?;
+                            let is_dir = stat.is_dir();
+                            let path_only = (flags & abi::O_PATH) != 0;
+                            let device = stat.rdev.clone();
+                            Ok(OpenFileReply {
+                                kfd,
+                                is_dir,
+                                path_only,
+                                device,
+                                stat,
+                            })
+                        },
+                    )
+                    .await;
+                    let _ = reply.send(res);
+                });
+                self.concurrency.track_bg_task(h);
+                None
+            }
+            KernelCmd::ReadKfd {
+                pid,
+                kfd,
+                offset,
+                len,
+                already_paced,
+                reply,
+            } => {
+                let h = tokio::task::spawn_local(async move {
+                    let _guard = crate::io_uring_actor::InFlightIoGuard::enter(in_flight);
+                    let res = crate::io_uring_actor::WithCellValue::new(
+                        gui_caller,
+                        Some(pid),
+                        async move {
+                            if already_paced {
+                                io_pace.skip_once_pid.set(Some(pid));
+                            }
+                            let capped = len.min(4 * 1024 * 1024);
+                            let mut buf = vec![0u8; capped];
+                            let out = match offset {
+                                Some(off) => vfs.pread(pid, kfd, &mut buf, off).await,
+                                None => vfs.read(pid, kfd, &mut buf).await,
+                            }
+                            .map(|n| {
+                                buf.truncate(n);
+                                buf
+                            });
+                            if io_pace.skip_once_pid.get() == Some(pid) {
+                                io_pace.skip_once_pid.set(None);
+                            }
+                            out
+                        },
+                    )
+                    .await;
+                    let _ = reply.send(res);
+                });
+                self.concurrency.track_bg_task(h);
+                None
+            }
+            KernelCmd::WriteKfd {
+                pid,
+                kfd,
+                offset,
+                data,
+                already_paced,
+                reply,
+            } => {
+                let h = tokio::task::spawn_local(async move {
+                    let _guard = crate::io_uring_actor::InFlightIoGuard::enter(in_flight);
+                    let res = crate::io_uring_actor::WithCellValue::new(
+                        gui_caller,
+                        Some(pid),
+                        async move {
+                            if already_paced {
+                                io_pace.skip_once_pid.set(Some(pid));
+                            }
+                            let out = match offset {
+                                Some(off) => vfs.pwrite(pid, kfd, &data, off).await,
+                                None => vfs.write(pid, kfd, &data).await,
+                            };
+                            if io_pace.skip_once_pid.get() == Some(pid) {
+                                io_pace.skip_once_pid.set(None);
+                            }
+                            out
+                        },
+                    )
+                    .await;
+                    let _ = reply.send(res);
+                });
+                self.concurrency.track_bg_task(h);
+                None
+            }
+            KernelCmd::FsyncKfd {
+                pid,
+                kfd,
+                data_only,
+                reply,
+            } => {
+                let h = tokio::task::spawn_local(async move {
+                    let _guard = crate::io_uring_actor::InFlightIoGuard::enter(in_flight);
+                    let res = if data_only {
+                        vfs.fdatasync(pid, kfd).await
+                    } else {
+                        vfs.fsync(pid, kfd).await
+                    };
+                    let _ = reply.send(res);
+                });
+                self.concurrency.track_bg_task(h);
+                None
+            }
+            KernelCmd::FtruncateKfd {
+                pid,
+                kfd,
+                size,
+                reply,
+            } => {
+                let h = tokio::task::spawn_local(async move {
+                    let _guard = crate::io_uring_actor::InFlightIoGuard::enter(in_flight);
+                    let res = vfs.ftruncate(pid, kfd, size).await;
+                    let _ = reply.send(res);
+                });
+                self.concurrency.track_bg_task(h);
+                None
+            }
+            KernelCmd::StatAt {
+                pid,
+                anchor,
+                path,
+                follow,
+                reply,
+            } => {
+                let h = tokio::task::spawn_local(async move {
+                    let _guard = crate::io_uring_actor::InFlightIoGuard::enter(in_flight);
+                    let res = vfs
+                        .statat(pid, Self::anchor_to_start(anchor), &path, follow)
+                        .await;
+                    let _ = reply.send(res);
+                });
+                self.concurrency.track_bg_task(h);
+                None
+            }
+            KernelCmd::ReaddirKfd { pid, kfd, reply } => {
+                let h = tokio::task::spawn_local(async move {
+                    let _guard = crate::io_uring_actor::InFlightIoGuard::enter(in_flight);
+                    let res = vfs.fd_readdir(pid, kfd).await.map(|entries| {
+                        entries
+                            .into_iter()
+                            .map(|e| ReaddirEntry {
+                                name: e.name,
+                                ino: e.node.ino,
+                                filetype: match e.file_type {
+                                    vfs::FileType::Dir => crate::errno::WASI_FILETYPE_DIRECTORY,
+                                    vfs::FileType::File => crate::errno::WASI_FILETYPE_REGULAR_FILE,
+                                    vfs::FileType::Symlink => {
+                                        crate::errno::WASI_FILETYPE_SYMBOLIC_LINK
+                                    }
+                                    vfs::FileType::CharDevice => {
+                                        crate::errno::WASI_FILETYPE_CHARACTER_DEVICE
+                                    }
+                                    vfs::FileType::Socket => {
+                                        crate::errno::WASI_FILETYPE_SOCKET_STREAM
+                                    }
+                                    vfs::FileType::Fifo => crate::errno::WASI_FILETYPE_UNKNOWN,
+                                },
+                            })
+                            .collect()
+                    });
+                    let _ = reply.send(res);
+                });
+                self.concurrency.track_bg_task(h);
+                None
+            }
+            other => Some(other),
+        }
+    }
+
     /// Run the single-threaded Kernel Actor event loop until `Shutdown` or channel close.
     pub async fn run_loop(mut self, mut rx: mpsc::UnboundedReceiver<KernelCmd>) {
         let mut tick_interval = tokio::time::interval(Duration::from_millis(25));
@@ -15142,13 +15797,16 @@ impl KernelActor {
         let netd_notify = self.netd_host.notify_handle();
         loop {
             tokio::select! {
+                biased;
                 cmd = rx.recv() => {
                     match cmd {
                         Some(KernelCmd::Shutdown { reply }) => {
+                            self.concurrency.abort_all_bg_tasks();
                             self.netd_host.abort_all_tasks();
                             self.overlay.shutdown_all();
-                            for ctrl in self.sig_ctrls.borrow().values() {
+                            for (&tid, ctrl) in self.sig_ctrls.borrow().iter() {
                                 ctrl.deliver(abi::SIGKILL);
+                                self.concurrency.futexes.interrupt_tid(tid);
                             }
                             self.wake.notify();
                             let res = self.close_all_cowfs_clean_with_retry().await;
@@ -15156,13 +15814,21 @@ impl KernelActor {
                             break;
                         }
                         Some(cmd) => {
-                            self.handle_cmd(cmd).await;
+                            self.dispatch_cmd(cmd).await;
                             self.overlay.drain_pending(&self.tun_reg);
+                            crate::io_uring_actor::drive_pending_sock_uring(
+                                &self.vfs,
+                                &mut self.socks,
+                                &self.proc_table,
+                                &self.concurrency,
+                                &self.wake,
+                            );
                             if self.netd_host.tick(&mut self.socks, &self.proc_table, &self.netd_pids) {
                                 self.wake.notify();
                             }
                         }
                         None => {
+                            self.concurrency.abort_all_bg_tasks();
                             self.netd_host.abort_all_tasks();
                             self.overlay.shutdown_all();
                             if let Err(e) = self.close_all_cowfs_clean_with_retry().await {
@@ -15178,11 +15844,25 @@ impl KernelActor {
                     self.overlay.apply_event(&self.tun_reg, ev);
                 }
                 _ = netd_notify.notified() => {
+                    crate::io_uring_actor::drive_pending_sock_uring(
+                        &self.vfs,
+                        &mut self.socks,
+                        &self.proc_table,
+                        &self.concurrency,
+                        &self.wake,
+                    );
                     if self.netd_host.tick(&mut self.socks, &self.proc_table, &self.netd_pids) {
                         self.wake.notify();
                     }
                 }
                 _ = tick_interval.tick() => {
+                    crate::io_uring_actor::drive_pending_sock_uring(
+                        &self.vfs,
+                        &mut self.socks,
+                        &self.proc_table,
+                        &self.concurrency,
+                        &self.wake,
+                    );
                     let vol = self.root_volume_uuid.borrow().clone();
                     let m = self.mount_host.tick(&self.vfs, &mut self.socks, &self.proc_table, vol.as_deref(), &self.export_bridge, &mut self.rights_side_table).await;
                     let k = self
@@ -16939,6 +17619,7 @@ async fn r6_b1_and_r6_h8_kernel_cmd_mount_enforces_pin_pre_move_and_subvol_hygie
                 wake,
                 ptys,
                 clock: Rc::clone(&clk),
+                concurrency: crate::io_uring_actor::NativeConcurrencyRuntime::new(),
                 closed: false,
             };
 
@@ -18485,6 +19166,7 @@ mod phase4_r2_tests {
             wake,
             ptys,
             clock: clk,
+            concurrency: crate::io_uring_actor::NativeConcurrencyRuntime::new(),
             closed: false,
         };
         (actor, hs, ps)
@@ -24582,6 +25264,7 @@ mod phase5_native_tests {
             wake,
             ptys,
             clock: clk,
+            concurrency: crate::io_uring_actor::NativeConcurrencyRuntime::new(),
             closed: false,
         };
         (actor, hs, ps)
@@ -27047,6 +27730,7 @@ mod phase5_native_tests {
                 tx,
                 wake: Arc::clone(&actor.wake),
                 ptys: Arc::clone(&actor.ptys),
+                futexes: Arc::clone(&actor.concurrency.futexes),
             };
             let actor_task = tokio::task::spawn_local(async move {
                 actor.run_loop(rx).await;
@@ -28301,4 +28985,23 @@ mod phase5_native_tests {
         });
         let _ = fs::remove_dir_all(&dir);
     }
+
+    pub(crate) async fn build_p2_actor(
+        dir: &std::path::Path,
+        instance_id: &str,
+    ) -> (KernelActor, Rc<NativeSqliteHeadStore>, Rc<NativePackStore>) {
+        build_p5_actor(dir, instance_id).await
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn build_test_actor_for_p2(
+    dir: &std::path::Path,
+    instance_id: &str,
+) -> (
+    KernelActor,
+    Rc<os_cowfs::native_sqlite::NativeSqliteHeadStore>,
+    Rc<os_cowfs::native_sqlite::NativePackStore>,
+) {
+    phase5_native_tests::build_p2_actor(dir, instance_id).await
 }

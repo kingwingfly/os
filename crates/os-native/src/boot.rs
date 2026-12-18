@@ -220,7 +220,8 @@ impl NativeOsHost {
                     .await
                     {
                         Ok((actor, pid1_ctrl, pid1_img)) => {
-                            let _ = ready_tx.send(Ok((pid1_ctrl, pid1_img)));
+                            let futexes = Arc::clone(&actor.concurrency.futexes);
+                            let _ = ready_tx.send(Ok((pid1_ctrl, pid1_img, futexes)));
                             actor.run_loop(rx).await;
                         }
                         Err(e) => {
@@ -231,7 +232,7 @@ impl NativeOsHost {
             })
             .map_err(|e| format!("spawn kernel actor thread: {e}"))?;
 
-        let (pid1_ctrl, pid1_img) = ready_rx
+        let (pid1_ctrl, pid1_img, futexes) = ready_rx
             .recv()
             .map_err(|_| "kernel actor terminated during Stage 1 bootstrap".to_string())??;
 
@@ -239,6 +240,7 @@ impl NativeOsHost {
             tx,
             wake: Arc::clone(&wake),
             ptys: Arc::clone(&ptys),
+            futexes,
         };
 
         // Launch PID 1 (`early_init.wasm` -> `switch_root` -> `/usr/bin/init`).
@@ -1367,6 +1369,7 @@ mod tests {
             tx,
             wake: WakeBus::new(),
             ptys: PtyTable::new(Arc::new(|_, _| {}), Arc::new(|_, _, _| {})),
+            futexes: os_kernel::futex::FutexTable::new(),
         };
         let runtime = WasmRuntime::shared().unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1428,6 +1431,7 @@ mod tests {
             tx,
             wake: WakeBus::new(),
             ptys: PtyTable::new(Arc::new(|_, _| {}), Arc::new(|_, _, _| {})),
+            futexes: os_kernel::futex::FutexTable::new(),
         };
         let started = Instant::now();
         let err = close_storage_with_timeouts(
@@ -1448,6 +1452,7 @@ mod tests {
             tx: tx2,
             wake: WakeBus::new(),
             ptys: PtyTable::new(Arc::new(|_, _| {}), Arc::new(|_, _, _| {})),
+            futexes: os_kernel::futex::FutexTable::new(),
         };
         let worker = std::thread::spawn(move || {
             let mut held_inspect = Vec::new();
@@ -1486,6 +1491,7 @@ mod tests {
             tx: tx3,
             wake: WakeBus::new(),
             ptys: PtyTable::new(Arc::new(|_, _| {}), Arc::new(|_, _, _| {})),
+            futexes: os_kernel::futex::FutexTable::new(),
         };
         let err3 = close_storage_with_timeouts(
             &closed_kernel,

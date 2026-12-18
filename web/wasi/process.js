@@ -12,7 +12,17 @@ import {
 import { Pipe, ArenaPipe, pipeBuffer, PIPE_ATOMIC } from './pipe.js';
 import { ArenaRing, HDR_CHANGES, RING_CAPACITY } from './sock-arena.js';
 import { Engine } from './fork.js';
-import { Shares } from './shared.js';
+import { Shares, threadLockKey } from './shared.js';
+import {
+  URING_IOC_SETUP, URING_IOC_REGISTER_EVENTFD, URING_HEADER_MAGIC, URING_HEADER_VERSION,
+  URING_HEADER_SIZE, URING_SQE_SIZE, URING_CQE_SIZE, MAX_BROWSER_RING_RW_BYTES,
+  MAX_BROWSER_BATCH_WRITE_BYTES,
+  IOSQE_FIXED_FILE, IOSQE_VALID_FLAGS, IORING_ENTER_VALID_FLAGS,
+  OFF_SQ_HEAD, OFF_SQ_TAIL, OFF_CQ_HEAD, OFF_CQ_TAIL, OFF_DROPPED, OFF_CQ_OVERFLOW, OP,
+  loadU32, storeU32, writeUringHeader, readUringHeader, decodeUringSqe, encodeUringCqe,
+  bytesToBase64, base64ToBytes,
+  sabFutexWait, sabFutexWake,
+} from './uring-threads.mjs';
 import { TtyState, TtyControl, IOCTL, CC, LF } from '../kernel/pty.js';
 import { isByteDevice, readDevice } from './devices.mjs';
 
@@ -70,6 +80,9 @@ class Errno extends Error { constructor(errno) { super(String(errno)); this.errn
 const errnoOf = err => ERRNO[err?.errno] ?? EIO;
 
 let memory, instance, engine, process = {};
+let threadId = 0, isWorkerThread = false, addrSpaceId = 0, addrSpaceGen = 1;
+const lockHolderId = () => threadLockKey(process.pid ?? 1, threadId || process.pid || 1);
+class ThreadExit { constructor(code = 0) { this.code = code | 0; } }
 const view = () => new DataView(memory.buffer);
 const bytes = () => new Uint8Array(memory.buffer);
 const encoder = new TextEncoder(), decoder = new TextDecoder();
@@ -531,7 +544,7 @@ function syncHostCriticalDepth() {
 
 function* exclusive(found, work) {
   if (found.share == null || !shares) return yield* work();
-  shares.lock(found.share, process.pid, pause);
+  shares.lock(found.share, lockHolderId(), pause);
   locked++;
   syncHostCriticalDepth();
   let result;
@@ -2140,6 +2153,17 @@ const wasi = {
             if (!nbytes) continue;
           } catch (err) { error = err instanceof Errno ? err.errno : EIO; }
         }
+        else if (found.kind === 'kfd' && found.device === 'io-uring-ring') {
+          hasSocketLike = true;
+          try {
+            const mask = vfsCall('anon_poll', { kfd: found.kfd }).mask ?? 0;
+            const readyBit = sub.type === 2 ? 0x004 : 0x001;
+            const isHup = (mask & 0x010) !== 0;
+            if (!(mask & readyBit) && !isHup) continue;
+            nbytes = (mask & readyBit) ? 1 : 0;
+            hangup = isHup;
+          } catch (err) { error = err instanceof Errno ? err.errno : EIO; }
+        }
         else if (found.kind === 'unix-sock') {
           hasSocketLike = true;
           const pollSabStream = () => {
@@ -2764,15 +2788,48 @@ const wasixCalls = {
     else { v.setUint8(statusPtr, 1); v.setUint16(statusPtr + 2, reply.code & 0xffff, true); }
   }),
   callback_signal: (ptr, len) => { signals.callback = string(ptr, len); },
-  thread_id: ptr => { view().setUint32(ptr, 1, true); return 0; },
+  thread_id: ptr => { view().setUint32(ptr, (threadId || process.pid || 1) >>> 0, true); return 0; },
+  thread_parallelism: ptr => {
+    const par = Math.min(8, Math.max(1, globalThis.navigator?.hardwareConcurrency || 1));
+    view().setUint32(ptr, par >>> 0, true);
+    return 0;
+  },
   thread_signal: (tid, signal) => {
-    if (tid !== 1) return ERRNO.ESRCH;
+    const t = tid >>> 0;
+    if (channel) {
+      const res = host('tgkill', { targetTgid: process.pid, targetTid: t, signal: signal & 0xff });
+      if (res?.errno) return ERRNO[res.errno] ?? EIO;
+      pause();
+      return 0;
+    }
+    if (t !== (threadId || process.pid || 1)) return ERRNO.ESRCH;
     const error = signals.queue(signal); dispatchSignals(); pause(); return error;
   },
-  thread_exit: code => { throw new Exit(code); },
-  futex_wait: (addr, expected, timeout, woken) => { view().setUint8(woken, 0); return 0; },
-  futex_wake: (addr, woken) => { view().setUint8(woken, 0); return 0; },
-  futex_wake_all: (addr, woken) => { view().setUint8(woken, 0); return 0; },
+  thread_exit: code => { throw isWorkerThread ? new ThreadExit(code) : new Exit(code); },
+  futex_wait: (addr, expected, timeoutPtr, woken) => {
+    let timeoutMs = null;
+    if (timeoutPtr !== 0) {
+      const tag = view().getUint8(timeoutPtr);
+      if (tag === 1) timeoutMs = Number(view().getBigUint64(timeoutPtr + 8, true)) / 1e6;
+      else if (tag !== 0) return EINVAL;
+    }
+    const status = sabFutexWait(memory.buffer, addr >>> 0, expected | 0, timeoutMs, pause);
+    if (status === 'inval') return EINVAL;
+    view().setUint8(woken, status === 'ok' ? 1 : 0);
+    return 0;
+  },
+  futex_wake: (addr, woken) => {
+    const n = sabFutexWake(memory.buffer, addr >>> 0, 1);
+    if (n < 0) return EINVAL;
+    view().setUint8(woken, n > 0 ? 1 : 0);
+    return 0;
+  },
+  futex_wake_all: (addr, woken) => {
+    const n = sabFutexWake(memory.buffer, addr >>> 0, 0xffffffff);
+    if (n < 0) return EINVAL;
+    view().setUint8(woken, n > 0 ? 1 : 0);
+    return 0;
+  },
   stack_checkpoint: (snapshot, result) => {
     if (engine?.rewinding) { view().setBigUint64(result, BigInt(engine.resume().value), true); return 0; }
     if (!engine?.able) return ENOSYS;
@@ -3227,11 +3284,15 @@ const resourceImports = {
     growReserved = 0;
     const bytesCount = (delta >>> 0) * 65536;
     if (!bytesCount) return delta;
-    try { reserveMemory(linearBytes + bytesCount); growReserved = bytesCount; return delta; }
+    const curBytes = memory ? memory.buffer.byteLength : linearBytes;
+    try { reserveMemory(curBytes + bytesCount); growReserved = bytesCount; return delta; }
     catch (error) { if (error.errno === ERRNO.EAGAIN || error.errno === EINVAL) return -1; throw error; }
   },
   memory_grow_post: (_, result) => {
-    if (result === -1 && growReserved) reserveMemory(linearBytes - growReserved);
+    if (result === -1 && growReserved) {
+      const curBytes = memory ? memory.buffer.byteLength : linearBytes;
+      reserveMemory(curBytes);
+    }
     growReserved = 0; return result;
   },
   execution_checkpoint: () => {
@@ -3240,8 +3301,10 @@ const resourceImports = {
   },
 };
 
-async function instantiate(module, type, snapshot, startSection = false, memoryBytes) {
-  if (memoryBytes !== undefined) {
+async function instantiate(module, type, snapshot, startSection = false, memoryBytes, existingWasmMemory = null) {
+  if (existingWasmMemory) {
+    linearBytes = existingWasmMemory.buffer.byteLength;
+  } else if (memoryBytes != null && !isWorkerThread) {
     const cloned = snapshot ? snapshot.memory.byteLength + Object.values(snapshot.memories ?? {}).reduce((n, b) => n + b.byteLength, 0) : 0;
     reserveMemory(Math.max(memoryBytes, cloned));
   }
@@ -3262,18 +3325,38 @@ async function instantiate(module, type, snapshot, startSection = false, memoryB
   }
   suspending = capable && !startSection && !required.some(entry => entry.module === 'os' && entry.name === 'sigaction');
   const pages = snapshot ? snapshot.memory.byteLength / 65536 : 0;
-  const env = type ? { memory: new WebAssembly.Memory({
-    initial: Math.max(type.initial, pages),
-    ...(type.maximum == null ? {} : { maximum: type.maximum }),
-    ...(type.shared ? { shared: true } : {}),
-  }) } : {};
+  const env = existingWasmMemory
+    ? { memory: existingWasmMemory }
+    : type ? { memory: new WebAssembly.Memory({
+      initial: Math.max(type.initial, pages),
+      ...(type.maximum == null ? {} : { maximum: type.maximum }),
+      ...(type.shared ? { shared: true } : {}),
+    }) } : {};
+  const wasiThreads = {
+    'thread-spawn': startArg => {
+      pause();
+      if (!channel || !(memory?.buffer instanceof SharedArrayBuffer)) return -ERRNO.EOPNOTSUPP;
+      if (typeof instance?.exports?.wasi_thread_start !== 'function') return -ERRNO.ENOEXEC;
+      let fdsState = null;
+      try { fdsState = forkState(); } catch {}
+      const res = host('thread_spawn', {
+        startArg: startArg | 0,
+        wasmMemory: memory,
+        env: environ,
+        initialMask: signals.mask,
+        fdsState,
+      });
+      if (res?.errno) return -(ERRNO[res.errno] ?? ERRNO.EAGAIN);
+      return (res?.tid ?? 0) | 0;
+    },
+  };
   const imports = suspending
-    ? { wasi_snapshot_preview1: suspendable(preview1), os: suspendable(osApi), wasix_32v1: suspendable(wasix), env }
-    : { wasi_snapshot_preview1: preview1, os: osApi, wasix_32v1: wasix, env };
+    ? { wasi_snapshot_preview1: suspendable(preview1), os: suspendable(osApi), wasix_32v1: suspendable(wasix), wasi: wasiThreads, env }
+    : { wasi_snapshot_preview1: preview1, os: osApi, wasix_32v1: wasix, wasi: wasiThreads, env };
   imports.os_runtime = resourceImports;
-  if (type) memory = env.memory;
+  if (env.memory) memory = env.memory;
   instance = await WebAssembly.instantiate(module, imports);
-  memory = type ? env.memory : instance.exports.memory;
+  memory = env.memory ? env.memory : instance.exports.memory;
   if (!(memory instanceof WebAssembly.Memory)) throw new Error('the module exports no memory');
   process.wasix = required.some(entry => entry.module === 'wasix_32v1');
   engine = snapshot ? Engine.child(instance, () => memory, snapshot) : new Engine(instance, () => memory);
@@ -3287,7 +3370,8 @@ const NEVER_SUSPENDS = new Set([
   'fd_fdstat_set_rights', 'fd_prestat_get', 'fd_prestat_dir_name', 'fd_tell', 'fd_dup',
   'fd_dup2', 'fd_pipe', 'poll_oneoff', 'proc_exit', 'proc_raise', 'random_get', 'sched_yield',
   'proc_id', 'proc_parent', 'proc_signal', 'proc_join', 'proc_fork', 'stack_checkpoint', 'stack_restore',
-  'callback_signal', 'thread_id', 'thread_signal', 'thread_exit', 'futex_wait', 'futex_wake',
+  'callback_signal', 'thread_id', 'thread_signal', 'thread_exit', 'thread_parallelism', 'futex_wait', 'futex_wake',
+  'gettid', 'exit_group', 'futex_requeue', 'uring_enter', 'thread-spawn',
   'proc_exit2', 'proc_signals_get', 'proc_signals_sizes_get', 'fd_fdflags_get', 'fd_fdflags_set',
   'sigpoll', 'getuid', 'getgid', 'getgroups', 'getpgid', 'getsid', 'setpgid', 'setsid', 'tcgetpgrp', 'tcsetpgrp', 'waitpid2', 'sigaction', 'sigmask', 'sigpending', 'sigsuspend',
   'futex_wake_all', 'reply', 'umask', 'tty_get', 'tty_set', 'posix_spawn', 'waitpid',
@@ -3544,6 +3628,7 @@ function osBatch(calls) {
     procFdCandidate(c?.stat?.path) || stdFdCandidate(c?.stat?.path) ||
     procFdCandidate(c?.lstat?.path) || procFdCandidate(c?.chmod?.path) || stdFdCandidate(c?.chmod?.path) ||
     c?.open || c?.open_at ||
+    c?.ioctl?.request === URING_IOC_SETUP || c?.ioctl?.request === URING_IOC_REGISTER_EVENTFD ||
     isPtyIoctl(c) || guestStorageStream(c) ||
     c?.close || c?.discard
   );
@@ -3572,6 +3657,7 @@ function osBatch(calls) {
       const nestedKey = call.ioctl.request === DM_DEV_CREATE ? 'backing_fd'
         : call.ioctl.request === GUI_IOC_BIND_SURFACE ? 'socket_fd' : call.ioctl.request === FICLONERANGE
         ? 'src_fd'
+        : call.ioctl.request === URING_IOC_REGISTER_EVENTFD ? 'eventfd'
         : (call.ioctl.request === COWFS_IOC_SEND || call.ioctl.request === COWFS_IOC_RECEIVE || call.ioctl.request === COWFS_IOC_OCI_IMPORT || call.ioctl.request === COWFS_IOC_OCI_EXPORT)
           ? 'stream_fd'
           : null;
@@ -3700,9 +3786,35 @@ function osBatch(calls) {
           results.push({ err: { errno } });
         }
       } else {
+        if (call?.ioctl?.request === URING_IOC_REGISTER_EVENTFD && call.ioctl.arg && typeof call.ioctl.arg === 'object') {
+          const evGfd = call.ioctl.arg.eventfd;
+          const evFound = fds.get(evGfd);
+          if (evFound?.kind === 'kfd') call.ioctl.arg.eventfd = evFound.kfd;
+        }
         const translated = translateCallFds(call);
         const [result] = kernelBatch([translated]);
-        results.push(trackOpened(call?.open ?? call?.open_at, result));
+        if (call?.ioctl?.request === URING_IOC_SETUP && result?.ok && typeof result.ok.ring_fd === 'number') {
+          const ringKfd = result.ok.ring_fd;
+          const ringAddr = (call.ioctl.arg?.ring_addr ?? 0) >>> 0;
+          const sqEntries = result.ok.sq_entries >>> 0;
+          const cqEntries = result.ok.cq_entries >>> 0;
+          const ringBytes = result.ok.ring_bytes >>> 0;
+          if (ringAddr !== 0) {
+            if (ringAddr + ringBytes > memory.buffer.byteLength || (ringAddr & 63) !== 0) {
+              try { vfsCall('close', { kfd: ringKfd }); } catch {}
+              results.push({ err: { errno: 'EINVAL' } });
+              continue;
+            }
+            writeUringHeader(memory.buffer, ringAddr, sqEntries, cqEntries, 0);
+          }
+          const gfd = lowest();
+          install(gfd, { kind: 'kfd', kfd: ringKfd, device: 'io-uring-ring', read: true, writable: true, append: false, nonblock: true, isDir: false, pathOnly: false }, true);
+          cloexec.add(gfd);
+          result.ok.ring_fd = gfd;
+          results.push(result);
+        } else {
+          results.push(trackOpened(call?.open ?? call?.open_at, result));
+        }
       }
     }
   }
@@ -4256,6 +4368,193 @@ const osApi = {
       return 0;
     } catch (err) { if (!(err instanceof Errno)) throw err; return err.errno; }
   },
+  // ---- Phase 2 Priority 3: Real Multi-Threading, Futex & Binary `/dev/io-uring` ----
+  gettid: () => (threadId || process.pid || 1) | 0,
+  exit_group: code => {
+    if (isWorkerThread) {
+      if (channel) host('exit_group', { callerTid: threadId, code: code | 0 });
+      throw new ThreadExit(code | 0);
+    }
+    throw new Exit(code | 0);
+  },
+  futex_wait: (addr, expected, timeoutNs) => {
+    const ns = typeof timeoutNs === 'bigint' ? timeoutNs : BigInt(timeoutNs ?? -1);
+    const timeoutMs = ns < 0n ? null : Number(ns) / 1e6;
+    const status = sabFutexWait(memory.buffer, addr >>> 0, expected | 0, timeoutMs, pause);
+    if (status === 'inval') return EINVAL;
+    if (status === 'again') return ERRNO.EAGAIN;
+    if (status === 'timed-out') return ERRNO.ETIMEDOUT;
+    return 0;
+  },
+  futex_wake: (addr, maxWake, outWokenPtr) => {
+    pause();
+    const n = sabFutexWake(memory.buffer, addr >>> 0, maxWake >>> 0);
+    if (n < 0) return EINVAL;
+    if (outWokenPtr !== 0) view().setUint32(outWokenPtr >>> 0, n >>> 0, true);
+    return 0;
+  },
+  futex_requeue: (_addr, _maxWake, _maxRequeue, _dstAddr, _outWokenPtr) => {
+    pause();
+    return ERRNO.EOPNOTSUPP;
+  },
+  uring_enter: (ringFd, toSubmit, minComplete, flags) => {
+    pause();
+    try {
+      const f = flags >>> 0;
+      if (f & ~IORING_ENTER_VALID_FLAGS) return -EINVAL;
+      const found = fds.get(ringFd >>> 0);
+      if (!found) return -EBADF;
+      if (found.kind !== 'kfd' || found.device !== 'io-uring-ring') return -ERRNO.ENOTTY;
+      const meta = vfsCall('uring_ring_meta', { ringKfd: found.kfd });
+      const ringAddr = meta.ring_addr >>> 0;
+      const ringBytes = meta.ring_bytes >>> 0;
+      const memLen = memory.buffer.byteLength;
+      if (!ringAddr || (ringAddr & 63) !== 0 || ringAddr + ringBytes > memLen) return -EINVAL;
+      const ringEnd = ringAddr + ringBytes;
+      const overlapsRing = (p, l) => l > 0 && p < ringEnd && ringAddr < p + l;
+      const hdr = readUringHeader(memory.buffer, ringAddr);
+      if (hdr.magic !== URING_HEADER_MAGIC || hdr.version !== URING_HEADER_VERSION
+        || hdr.sq_entries !== meta.sq_entries || hdr.cq_entries !== meta.cq_entries
+        || hdr.sq_mask !== ((meta.sq_entries - 1) >>> 0) || hdr.cq_mask !== ((meta.cq_entries - 1) >>> 0)) {
+        return -EINVAL;
+      }
+      const guestSqTail = loadU32(memory.buffer, ringAddr + OFF_SQ_TAIL);
+      const guestCqHead = loadU32(memory.buffer, ringAddr + OFF_CQ_HEAD);
+      const avail = (guestSqTail - meta.sq_head) >>> 0;
+      if (avail > meta.sq_entries) return -EINVAL;
+      if (((meta.cq_tail - guestCqHead) >>> 0) > meta.cq_entries) return -EINVAL;
+      const nSubmit = Math.min(toSubmit >>> 0, avail);
+      const sqMask = (meta.sq_entries - 1) >>> 0;
+      const ops = [];
+      const memBytes = bytes();
+      let batchWriteBytes = 0;
+      for (let i = 0; i < nSubmit; i++) {
+        const slot = ((meta.sq_head + i) >>> 0) & sqMask;
+        const sqe = decodeUringSqe(memory.buffer, ringAddr + meta.sq_ring_off + slot * URING_SQE_SIZE);
+        if (sqe.flags & ~IOSQE_VALID_FLAGS) return -EINVAL;
+        let resolvedGfd = null;
+        if (sqe.flags & IOSQE_FIXED_FILE) {
+          resolvedGfd = sqe.fd >= 0 ? (meta.fixed_files?.[sqe.fd] ?? null) : null;
+        } else if (sqe.fd >= 0) {
+          resolvedGfd = sqe.fd >>> 0;
+        }
+        const targetFound = resolvedGfd != null ? fds.get(resolvedGfd) : null;
+        const kfd = targetFound?.kind === 'kfd' ? targetFound.kfd : null;
+        const sockId = targetFound?.kind === 'unix-sock' ? targetFound.sockId : null;
+        let writeDataB64 = null;
+        let readLen = 0;
+        let readSegments = [];
+        if (sqe.opcode === OP.WRITE || sqe.opcode === OP.SEND) {
+          if (sqe.addr_hi !== 0 || sqe.len > MAX_BROWSER_RING_RW_BYTES || sqe.addr_lo + sqe.len > memLen) return -EINVAL;
+          if (overlapsRing(sqe.addr_lo, sqe.len)) return -EINVAL;
+          if (ops.length > 0 && batchWriteBytes + sqe.len > MAX_BROWSER_BATCH_WRITE_BYTES) break;
+          batchWriteBytes += sqe.len;
+          if (sqe.len > 0) writeDataB64 = bytesToBase64(memBytes.slice(sqe.addr_lo, sqe.addr_lo + sqe.len));
+        } else if (sqe.opcode === OP.WRITEV) {
+          if (sqe.addr_hi !== 0 || sqe.len > 64 || sqe.addr_lo + sqe.len * 8 > memLen) return -EINVAL;
+          let total = 0;
+          const chunks = [];
+          for (let v = 0; v < sqe.len; v++) {
+            const p = view().getUint32(sqe.addr_lo + v * 8, true);
+            const l = view().getUint32(sqe.addr_lo + v * 8 + 4, true);
+            total += l;
+            if (total > MAX_BROWSER_RING_RW_BYTES || p + l > memLen || overlapsRing(p, l)) return -EINVAL;
+            chunks.push(memBytes.slice(p, p + l));
+          }
+          if (ops.length > 0 && batchWriteBytes + total > MAX_BROWSER_BATCH_WRITE_BYTES) break;
+          batchWriteBytes += total;
+          if (total > 0) {
+            const merged = new Uint8Array(total);
+            let off = 0;
+            for (const c of chunks) { merged.set(c, off); off += c.length; }
+            writeDataB64 = bytesToBase64(merged);
+          }
+        } else if (sqe.opcode === OP.READ || sqe.opcode === OP.RECV) {
+          if (sqe.addr_hi !== 0 || sqe.addr_lo + sqe.len > memLen || overlapsRing(sqe.addr_lo, sqe.len)) return -EINVAL;
+          readLen = Math.min(sqe.len, MAX_BROWSER_RING_RW_BYTES);
+          readSegments = [[sqe.addr_lo, readLen]];
+        } else if (sqe.opcode === OP.READV) {
+          if (sqe.addr_hi !== 0 || sqe.len > 64 || sqe.addr_lo + sqe.len * 8 > memLen) return -EINVAL;
+          let total = 0;
+          for (let v = 0; v < sqe.len; v++) {
+            const p = view().getUint32(sqe.addr_lo + v * 8, true);
+            const l = view().getUint32(sqe.addr_lo + v * 8 + 4, true);
+            if (p + l > memLen || overlapsRing(p, l)) return -EINVAL;
+            const take = Math.min(l, Math.max(0, MAX_BROWSER_RING_RW_BYTES - total));
+            if (take > 0) {
+              readSegments.push([p, take]);
+              total += take;
+            }
+          }
+          readLen = total;
+        }
+        ops.push({
+          opcode: sqe.opcode, flags: sqe.flags, ioprio: sqe.ioprio, fd: sqe.fd,
+          offset_lo: sqe.offset_lo, offset_hi: sqe.offset_hi,
+          addr_lo: sqe.addr_lo, addr_hi: sqe.addr_hi,
+          len: sqe.len, op_flags: sqe.op_flags,
+          user_data_lo: sqe.user_data_lo, user_data_hi: sqe.user_data_hi,
+          buf_index: sqe.buf_index, personality: sqe.personality,
+          reserved: sqe.reserved,
+          kfd, sock_id: sockId,
+          ...(writeDataB64 ? { write_data_b64: writeDataB64 } : {}),
+          ...(readSegments.length ? { read_segments: readSegments } : {}),
+          read_len: readLen,
+        });
+      }
+      const res = vfsCall('uring_enter', {
+        ringKfd: found.kfd,
+        req: {
+          addr_space_gen: meta.addr_space_gen,
+          expected_ring_id: meta.ring_id,
+          expected_sq_head: meta.sq_head,
+          guest_cq_head: guestCqHead,
+          flags: f,
+          ops,
+        },
+      });
+      const cqMask = (meta.cq_entries - 1) >>> 0;
+      const completed = res.completed ?? [];
+      const startSeq = ((res.cq_tail >>> 0) - completed.length) >>> 0;
+      const dstBytes = bytes();
+      for (let i = 0; i < completed.length; i++) {
+        const entry = completed[i];
+        if (entry.accepted_sock) {
+          const gfd = lowest();
+          const desc = { kind: 'unix-sock', sockId: entry.accepted_sock.sockId, sockType: SOCK_STREAM, txSlot: null, rxSlot: null, txRing: null, rxRing: null, peerCred: null };
+          install(gfd, desc, true);
+          if (entry.accepted_sock.cloexec) cloexec.add(gfd);
+          entry.result = gfd | 0;
+        }
+        if (typeof entry.data_b64 === 'string' && entry.data_b64.length > 0 && Array.isArray(entry.segments)) {
+          if (entry.addr_space_gen === addrSpaceGen) {
+            const payload = base64ToBytes(entry.data_b64);
+            let off = 0;
+            for (const [segPtr, segLen] of entry.segments) {
+              if (off >= payload.length) break;
+              const take = Math.min(segLen, payload.length - off);
+              if (segPtr + take > dstBytes.length) {
+                entry.result = -EINVAL;
+                break;
+              }
+              dstBytes.set(payload.subarray(off, off + take), segPtr);
+              off += take;
+            }
+          }
+        }
+        const slot = ((startSeq + i) >>> 0) & cqMask;
+        encodeUringCqe(memory.buffer, ringAddr + meta.cq_ring_off + slot * URING_CQE_SIZE, entry);
+      }
+      storeU32(memory.buffer, ringAddr + OFF_SQ_HEAD, res.sq_head >>> 0);
+      storeU32(memory.buffer, ringAddr + OFF_DROPPED, res.dropped >>> 0);
+      storeU32(memory.buffer, ringAddr + OFF_CQ_OVERFLOW, res.cq_overflow >>> 0);
+      storeU32(memory.buffer, ringAddr + OFF_CQ_TAIL, res.cq_tail >>> 0);
+      return (res.submitted ?? 0) | 0;
+    } catch (err) {
+      if (err instanceof Errno) return -err.errno;
+      return -errnoOf(err);
+    }
+  },
 };
 
 let started = false;
@@ -4274,6 +4573,10 @@ globalThis.onmessage = ({ data }) => {
 
 async function start(data) {
   process = { ...data, limit: data.limit ?? 10 << 20, ppid: data.ppid ?? 1 };
+  isWorkerThread = data.mode === 'thread';
+  threadId = (data.tid ?? data.pid ?? 1) >>> 0;
+  addrSpaceId = data.addrSpaceId ?? (data.pid ?? 1);
+  addrSpaceGen = data.addrSpaceGen ?? 1;
   ttyState = data.pty ? new TtyState(data.pty.state) : null;
   ttyControl = data.pty ? new TtyControl(data.pty.control) : null;
   membership = data.membership ? new Int32Array(data.membership) : new Int32Array([1, 1, 0]);
@@ -4283,6 +4586,34 @@ async function start(data) {
   vfsBinary = Boolean(data.vfsBinary && channel);
   sockArena = data.sockArena ?? null;
   sockNotify = data.sockNotify ? new Int32Array(data.sockNotify) : null;
+  if (isWorkerThread) {
+    environ = Array.isArray(data.env) ? data.env : [];
+    shares = data.shares ? new Shares(data.shares) : null;
+    signals = new Signals(control, data.fdsState?.signals ?? null);
+    if (data.fdsState) adopt(data.fdsState);
+    let code = 0, groupExit = null;
+    try {
+      pause();
+      await instantiate(data.module, null, null, false, null, data.wasmMemory);
+      const entry = instance.exports.wasi_thread_start;
+      if (typeof entry !== 'function') throw new Error('missing wasi_thread_start export');
+      const startFn = suspending ? WebAssembly.promising(entry) : entry;
+      await startFn(threadId | 0, (data.startArg ?? 0) | 0);
+    } catch (err) {
+      if (err instanceof ThreadExit) {
+        code = err.code;
+      } else if (err instanceof Exit) {
+        groupExit = { code: err.code, signal: err.signal };
+      } else {
+        groupExit = killedBy(SIGABRT);
+      }
+    }
+    exiting = true;
+    flush();
+    if (groupExit) postMessage({ exitGroup: groupExit });
+    else postMessage({ threadExit: { tid: threadId, code } });
+    return;
+  }
   const { stdin = {}, stdout = {}, stderr = {} } = data;
   const parent = data.fork ?? data.inherit;
   signals = new Signals(control, parent?.signals);
