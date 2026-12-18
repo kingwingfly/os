@@ -1,15 +1,13 @@
 //! One-command local development orchestrator (`cargo xtask dev`).
 //!
 //! Stores all local secrets (`.dev.vars`, `local-password`), dev dual-PQC signing keys,
-//! generated `wrangler.toml`, and Wrangler state/logs/cache strictly under
-//! `<TARGET_DIR>/os/{dev,wrangler}/` — zero files written inside the repository working tree
-//! or `$HOME`.
+//! isolated `cf` workspace/state/logs/cache strictly under `<TARGET_DIR>/os/{dev,cf}/` —
+//! zero files written inside the repository working tree or `$HOME`.
 
 use crate::{
     Result,
     build::{self, BuildFreshness, BuildOptions},
-    package, paths, signing,
-    worker::{self, WranglerConfigOptions},
+    package, paths, signing, worker,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use os_image::{Trust, sha384_hex};
@@ -198,10 +196,10 @@ pub fn run(opts: DevOptions) -> Result<()> {
     let dist_dir = paths::dist_dir()?;
     let worker_dir = paths::worker_dir()?;
     let dev_dir = paths::dev_dir()?;
-    let wrangler_state = paths::wrangler_state_dir()?;
-    let wrangler_logs = paths::wrangler_logs_dir()?;
-    let wrangler_config_dir = paths::wrangler_config_dir()?;
-    let wrangler_cache_dir = paths::wrangler_cache_dir()?;
+    let cf_state = paths::cf_state_dir()?;
+    let cf_logs = paths::cf_logs_dir()?;
+    let cf_config_dir = paths::cf_config_dir()?;
+    let cf_cache_dir = paths::cf_cache_dir()?;
     let content = opts
         .content
         .as_ref()
@@ -228,7 +226,7 @@ pub fn run(opts: DevOptions) -> Result<()> {
                 web_only: true,
                 worker: false,
                 worker_only: false,
-                no_wrangler_config: true,
+                no_cf_workspace: true,
                 jobs: opts.jobs,
             })?;
         } else {
@@ -243,7 +241,7 @@ pub fn run(opts: DevOptions) -> Result<()> {
                         web_only: true,
                         worker: false,
                         worker_only: false,
-                        no_wrangler_config: true,
+                        no_cf_workspace: true,
                         jobs: opts.jobs,
                     })?;
                 }
@@ -254,14 +252,14 @@ pub fn run(opts: DevOptions) -> Result<()> {
                         web_only: false,
                         worker: false,
                         worker_only: false,
-                        no_wrangler_config: true,
+                        no_cf_workspace: true,
                         jobs: opts.jobs,
                     })?;
                 }
             }
         }
         if worker::verify_worker_provenance().is_err() || !worker_dir.join("entry.js").is_file() {
-            worker::build_worker(opts.jobs, Some(dist_dir.clone()), false)?;
+            worker::build_worker(opts.jobs, false)?;
         }
     }
 
@@ -289,18 +287,12 @@ pub fn run(opts: DevOptions) -> Result<()> {
         );
     }
 
-    // 4. Render `<TARGET_DIR>/os/wrangler/wrangler.toml`
-    let wrangler_config = worker::write_generated_wrangler_config(&WranglerConfigOptions {
-        dist_dir: Some(dist_dir.clone()),
-        worker_entry: Some(worker_dir.join("entry.js")),
-        omit_build: opts.no_build,
-        disable_containers: opts.containers == "off",
-        ..WranglerConfigOptions::default()
-    })?;
-    fs::create_dir_all(&wrangler_state)?;
-    fs::create_dir_all(&wrangler_logs)?;
-    fs::create_dir_all(&wrangler_config_dir)?;
-    fs::create_dir_all(&wrangler_cache_dir)?;
+    // 4. Stage isolated `<TARGET_DIR>/os/cf/workspace/` so `cf dev` never touches `<repo>/.cloudflare/`
+    let cf_workspace = worker::prepare_cf_workspace(&paths::cf_workspace_dir()?, root)?;
+    fs::create_dir_all(&cf_state)?;
+    fs::create_dir_all(&cf_logs)?;
+    fs::create_dir_all(&cf_config_dir)?;
+    fs::create_dir_all(&cf_cache_dir)?;
 
     // 5. Optional cloudflared tunnel (explicitly requested via `--tunnel` or `--tunnel-name`)
     let _tunnel_guard = if opts.tunnel || opts.tunnel_name.is_some() {
@@ -328,7 +320,7 @@ pub fn run(opts: DevOptions) -> Result<()> {
     println!("  Boot Menu    {base_url}/?boot_menu=1");
     println!("  Assets       {}", dist_dir.display());
     println!("  Worker       {}", worker_dir.display());
-    println!("  Wrangler     {}", wrangler_config.display());
+    println!("  CF Workspace {}", cf_workspace.display());
     println!("  Secrets      {}", secrets.dev_vars_path.display());
     println!("  Root Pass    {}", secrets.local_password_path.display());
     println!("  Trust Pin    {}…", &keyset.trust_sha384[..16]);
@@ -336,30 +328,37 @@ pub fn run(opts: DevOptions) -> Result<()> {
     println!("  Local root signs in without a password. Press Ctrl+C to stop cleanly.");
     println!();
 
-    // 7. Launch Wrangler via `scripts/dev.mjs` (Podman lifeline + clean signal draining)
+    // 7. Launch `cf dev` via `scripts/dev.mjs` (Podman lifeline + clean signal draining)
     let mut cmd = Command::new("node");
-    cmd.current_dir(root)
+    cmd.current_dir(&cf_workspace)
         .arg(root.join("scripts/dev.mjs"))
-        .arg("--config")
-        .arg(&wrangler_config)
+        .arg("--")
         .arg("--env-file")
         .arg(&secrets.dev_vars_path)
         .arg("--persist-to")
-        .arg(&wrangler_state)
+        .arg(&cf_state)
         .arg("--ip")
         .arg(&opts.ip)
         .arg("--port")
         .arg(opts.port.to_string())
-        .env("WRANGLER_LOG_PATH", &wrangler_logs)
-        .env("XDG_CONFIG_HOME", &wrangler_config_dir)
-        .env("XDG_CACHE_HOME", &wrangler_cache_dir);
+        .env("CF_SEND_TELEMETRY", "false")
+        .env("DO_NOT_TRACK", "1")
+        .env("WRANGLER_LOG_PATH", &cf_logs)
+        .env("XDG_CONFIG_HOME", &cf_config_dir)
+        .env("XDG_CACHE_HOME", &cf_cache_dir)
+        .env("OS_CF_DIST_DIR", &dist_dir)
+        .env("OS_CF_WORKER_ENTRY", worker_dir.join("entry.js"));
+    if opts.no_build {
+        cmd.env("OS_CF_OMIT_BUILD", "1");
+    }
     if opts.containers == "off" {
-        cmd.env("OS_DEV_NO_CONTAINERS", "1");
+        cmd.env("OS_DEV_NO_CONTAINERS", "1")
+            .env("OS_CF_DISABLE_CONTAINERS", "1");
     }
 
     let status = cmd.status()?;
     if !status.success() {
-        return Err(format!("wrangler dev exited with {status}").into());
+        return Err(format!("cf dev exited with {status}").into());
     }
     Ok(())
 }

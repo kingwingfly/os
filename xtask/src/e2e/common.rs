@@ -47,7 +47,7 @@ pub struct SuiteContext<'a> {
     pub base_url: &'a str,
     pub dist_dir: &'a Path,
     pub repo_root: &'a Path,
-    pub is_wrangler: bool,
+    pub is_worker: bool,
 }
 
 impl SuiteContext<'_> {

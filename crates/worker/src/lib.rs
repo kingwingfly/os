@@ -44,12 +44,79 @@ mod tenancy;
 mod usr;
 mod varlink;
 mod ws_channels;
-pub use compiler::ModuleCompiler;
+pub use compiler::{ModuleCompiler, ModuleCompilerV2};
 use files::error_response;
 pub use machine::Machine;
-pub use runner::JobRunner;
+pub use runner::{JobRunner, JobRunnerV2};
 pub use store::OsAuthority;
 use worker::*;
+
+/// Start a Durable Object-managed container (`scheduling_policy = "durable_object"`) by resolving
+/// `container.images.<image_alias>` and passing a plain `{ image, instance, enableInternet }`
+/// JS object directly to `container.start(opts)`.
+///
+/// Constructing a plain `js_sys::Object` avoids `worker = "=0.9.0"`'s broken
+/// `From<ContainerStartupOptions> for Object` wrapper (which leaks empty `entrypoint: []` and
+/// `env: Map {}` because its `delete_property` guards are inverted, and lacks `image`/`instance`).
+pub(crate) fn start_managed_container(
+    container: &worker::Container,
+    image_alias: &str,
+    instance: &str,
+    enable_internet: bool,
+) -> Result<()> {
+    use wasm_bindgen::{JsCast, JsValue};
+
+    let images = js_sys::Reflect::get(container.as_ref(), &JsValue::from_str("images"))
+        .map_err(|e| Error::RustError(format!("Container images lookup failed: {e:?}")))?;
+    let image = if images.is_object() && !images.is_null() {
+        js_sys::Reflect::get(&images, &JsValue::from_str(image_alias)).map_err(|e| {
+            Error::RustError(format!(
+                "Container image '{image_alias}' lookup failed: {e:?}"
+            ))
+        })?
+    } else {
+        JsValue::UNDEFINED
+    };
+    let Some(image_ref) = image.as_string().filter(|s| !s.is_empty()) else {
+        return Err(Error::RustError(format!(
+            "Container image '{image_alias}' is not configured on container.images"
+        )));
+    };
+
+    let opts = js_sys::Object::new();
+    js_sys::Reflect::set(
+        &opts,
+        &JsValue::from_str("image"),
+        &JsValue::from_str(&image_ref),
+    )
+    .map_err(|e| Error::RustError(format!("Container startup image option failed: {e:?}")))?;
+    js_sys::Reflect::set(
+        &opts,
+        &JsValue::from_str("instance"),
+        &JsValue::from_str(instance),
+    )
+    .map_err(|e| Error::RustError(format!("Container startup instance option failed: {e:?}")))?;
+    js_sys::Reflect::set(
+        &opts,
+        &JsValue::from_str("enableInternet"),
+        &JsValue::from_bool(enable_internet),
+    )
+    .map_err(|e| {
+        Error::RustError(format!(
+            "Container startup enableInternet option failed: {e:?}"
+        ))
+    })?;
+
+    let start_fn = js_sys::Reflect::get(container.as_ref(), &JsValue::from_str("start"))
+        .map_err(|e| Error::RustError(format!("Container start lookup failed: {e:?}")))?;
+    let start_fn: js_sys::Function = start_fn
+        .dyn_into()
+        .map_err(|_| Error::RustError("Container start is not a function".into()))?;
+    start_fn
+        .call1(container.as_ref(), &opts)
+        .map_err(|e| Error::RustError(format!("Container start failed: {e:?}")))?;
+    Ok(())
+}
 
 /// Strip any client-supplied `X-OS-Internal-*` headers at the Worker edge so secondary
 /// Durable Objects can trust Worker-injected caller authorization headers.

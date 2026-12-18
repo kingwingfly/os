@@ -1095,7 +1095,7 @@ fn parse_kernel_sidecar_route(path: &str) -> Option<(&str, KernelSidecarKind)> {
     }
 }
 
-/// Pre-VFS boot views. Their policy is the authority's; Wrangler only makes the
+/// Pre-VFS boot views. Their policy is the authority's; the Worker only makes the
 /// immutable bytes obtainable. Recovery keeps account authentication available.
 pub async fn route(req: Request, env: &Env) -> worker::Result<Response> {
     let url = req.url()?;

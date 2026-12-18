@@ -4,13 +4,13 @@
 //! strict B1 SHA-384 pin & Worker provenance verification -> dual-PQC release assembly,
 //! signing, and verification (or strict airgapped `--offline-keys` with full dist-to-bundle
 //! asset binding) -> retained-release-preserving `/boot` + `/boot/trust.json` staging ->
-//! generated `<TARGET_DIR>/os/wrangler/wrangler.toml` (`workers_dev = false`) -> `wrangler deploy`.
+//! isolated `<TARGET_DIR>/os/cf/{workspace,dry-run}/` (`workersDev: false`, `previewUrls: false`,
+//! `schedulingPolicy: "durable-object"`) -> `cf deploy`.
 
 use crate::{
     Result,
     build::{self, BuildOptions, VerifiedBuild},
-    package, paths, signing,
-    worker::{self, WranglerConfigOptions},
+    package, paths, signing, worker,
 };
 use os_image::{Image, Node, Release, Trust, sha384_hex, unhex};
 use std::collections::BTreeMap;
@@ -21,7 +21,7 @@ use std::process::Command;
 
 #[derive(Clone, Debug)]
 pub struct DeployOptions {
-    pub env: Option<String>,
+    pub mode: Option<String>,
     pub name: Option<String>,
     pub key_dir: Option<PathBuf>,
     pub offline_keys: bool,
@@ -34,7 +34,8 @@ pub struct DeployOptions {
     pub content: Option<PathBuf>,
     pub dry_run: bool,
     pub jobs: Option<usize>,
-    pub wrangler_args: Vec<String>,
+    pub docker_bin: Option<PathBuf>,
+    pub cf_args: Vec<String>,
 }
 
 fn has_command(name: &str) -> bool {
@@ -66,12 +67,12 @@ fn ensure_key_dir_outside_repo(key_dir: &Path, repo_root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn resolve_wrangler_command(root: &Path) -> (PathBuf, Vec<String>) {
-    let local_bin = root.join("node_modules/.bin/wrangler");
+fn resolve_cf_command(root: &Path) -> (PathBuf, Vec<String>) {
+    let local_bin = root.join("node_modules/.bin/cf");
     if local_bin.is_file() {
         return (local_bin, Vec::new());
     }
-    (PathBuf::from("npx"), vec!["wrangler".into()])
+    (PathBuf::from("npx"), vec!["cf".into()])
 }
 
 /// Cryptographically bind the offline signed bundle's `Kind::Boot` image inventory to the exact
@@ -137,6 +138,101 @@ fn populate_dry_run_dist(src_dist: &Path, dry_dist: &Path, verified: &VerifiedBu
     Ok(())
 }
 
+fn validate_deploy_mode(mode: Option<&str>) -> Result<()> {
+    if let Some(m) = mode
+        && matches!(m, "conformance" | "oci-e2e")
+    {
+        return Err(format!(
+            "refusing local test mode {m:?} in `cargo xtask deploy`: conformance and oci-e2e modes are strictly for local `cf dev`"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn normalize_cf_passthrough_args(cf_args: &[String], caller_cwd: &Path) -> Result<Vec<String>> {
+    let mut normalized = Vec::with_capacity(cf_args.len());
+    let mut i = 0;
+    while i < cf_args.len() {
+        let arg = &cf_args[i];
+        if arg == "--prebuilt" || arg.starts_with("--prebuilt=") {
+            return Err(
+                "refusing --prebuilt in `cargo xtask deploy`: xtask must always build fresh Build Output from the verified dist, Worker, and OS_IMAGE_TRUST_SHA384 pin"
+                    .into(),
+            );
+        }
+        if arg == "--dry-run" || arg.starts_with("--dry-run=") || arg == "--no-dry-run" {
+            return Err(
+                "refusing passthrough dry-run flag in `cargo xtask deploy`: pass `--dry-run` directly to `cargo xtask deploy` so signing and dry-run staging stay consistent"
+                    .into(),
+            );
+        }
+        if arg == "--mode"
+            || arg.starts_with("--mode=")
+            || arg == "-m"
+            || arg.starts_with("-m=")
+        {
+            return Err(
+                "refusing passthrough mode flag in `cargo xtask deploy`: pass `--mode <NAME>` directly to `cargo xtask deploy`"
+                    .into(),
+            );
+        }
+        if arg == "--config"
+            || arg.starts_with("--config=")
+            || arg == "-c"
+            || arg.starts_with("-c=")
+        {
+            return Err(
+                "refusing passthrough config flag in `cargo xtask deploy`: xtask always deploys the isolated repo cloudflare.config.ts"
+                    .into(),
+            );
+        }
+        if arg == "--secrets-file" {
+            normalized.push(arg.clone());
+            if let Some(raw_path) = cf_args.get(i + 1) {
+                let p = Path::new(raw_path);
+                let resolved = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    caller_cwd.join(p)
+                };
+                normalized.push(resolved.to_string_lossy().into_owned());
+                i += 2;
+                continue;
+            }
+        } else if let Some(raw_path) = arg.strip_prefix("--secrets-file=") {
+            let p = Path::new(raw_path);
+            let resolved = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                caller_cwd.join(p)
+            };
+            normalized.push(format!("--secrets-file={}", resolved.display()));
+            i += 1;
+            continue;
+        }
+        normalized.push(arg.clone());
+        i += 1;
+    }
+    Ok(normalized)
+}
+
+fn resolve_docker_bin_arg(docker_bin: &Path, caller_cwd: &Path) -> Result<PathBuf> {
+    let resolved = if docker_bin.is_absolute() {
+        docker_bin.to_path_buf()
+    } else {
+        caller_cwd.join(docker_bin)
+    };
+    if !resolved.is_file() {
+        return Err(format!(
+            "--docker-bin does not point to an existing file: {}",
+            resolved.display()
+        )
+        .into());
+    }
+    Ok(resolved)
+}
+
 pub fn run(opts: DeployOptions) -> Result<()> {
     if !matches!(opts.registration.as_str(), "closed" | "invite" | "open") {
         return Err(format!(
@@ -145,16 +241,31 @@ pub fn run(opts: DeployOptions) -> Result<()> {
         )
         .into());
     }
+    validate_deploy_mode(opts.mode.as_deref())?;
+    let caller_cwd = env::current_dir()?;
+    let normalized_cf_args = normalize_cf_passthrough_args(&opts.cf_args, &caller_cwd)?;
+    let resolved_docker_bin = match &opts.docker_bin {
+        Some(bin) => Some(resolve_docker_bin_arg(bin, &caller_cwd)?),
+        None => None,
+    };
 
     let root = paths::workspace_root();
     let dist_dir = paths::dist_dir()?;
     let worker_dir = paths::worker_dir()?;
-    let wrangler_logs = paths::wrangler_logs_dir()?;
-    let wrangler_config_dir = paths::wrangler_config_dir()?;
-    let wrangler_cache_dir = paths::wrangler_cache_dir()?;
-    fs::create_dir_all(&wrangler_logs)?;
-    fs::create_dir_all(&wrangler_config_dir)?;
-    fs::create_dir_all(&wrangler_cache_dir)?;
+    let cf_logs = paths::cf_logs_dir()?;
+    let cf_config_dir = paths::cf_config_dir()?;
+    let cf_cache_dir = paths::cf_cache_dir()?;
+    fs::create_dir_all(&cf_logs)?;
+    fs::create_dir_all(&cf_config_dir)?;
+    fs::create_dir_all(&cf_cache_dir)?;
+
+    let forbidden_repo_dirs = [
+        root.join(".cloudflare"),
+        root.join(".wrangler"),
+        root.join(".cf"),
+        root.join("crates/worker/build"),
+    ];
+    let existed_before: Vec<bool> = forbidden_repo_dirs.iter().map(|p| p.exists()).collect();
 
     // 1. Build verified dist + Cloudflare Worker unless `--skip-build`
     if !opts.skip_build {
@@ -164,7 +275,7 @@ pub fn run(opts: DeployOptions) -> Result<()> {
             web_only: false,
             worker: true,
             worker_only: false,
-            no_wrangler_config: true,
+            no_cf_workspace: true,
             jobs: opts.jobs,
         })?;
     } else {
@@ -178,7 +289,7 @@ pub fn run(opts: DeployOptions) -> Result<()> {
     // During `--dry-run`, stage into an isolated sibling directory so `<TARGET_DIR>/os/dist/boot`
     // is never polluted by dry-run keys or bundles.
     let publish_dist = if opts.dry_run {
-        let dry_dist = paths::wrangler_dir()?.join("dry-run-dist");
+        let dry_dist = paths::cf_dir()?.join("dry-run-dist");
         populate_dry_run_dist(&dist_dir, &dry_dist, &verified_dist)?;
         dry_dist
     } else {
@@ -266,62 +377,76 @@ pub fn run(opts: DeployOptions) -> Result<()> {
         (signed.release_id, signed.trust_sha384)
     };
 
-    // 3. Render generated `<TARGET_DIR>/os/wrangler/wrangler.toml` (preserves `workers_dev = false`)
-    let mut var_overrides = BTreeMap::new();
-    var_overrides.insert("REGISTRATION_MODE".into(), opts.registration.clone());
-    var_overrides.insert("OS_IMAGE_TRUST_SHA384".into(), trust_sha384.clone());
-    let wrangler_config_target = if opts.dry_run {
-        paths::wrangler_dir()?.join("wrangler.dry-run.toml")
+    // 3. Stage isolated `<TARGET_DIR>/os/cf/{workspace|dry-run}/` so `.cloudflare/output/v1/`
+    //    never lands inside the repository working tree.
+    let cf_workspace_target = if opts.dry_run {
+        paths::cf_dry_run_dir()?
     } else {
-        paths::wrangler_config_path()?
+        paths::cf_workspace_dir()?
     };
-    let wrangler_config = worker::write_generated_wrangler_config_to(
-        &wrangler_config_target,
-        &WranglerConfigOptions {
-            dist_dir: Some(publish_dist.clone()),
-            worker_entry: Some(worker_dir.join("entry.js")),
-            name_override: opts.name.clone(),
-            var_overrides,
-            omit_build: true,
-            disable_containers: false,
-        },
-    )?;
+    let cf_workspace = worker::prepare_cf_workspace(&cf_workspace_target, root)?;
+    // Remove any prior Build Output so `cf deploy` can never accidentally reuse stale artifacts.
+    let stale_output = cf_workspace.join(".cloudflare/output");
+    if stale_output.exists() {
+        fs::remove_dir_all(&stale_output)?;
+    }
 
-    // 4. Invoke `wrangler deploy` with isolated log/config/cache paths
-    let (wrangler_bin, prefix_args) = resolve_wrangler_command(root);
-    let mut cmd = Command::new(&wrangler_bin);
-    cmd.current_dir(root)
+    // 4. Invoke `cf deploy` with isolated workspace, output, config, log, and cache paths
+    let (cf_bin, prefix_args) = resolve_cf_command(root);
+    let mut cmd = Command::new(&cf_bin);
+    cmd.current_dir(&cf_workspace)
         .args(prefix_args)
         .arg("deploy")
-        .arg("--config")
-        .arg(&wrangler_config)
-        .env("WRANGLER_LOG_PATH", &wrangler_logs)
-        .env("XDG_CONFIG_HOME", &wrangler_config_dir)
-        .env("XDG_CACHE_HOME", &wrangler_cache_dir);
+        .env("CF_SEND_TELEMETRY", "false")
+        .env("DO_NOT_TRACK", "1")
+        .env("WRANGLER_LOG_PATH", &cf_logs)
+        .env("XDG_CONFIG_HOME", &cf_config_dir)
+        .env("XDG_CACHE_HOME", &cf_cache_dir)
+        .env("OS_CF_DIST_DIR", &publish_dist)
+        .env("OS_CF_WORKER_ENTRY", worker_dir.join("entry.js"))
+        .env("OS_CF_REGISTRATION_MODE", &opts.registration)
+        .env("OS_CF_IMAGE_TRUST_SHA384", &trust_sha384)
+        .env("OS_CF_OMIT_BUILD", "1");
+    if let Some(name) = &opts.name {
+        cmd.env("OS_CF_WORKER_NAME", name);
+    }
 
-    if env::var_os("WRANGLER_DOCKER_BIN").is_none()
-        && !has_command("docker")
-        && has_command("podman")
-    {
+    // `cf` and its `cf-wrangler` build delegate read `WRANGLER_DOCKER_BIN` for container builds/pushes.
+    if let Some(docker_bin) = &resolved_docker_bin {
+        cmd.env("WRANGLER_DOCKER_BIN", docker_bin);
+    } else if let Some(env_docker) = env::var_os("WRANGLER_DOCKER_BIN") {
+        let p = PathBuf::from(&env_docker);
+        if !p.is_absolute() && p.components().count() > 1 {
+            cmd.env("WRANGLER_DOCKER_BIN", caller_cwd.join(p));
+        }
+    } else if !has_command("docker") && has_command("podman") {
         let shim = root.join("scripts/podman-docker.sh");
         cmd.env("WRANGLER_DOCKER_BIN", &shim);
         println!("Using Podman container build shim: {}", shim.display());
     }
-    if let Some(env_name) = &opts.env {
-        cmd.arg("--env").arg(env_name);
+    if let Some(mode_name) = &opts.mode {
+        cmd.arg("--mode").arg(mode_name);
     }
     if opts.dry_run {
-        let dry_out = paths::wrangler_dir()?.join("dry-run-out");
-        fs::create_dir_all(&dry_out)?;
-        cmd.arg("--dry-run").arg("--outdir").arg(&dry_out);
+        cmd.arg("--dry-run");
     }
-    cmd.args(&opts.wrangler_args);
+    cmd.args(&normalized_cf_args);
 
     let status = cmd
         .status()
-        .map_err(|e| format!("failed to run wrangler deploy: {e}"))?;
+        .map_err(|e| format!("failed to run cf deploy: {e}"))?;
     if !status.success() {
-        return Err(format!("wrangler deploy failed with {status}").into());
+        return Err(format!("cf deploy failed with {status}").into());
+    }
+
+    for (dir, had_before) in forbidden_repo_dirs.iter().zip(existed_before) {
+        if !had_before && dir.exists() {
+            return Err(format!(
+                "cf deploy unexpectedly created forbidden in-repo directory {}",
+                dir.display()
+            )
+            .into());
+        }
     }
 
     println!();
@@ -332,7 +457,72 @@ pub fn run(opts: DeployOptions) -> Result<()> {
     println!("  Release ID    {release_id}");
     println!("  Trust SHA384  {trust_sha384}");
     println!("  Registration  {}", opts.registration);
-    println!("  Wrangler Cfg  {}", wrangler_config.display());
+    println!("  CF Workspace  {}", cf_workspace.display());
     println!("  Assets Dir    {}", publish_dist.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unsafe_deploy_modes_and_passthrough_flags_and_resolves_secrets_file() {
+        let cwd = Path::new("/tmp/caller-dir");
+        assert!(validate_deploy_mode(Some("conformance")).is_err());
+        assert!(validate_deploy_mode(Some("oci-e2e")).is_err());
+        assert!(validate_deploy_mode(Some("staging")).is_ok());
+        assert!(validate_deploy_mode(None).is_ok());
+
+        for bad in [
+            vec!["--prebuilt"],
+            vec!["--prebuilt=true"],
+            vec!["--no-dry-run"],
+            vec!["--dry-run=false"],
+            vec!["--dry-run"],
+            vec!["--mode", "conformance"],
+            vec!["--mode=conformance"],
+            vec!["-m", "conformance"],
+            vec!["--config", "/etc/evil.ts"],
+            vec!["-c", "/etc/evil.ts"],
+        ] {
+            let args: Vec<String> = bad.into_iter().map(String::from).collect();
+            assert!(
+                normalize_cf_passthrough_args(&args, cwd).is_err(),
+                "expected rejection for {args:?}"
+            );
+        }
+
+        let ok = normalize_cf_passthrough_args(
+            &[
+                "--tag".into(),
+                "v1".into(),
+                "--secrets-file".into(),
+                "./deploy.env".into(),
+                "--secrets-file=nested/prod.json".into(),
+            ],
+            cwd,
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            vec![
+                "--tag",
+                "v1",
+                "--secrets-file",
+                "/tmp/caller-dir/./deploy.env",
+                "--secrets-file=/tmp/caller-dir/nested/prod.json",
+            ]
+        );
+    }
+
+    #[test]
+    fn resolves_relative_docker_bin_against_caller_cwd() {
+        let repo = paths::workspace_root();
+        let resolved =
+            resolve_docker_bin_arg(Path::new("./scripts/podman-docker.sh"), repo).unwrap();
+        assert!(resolved.is_absolute());
+        assert!(resolved.is_file());
+        assert!(resolve_docker_bin_arg(Path::new("./nonexistent-docker-bin"), repo).is_err());
+    }
 }

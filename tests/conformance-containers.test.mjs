@@ -54,6 +54,7 @@ for(const scenario of ['missing list','invalid list','already deleted','removal 
     else await assert.rejects(closing,scenario==='missing list'?/cleanup GET: 404.*missing endpoint/:scenario==='invalid list'?/cleanup GET: expected an array/:/still present after 1000 ms: owned/);
   } finally {await lease?.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await rm(dir,{recursive:true,force:true});}
 });
+// `cf` and its `cf-wrangler` delegate still read `WRANGLER_DOCKER_HOST` and `WRANGLER_DOCKER_BIN`.
 for(const selection of ['docker context','DOCKER_HOST','WRANGLER_DOCKER_HOST'])test('container ownership and cleanup through '+selection,async()=>{
   const dir=await mkdtemp(join(tmpdir(),'conformance-engine-')),socket=join(dir,'engine.sock');
   const containers=new Map([['existing',{Id:'existing',Labels:{}}]]),removed=[];let lease,created;

@@ -12,7 +12,9 @@ export default class OsWorker extends worker {
 export const OsAuthority = exports.OsAuthority;
 export const Machine = exports.Machine;
 export const JobRunner = exports.JobRunner;
+export const JobRunnerV2 = exports.JobRunnerV2;
 export const ModuleCompiler = exports.ModuleCompiler;
+export const ModuleCompilerV2 = exports.ModuleCompilerV2;
 export const StorageVolume = exports.StorageVolume;
 export const ClusterState = exports.ClusterState;
 export const OverlayRelay = exports.OverlayRelay;

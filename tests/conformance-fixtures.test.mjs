@@ -6,7 +6,10 @@ import { PassThrough } from 'node:stream';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { discoverChromium, writeDirectoryPermissionsPrefs, CdpTransport } from '../scripts/conformance/cdp.mjs';
-import { conformanceConfig, replaceExactly, compilerConfig, compilerImage, isSleep, sameSleep, withCleanup, directoryProfile, mountHandle, helperConnection, recordReattach, putFile, mountOutcome, startHeld, resumeHeld, heldState, heldRows, heldProbe } from '../scripts/conformance/fixtures.mjs';
+import { compilerImage, isSleep, sameSleep, withCleanup, directoryProfile, mountHandle, helperConnection, recordReattach, putFile, mountOutcome, startHeld, resumeHeld, heldState, heldRows, heldProbe } from '../scripts/conformance/fixtures.mjs';
+import cloudflareConfig from '../cloudflare.config.ts';
+import wranglerConfig from '../wrangler.config.ts';
+import { REPO_ROOT, defaultDistDir, workerOutDir } from '../scripts/paths.mjs';
 import { saveRun } from '../scripts/conformance/results.mjs';
 import { run, revision, ports, generatedFiles, requireProbeSuccess } from '../scripts/conformance/common.mjs';
 import { imageStore } from '../scripts/conformance/storage.mjs';
@@ -75,18 +78,98 @@ test('server and inspector ports are reserved together and then released',async(
   }
 });
 
-test('temporary configuration uses absolute paths, removes build/archive sections and rejects drift',async()=>{
-  const source=await readFile('wrangler.toml','utf8');
-  const config=conformanceConfig(source,'/tmp/repository',{distDir:'/tmp/target/os/dist',workerEntry:'/tmp/target/os/worker/entry.js'});
-  assert.match(config,/main = "\/tmp\/target\/os\/worker\/entry.js"/);
-  assert.match(config,/directory = "\/tmp\/target\/os\/dist"/);
-  assert(!config.includes('[build]'));assert(!config.includes('command = "cargo xtask'));
-  assert(!config.includes('containers/jobs'));assert(!config.includes('watch_dir ='));
-  assert.equal((config.match(/image_build_context/g)||[]).length,1);
-  assert.doesNotThrow(()=>conformanceConfig(source.replace('"crates/worker/entry.js"','"./crates/worker/entry.js"'),'/tmp/repository',{distDir:'/tmp/target/os/dist',workerEntry:'/tmp/target/os/worker/entry.js'}));
-  const build=source.match(/\[build\][\s\S]*?(?=\n\[)/)[0];
-  assert(!conformanceConfig(source.replace(build,'')+'\n'+build,'/tmp/repository',{distDir:'/tmp/target/os/dist',workerEntry:'/tmp/target/os/worker/entry.js'}).includes('watch_dir'));
-  for(const bad of [source.replace('class_name = "JobRunner"\nimage','image'),source.replace('directory = "./dist"','directory = "other"'),source.replaceAll('image_build_context = "."','image_build_context = "other"')])assert.throws(()=>conformanceConfig(bad,'/tmp/repository',{distDir:'/tmp/target/os/dist',workerEntry:'/tmp/target/os/worker/entry.js'}),/conformance config/);
+test('cloudflare and wrangler configs preserve default settings, target-dir isolation, durable-object containers, and isolate conformance/oci-e2e modes',()=>{
+  const envKeys=[
+    'OS_CONFORMANCE_COMPILER_DOCKERFILE',
+    'OS_OCI_E2E_ASSETS_DIR',
+    'OS_CF_WORKER_NAME',
+    'OS_CF_WORKER_ENTRY',
+    'OS_CF_DIST_DIR',
+    'OS_CF_REGISTRATION_MODE',
+    'OS_CF_IMAGE_TRUST_SHA384',
+    'OS_CF_DISABLE_CONTAINERS',
+    'OS_CF_OMIT_BUILD',
+  ];
+  const saved=Object.fromEntries(envKeys.map(k=>[k,process.env[k]]));
+  for(const k of envKeys)delete process.env[k];
+  try {
+    const defCf=cloudflareConfig({isPreview:false,mode:undefined});
+    const defWr=wranglerConfig({isPreview:false,mode:undefined});
+    assert.equal(defCf.worker.name,'os');
+    assert.equal(defCf.worker.entrypoint,join(workerOutDir(),'entry.js'));
+    assert.equal(defCf.worker.compatibilityDate,'2026-10-24');
+    assert.equal(defCf.worker.workersDev,false);
+    assert.equal(defCf.worker.previewUrls,false);
+    assert.deepEqual(defCf.containers.map(c=>c.name),['os-jobrunner-v2','os-modulecompiler-v2']);
+    for(const c of defCf.containers)assert.equal(c.schedulingPolicy,'durable-object');
+    assert.equal(defCf.containers[0].images.jobs.dockerfile,join(REPO_ROOT,'containers/jobs/Dockerfile'));
+    assert.equal(defCf.containers[0].images.jobs.buildContext,REPO_ROOT);
+    assert.equal(defCf.containers[1].images.compiler.dockerfile,join(REPO_ROOT,'containers/compiler/Dockerfile'));
+    assert.equal(defCf.containers[1].images.compiler.buildContext,REPO_ROOT);
+    assert.equal(defCf.worker.exports.JobRunner.container,undefined);
+    assert.equal(defCf.worker.exports.ModuleCompiler.container,undefined);
+    assert.equal(defCf.worker.exports.JobRunnerV2.container.name,'os-jobrunner-v2');
+    assert.equal(defCf.worker.exports.ModuleCompilerV2.container.name,'os-modulecompiler-v2');
+    assert.equal(defCf.worker.env.JOBS.exportName,'JobRunnerV2');
+    assert.equal(defCf.worker.env.COMPILER.exportName,'ModuleCompilerV2');
+    assert.equal(Object.keys(defCf.worker.exports).length,10);
+    assert.equal(defCf.worker.env.LOGIN_LIMIT.type,'rate-limit');
+    assert.equal(defCf.worker.env.LISTEN_LIMIT.type,'rate-limit');
+    assert.equal(defWr.build.command,'cargo xtask build --worker-only --no-cf-workspace');
+    assert.equal(defWr.build.cwd,REPO_ROOT);
+    assert.equal(defWr.build.watchDir.length,19);
+    assert.equal(defWr.assetsDirectory,defaultDistDir());
+    assert.deepEqual(defWr.dev,{localProtocol:'http',port:8787});
+
+    const stagingCf=cloudflareConfig({isPreview:false,mode:'staging'});
+    assert.equal(stagingCf.worker.name,'os-staging');
+    assert.equal(stagingCf.worker.workersDev,false);
+    assert.equal(stagingCf.worker.previewUrls,false);
+    assert.equal(stagingCf.worker.env.FILES.name,'os-files-staging');
+    assert.deepEqual(stagingCf.containers.map(c=>c.name),['os-staging-jobrunner-v2','os-staging-modulecompiler-v2']);
+    assert.equal(stagingCf.worker.env.JOBS.worker,'os-staging');
+    assert.equal(stagingCf.worker.env.COMPILER.worker,'os-staging');
+
+    process.env.OS_CF_WORKER_NAME='os-custom';
+    const customCf=cloudflareConfig({isPreview:false,mode:undefined});
+    assert.equal(customCf.worker.name,'os-custom');
+    assert.deepEqual(customCf.containers.map(c=>c.name),['os-custom-jobrunner-v2','os-custom-modulecompiler-v2']);
+    delete process.env.OS_CF_WORKER_NAME;
+
+    assert.throws(()=>cloudflareConfig({isPreview:false,mode:'Bad_Mode!'}),/Invalid Cloudflare config mode/);
+
+    const confCf=cloudflareConfig({isPreview:false,mode:'conformance'});
+    const confWr=wranglerConfig({isPreview:false,mode:'conformance'});
+    assert.equal(confCf.worker.name,'os-conformance');
+    assert.equal(confCf.worker.env.FILES.name,'os-files-conformance');
+    assert.equal(confWr.build,undefined);
+    assert.equal(confWr.assetsDirectory,defaultDistDir());
+    assert.deepEqual(confCf.containers.map(c=>c.name),['os-conformance-modulecompiler-v2']);
+    assert.equal(confCf.containers[0].schedulingPolicy,'durable-object');
+    assert.equal(confCf.worker.exports.JobRunnerV2.container,undefined);
+    assert.equal(confCf.worker.exports.ModuleCompilerV2.container.name,'os-conformance-modulecompiler-v2');
+    assert.equal(confCf.containers[0].images.compiler.dockerfile,join(REPO_ROOT,'containers/compiler/Dockerfile'));
+
+    const e2eCf=cloudflareConfig({isPreview:false,mode:'oci-e2e'});
+    const e2eWr=wranglerConfig({isPreview:false,mode:'oci-e2e'});
+    assert.equal(e2eCf.worker.name,'os-oci-e2e');
+    assert.equal(e2eCf.worker.workersDev,false);
+    assert.equal(e2eCf.worker.previewUrls,false);
+    assert.equal(e2eCf.worker.env.FILES.name,'os-files-e2e');
+    assert.equal(e2eCf.containers,undefined);
+    assert.equal(e2eWr.build,undefined);
+
+    process.env.OS_CF_REGISTRATION_MODE='invalid';
+    assert.throws(()=>cloudflareConfig({isPreview:false,mode:undefined}),/Invalid OS_CF_REGISTRATION_MODE/);
+    delete process.env.OS_CF_REGISTRATION_MODE;
+
+    process.env.OS_CF_IMAGE_TRUST_SHA384='not-a-sha384';
+    assert.throws(()=>cloudflareConfig({isPreview:false,mode:undefined}),/Invalid OS_CF_IMAGE_TRUST_SHA384/);
+    process.env.OS_CF_IMAGE_TRUST_SHA384='a'.repeat(96);
+    assert.equal(cloudflareConfig({isPreview:false,mode:undefined}).worker.env.OS_IMAGE_TRUST_SHA384.value,'a'.repeat(96));
+  } finally {
+    for(const k of envKeys){if(saved[k]===undefined)delete process.env[k];else process.env[k]=saved[k];}
+  }
 });
 
 test('fixture writes use provider chunk sizes and integer indices beyond 64 KiB',async()=>{
@@ -168,15 +251,34 @@ test('all ABI errno names are covered by the probe mapping (ENODATA uses the nam
   for(const name of abi.split('pub enum Errno {')[1].split('}')[0].match(/E[A-Z0-9]+/g))assert(platform.includes(`"${name}"`),name);
 });
 
-test('replacement paths preserve dollar replacement tokens for regex and string patterns',async()=>{
-  const root="/tmp/$&-$1-$$-$`-$'/repository";
-  assert.equal(replaceExactly('x',/x/,root,'test'),root);
-  assert.equal(replaceExactly('x','x',root,'test'),root);
-  const distDir="/tmp/$&-$1-$$-$`-$'/os/dist";
-  const workerEntry="/tmp/$&-$1-$$-$`-$'/os/worker/entry.js";
-  const config=conformanceConfig(await readFile('wrangler.toml','utf8'),root,{distDir,workerEntry});
-  assert(config.includes('directory = '+JSON.stringify(distDir)));
-  assert(config.includes('main = '+JSON.stringify(workerEntry)));
+test('conformance and oci-e2e env overrides preserve special path characters and stay mode-scoped',()=>{
+  const prevCompiler=process.env.OS_CONFORMANCE_COMPILER_DOCKERFILE;
+  const prevAssets=process.env.OS_OCI_E2E_ASSETS_DIR;
+  const prevDist=process.env.OS_CF_DIST_DIR;
+  const specialDockerfile='/tmp/quoted"back\\slash-$&-$1/Compiler.Dockerfile';
+  const specialAssets="/tmp/$&-$1-$$-$`-$'/assets";
+  delete process.env.OS_CF_DIST_DIR;
+  process.env.OS_CONFORMANCE_COMPILER_DOCKERFILE=specialDockerfile;
+  process.env.OS_OCI_E2E_ASSETS_DIR=specialAssets;
+  try {
+    // Default mode ignores mode-specific overrides.
+    const defCf=cloudflareConfig({isPreview:false,mode:undefined});
+    const defWr=wranglerConfig({isPreview:false,mode:undefined});
+    assert.equal(defCf.containers.find(c=>c.name==='os-modulecompiler-v2').images.compiler.dockerfile,join(REPO_ROOT,'containers/compiler/Dockerfile'));
+    assert.equal(defWr.assetsDirectory,defaultDistDir());
+
+    // Conformance mode picks up exact compiler Dockerfile path verbatim.
+    const confCf=cloudflareConfig({isPreview:false,mode:'conformance'});
+    assert.equal(confCf.containers[0].images.compiler.dockerfile,specialDockerfile);
+
+    // OCI E2E mode picks up exact assets directory path verbatim.
+    const e2eWr=wranglerConfig({isPreview:false,mode:'oci-e2e'});
+    assert.equal(e2eWr.assetsDirectory,specialAssets);
+  } finally {
+    if(prevCompiler===undefined)delete process.env.OS_CONFORMANCE_COMPILER_DOCKERFILE;else process.env.OS_CONFORMANCE_COMPILER_DOCKERFILE=prevCompiler;
+    if(prevAssets===undefined)delete process.env.OS_OCI_E2E_ASSETS_DIR;else process.env.OS_OCI_E2E_ASSETS_DIR=prevAssets;
+    if(prevDist===undefined)delete process.env.OS_CF_DIST_DIR;else process.env.OS_CF_DIST_DIR=prevDist;
+  }
 });
 
 test('directory-handle attaches reuse the registered source_id for alias and re-attach',async()=>{
@@ -309,13 +411,6 @@ test('held probe: a cancelled probe that never exits is recorded and stops the f
     assert.match(failure?.message??'',/cancelled probe did not exit within 100 ms/);
     assert.equal(step(rows,'completion').errno,'ETIMEDOUT');assert.equal(step(rows,'exit').errno,'ETIMEDOUT');
   } finally {globalThis.window=previous;}
-});
-
-test('compiler rewrite uses the same literal escaping as initial configuration',async()=>{
-  const root='/tmp/quoted"back\\slash-$&';
-  const config=conformanceConfig(await readFile('wrangler.toml','utf8'),root);
-  const rewritten=compilerConfig(config,root,'/tmp/Compiler.Dockerfile');
-  assert(rewritten.includes('image = "/tmp/Compiler.Dockerfile"'));
 });
 
 test('failed re-attach is saved and stops the next dependent probe immediately',async()=>{

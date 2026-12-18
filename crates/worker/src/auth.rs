@@ -582,7 +582,7 @@ pub fn forwarded_https(cf_visitor: Option<&str>, x_forwarded_proto: Option<&str>
 /// Resolve the canonical client-facing `(origin, is_https)` for `url` and forwarded-proto headers.
 /// Never downgrades an `https://` URL to `http://` and never alters hostname/authority; strictly
 /// upgrades `http://<host>` -> `https://<host>` when behind a TLS-terminating tunnel/proxy (e.g.
-/// `cloudflared` -> local `wrangler dev`, `#157`).
+/// `cloudflared` -> local `cf dev`, `#157`).
 pub fn effective_origin_parts(
     url: &Url,
     cf_visitor: Option<&str>,
@@ -606,7 +606,7 @@ pub fn effective_origin_parts(
 /// Verify that a present `Origin` header matches the target request origin.
 /// On production `https://` and direct `http://`, requires exact byte equality with `url.origin()`.
 /// When `url.scheme() == "http"` is upgraded to `https://` via forwarded-HTTPS headers, accepts
-/// either the canonical `https://<host>` origin OR Wrangler `ProxyWorker`'s same-host `http://<host>`
+/// either the canonical `https://<host>` origin OR the local dev proxy's same-host `http://<host>`
 /// rewrite (`#157`), while still rejecting missing origins or any different host/port.
 pub fn origin_header_matches(
     origin_hdr: Option<&str>,
@@ -1391,7 +1391,7 @@ mod tests {
             None
         ));
 
-        // 2. HTTPS tunnel -> local wrangler dev (`http://pubdev.louisfly.icu/...` + CF-Visitor / X-Forwarded-Proto).
+        // 2. HTTPS tunnel -> local cf dev (`http://pubdev.louisfly.icu/...` + CF-Visitor / X-Forwarded-Proto).
         let tunneled = Url::parse("http://pubdev.louisfly.icu/api/cloud-auth/login").unwrap();
         let cf_https = Some(r#"{"scheme":"https"}"#);
         assert_eq!(
@@ -1402,7 +1402,7 @@ mod tests {
             effective_origin_parts(&tunneled, None, Some("https, http")),
             ("https://pubdev.louisfly.icu".to_string(), true)
         );
-        // Accepts canonical external https:// Origin AND Wrangler ProxyWorker's same-host http:// rewrite.
+        // Accepts canonical external https:// Origin AND the local dev proxy's same-host http:// rewrite.
         assert!(origin_header_matches(
             Some("https://pubdev.louisfly.icu"),
             &tunneled,

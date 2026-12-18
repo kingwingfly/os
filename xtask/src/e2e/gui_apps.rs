@@ -1966,8 +1966,8 @@ fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
         close_surface(page, "editor")?;
         wait_terminal_idle_after(&term, seq)?;
 
-        // 8. Live Wrangler named `cloudfs` claim metadata cache reuse & RWX visibility.
-        if ctx.is_wrangler {
+        // 8. Live Worker named `cloudfs` claim metadata cache reuse & RWX visibility.
+        if ctx.is_worker {
             let pw = ctx.root_password()?;
             let mut api = ctx.http_client()?;
             let login = ctx.login_root(&mut api)?;
@@ -2143,7 +2143,7 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
 
         // Check server-side /api/file SVG sandbox headers on an explicit named `cloudfs` claim.
-        if ctx.is_wrangler {
+        if ctx.is_worker {
             let mut api = ctx.http_client()?;
             ensure(ctx.login_root(&mut api)?.ok(), "root login for SVG check failed")?;
             let svg_slug = format!("svg-{}", &suffix[..suffix.len().min(16)]);
@@ -3166,7 +3166,7 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
     }
     page.set_viewport(1440, 1000, false, 1.0)?;
 
-    // 3. `/login.html` zero-kernel boot, theme persistence, segmented Desktop/Shell target switch, mobile scroll & Wrangler Cloud scopes.
+    // 3. `/login.html` zero-kernel boot, theme persistence, segmented Desktop/Shell target switch, mobile scroll & Worker Cloud scopes.
     let login_page = ctx.context.new_page()?;
     login_page.clear_requests();
     login_page.navigate(&format!("{url}/login.html?target=https://example.invalid"))?;
@@ -3255,8 +3255,8 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
     login_page.set_viewport(1440, 1000, false, 1.0)?;
 
-    // Wrangler Cloud sign-in failure + custom Requested Scopes activating cloud.mount & devattach@archive while keeping devattach@snd inactive!
-    if ctx.is_wrangler {
+    // Worker Cloud sign-in failure + custom Requested Scopes activating cloud.mount & devattach@archive while keeping devattach@snd inactive!
+    if ctx.is_worker {
         ctx.ensure_root_bootstrapped()?;
         let pw = ctx.root_password()?;
         login_page.navigate(&format!("{url}/login.html"))?;
@@ -4621,8 +4621,8 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
     drop(seat_page);
     drop(seat_ctx);
 
-    // 5. Live Wrangler multi-context `/api/ws/channels` + Preview -> Present handoff + staged PDF `/mnt/public` EROFS.
-    if ctx.is_wrangler {
+    // 5. Live Worker multi-context `/api/ws/channels` + Preview -> Present handoff + staged PDF `/mnt/public` EROFS.
+    if ctx.is_worker {
         let live_user = format!("live{suffix}");
         let live_pw = format!("live-pass-{suffix}");
         let live_dir = format!("/live-{suffix}");

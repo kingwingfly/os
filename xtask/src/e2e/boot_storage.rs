@@ -1,4 +1,4 @@
-//! Browser-only and live-Wrangler Boot & Storage E2E suites ported from Playwright:
+//! Browser-only and live-Worker Boot & Storage E2E suites ported from Playwright:
 //! - `linux-boot-crypttab`: LUKS2 `cryptsetup`, Stage 1 `/etc/crypttab` + `/etc/fstab`
 //!   auto-unlock/auto-mount, BLS/oneshot, Settings boot/crypt UI, and `/console.html` Stage 0
 //!   keyboard menu.
@@ -9,7 +9,7 @@
 //! - `cowfs-tools-offline`: Offline OPFS WASI `mkfs.cowfs` / `subvol` / `snapshot` / `fork` /
 //!   `send | receive` / `send --archive` + `losetup` + `cowfsck --archive` (`C-01..09`) and
 //!   multi-tab `ForkOnBusy` root isolation & recovery (`B-04..07`).
-//! - `wrangler-storage-uploads`: Live Wrangler `/api/pwrite` chunked streaming / SHA-256 /
+//! - `worker-storage-uploads`: Live Worker `/api/pwrite` chunked streaming / SHA-256 /
 //!   `EBUSY` / resume / unlink invalidation, browser Files `Upload` filechooser + resume/cancel,
 //!   live `/api/fs/data` + `/api/file` Range `io.max` pacing, and `/api/sys` cookie/CSRF/Range
 //!   invariants.
@@ -64,8 +64,8 @@ pub fn suites() -> Vec<Suite> {
             run: cowfs_tools_offline,
         },
         Suite {
-            name: "wrangler-storage-uploads",
-            run: wrangler_storage_uploads,
+            name: "worker-storage-uploads",
+            run: worker_storage_uploads,
         },
     ]
 }
@@ -3158,7 +3158,7 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
 }
 
 // ============================================================================
-// Suite 4: wrangler-storage-uploads (live Wrangler only; skips under --dist)
+// Suite 4: worker-storage-uploads (live Worker only; skips under --dist)
 // ============================================================================
 
 fn url_encode_path(path: &str) -> String {
@@ -3423,17 +3423,17 @@ fn build_chunked_bytes() -> Vec<u8> {
     bytes
 }
 
-fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
-    if !ctx.is_wrangler {
+fn worker_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
+    if !ctx.is_worker {
         eprintln!(
-            "SKIP wrangler-storage-uploads (requires live Wrangler --url, skipping under --dist)"
+            "SKIP worker-storage-uploads (requires live Worker --url, skipping under --dist)"
         );
         return Ok(());
     }
     let root_pw = ctx.root_password()?;
     let tag = unique_suffix();
 
-    // --- Part A: Live Wrangler /api/pwrite slow streaming, replace visibility, SHA-256, EBUSY, resume, unlink ---
+    // --- Part A: Live Worker /api/pwrite slow streaming, replace visibility, SHA-256, EBUSY, resume, unlink ---
     {
         let mut admin = http_root_client(ctx, &root_pw)?;
         let mut reader = http_root_client(ctx, &root_pw)?;

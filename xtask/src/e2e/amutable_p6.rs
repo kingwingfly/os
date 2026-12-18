@@ -1,4 +1,4 @@
-//! Phase 6 (#137) Live Browser Wrangler E2E Suite:
+//! Phase 6 (#137) Live Browser Worker E2E Suite:
 //! Varlink IPC Control Plane, OpenAPI 3.1 Introspection, Local `SO_PEERCRED` & Remote Cloud IAM
 //! Authorization Matrix, Honest Browser `SoftwareVault` TPM2 Boundary, and Remote Varlink over
 //! `pqc-tunnel` E2EE Stream.
@@ -13,7 +13,7 @@
 //! 3. Honest browser `SoftwareVault` TPM2 hardware boundary (`systemd-creds has-tpm2`,
 //!    `io.systemd.Credentials.HasTpm2`, `systemd-cryptenroll --tpm2-device=list`,
 //!    `systemd-repart` `Encrypt=tpm2` fail-closed diagnostic, and `window.os.vaultStatus()`).
-//! 4. Live Wrangler `GET /api/varlink/openapi`, `POST /api/varlink/authorize`, and browser
+//! 4. Live Worker `GET /api/varlink/openapi`, `POST /api/varlink/authorize`, and browser
 //!    `window.os.varlink.callRemotePqcTunnel(...)` over real `dist/pqc_tunnel_bg.wasm` Stream E2EE
 //!    with real RFC 9964 `ML-DSA-87` Service Account JWTs (owner vs viewer RBAC).
 
@@ -784,9 +784,9 @@ fn phase6_varlink_and_tpm2_boundary(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
 
     // -----------------------------------------------------------------------
-    // 4. Browser Remote Varlink over `pqc-tunnel` E2EE + Live Wrangler Cloud IAM RBAC
+    // 4. Browser Remote Varlink over `pqc-tunnel` E2EE + Live Worker Cloud IAM RBAC
     // -----------------------------------------------------------------------
-    if ctx.is_wrangler {
+    if ctx.is_worker {
         let mut anon = ctx.http_client()?;
 
         // 4a. Verify `GET {url}/api/varlink/openapi` returns valid OpenAPI 3.1.0 JSON.

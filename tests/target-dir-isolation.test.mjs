@@ -1,28 +1,33 @@
 // Automated regression guard for the unified Cargo target-dir layout (`<TARGET_DIR>/os/*`).
-// Verifies that zero compiled outputs, Worker bundles, Wrangler state, dev secrets, or build
+// Verifies that zero compiled outputs, Worker bundles, `cf` state/outputs, dev secrets, or build
 // caches target the repository working tree or `$HOME/.cache`.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, rmSync, mkdtempSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   REPO_ROOT,
   abiCheckDir,
   cargoTargetDir,
+  cfCacheDir,
+  cfConfigDir,
+  cfDir,
+  cfDryRunDir,
+  cfLogsDir,
+  cfStateDir,
+  cfWorkspaceDir,
   defaultDistDir,
   devDir,
   osOutDir,
+  prepareCfWorkspace,
   shellCacheDir,
   testWasmDir,
   workerOutDir,
-  wranglerConfigPath,
-  wranglerDir,
-  wranglerLogsDir,
-  wranglerStateDir,
 } from '../scripts/paths.mjs';
-import { conformanceConfig } from '../scripts/conformance/fixtures.mjs';
+import cloudflareConfig from '../cloudflare.config.ts';
+import wranglerConfig from '../wrangler.config.ts';
 
 function isWithin(parent, child) {
   const rel = relative(resolve(parent), resolve(child));
@@ -53,10 +58,13 @@ test('all unified OS output paths resolve strictly inside <TARGET_DIR>/os and ou
   const resolvedPaths = {
     dist: defaultDistDir(),
     worker: workerOutDir(),
-    wrangler: wranglerDir(),
-    wranglerConfig: wranglerConfigPath(),
-    wranglerState: wranglerStateDir(),
-    wranglerLogs: wranglerLogsDir(),
+    cf: cfDir(),
+    cfWorkspace: cfWorkspaceDir(),
+    cfDryRun: cfDryRunDir(),
+    cfState: cfStateDir(),
+    cfLogs: cfLogsDir(),
+    cfConfig: cfConfigDir(),
+    cfCache: cfCacheDir(),
     dev: devDir(),
     shellCache: shellCacheDir(),
     testWasm: testWasmDir(),
@@ -72,31 +80,38 @@ test('all unified OS output paths resolve strictly inside <TARGET_DIR>/os and ou
     assert.ok(!isWithin(join(REPO_ROOT, 'dist'), p), `${label} (${p}) must never target <repo>/dist`);
     assert.ok(!isWithin(join(REPO_ROOT, 'crates/worker/build'), p), `${label} (${p}) must never target <repo>/crates/worker/build`);
     assert.ok(!isWithin(join(REPO_ROOT, '.wrangler'), p), `${label} (${p}) must never target <repo>/.wrangler`);
+    assert.ok(!isWithin(join(REPO_ROOT, '.cloudflare'), p), `${label} (${p}) must never target <repo>/.cloudflare`);
+    assert.ok(!isWithin(join(REPO_ROOT, '.cf'), p), `${label} (${p}) must never target <repo>/.cf`);
     if (!allowInRepo && (label !== 'dist' || !process.env.OS_DIST_DIR)) {
       assert.ok(!isWithin(REPO_ROOT, p), `${label} (${p}) must live outside repo root ${REPO_ROOT}`);
     }
   }
 });
 
-test('conformanceConfig defaults to unified <TARGET_DIR>/os/{dist,worker/entry.js} paths', async () => {
-  const template = await readFile(join(REPO_ROOT, 'wrangler.toml'), 'utf8');
-  const rendered = conformanceConfig(template, REPO_ROOT);
-  assert.ok(rendered.includes(`directory = ${JSON.stringify(defaultDistDir())}`), 'conformanceConfig must point assets.directory to defaultDistDir()');
-  assert.ok(rendered.includes(`main = ${JSON.stringify(join(workerOutDir(), 'entry.js'))}`), 'conformanceConfig must point main to workerOutDir()/entry.js');
-  assert.ok(!rendered.includes('directory = "./dist"'));
+test('cloudflare.config.ts and wrangler.config.ts default to unified <TARGET_DIR>/os/{dist,worker/entry.js} paths', () => {
+  for (const mode of [undefined, 'conformance']) {
+    const cf = cloudflareConfig({ isPreview: false, mode });
+    const wr = wranglerConfig({ isPreview: false, mode });
+    assert.equal(cf.worker.entrypoint, join(workerOutDir(), 'entry.js'));
+    assert.equal(wr.assetsDirectory, defaultDistDir());
+    assert.notEqual(cf.worker.entrypoint, './crates/worker/entry.js');
+    assert.notEqual(wr.assetsDirectory, './dist');
+  }
 });
 
-test('obsolete JS build/setup/deploy scripts and forbidden in-repo build outputs are absent', () => {
+test('obsolete JS build/setup/deploy scripts, legacy wrangler.toml, and forbidden in-repo outputs are absent', () => {
   for (const obsolete of [
     'scripts/build.mjs',
     'scripts/build-shell.mjs',
     'scripts/setup.mjs',
     'scripts/deploy.mjs',
+    'wrangler.toml',
   ]) {
-    assert.ok(!existsSync(join(REPO_ROOT, obsolete)), `obsolete script must be deleted: ${obsolete}`);
+    assert.ok(!existsSync(join(REPO_ROOT, obsolete)), `obsolete file must be deleted: ${obsolete}`);
   }
-  assert.ok(!existsSync(join(REPO_ROOT, 'crates/worker/build')), 'repo must not contain crates/worker/build');
-  assert.ok(!existsSync(join(REPO_ROOT, '.wrangler')), 'repo must not contain .wrangler');
+  for (const forbidden of ['crates/worker/build', '.wrangler', '.cloudflare', '.cf']) {
+    assert.ok(!existsSync(join(REPO_ROOT, forbidden)), `repo must not contain ${forbidden}`);
+  }
 });
 
 test('zero hardcoded /home/ai/target, ~/.cache/os/build, or active crates/worker/build references remain', async () => {
@@ -105,6 +120,7 @@ test('zero hardcoded /home/ai/target, ~/.cache/os/build, or active crates/worker
     'tests/target-dir-isolation.test.mjs',
     'xtask/src/paths.rs',
     'xtask/src/worker.rs',
+    'xtask/src/deploy.rs',
   ]);
   const violations = [];
 
@@ -132,17 +148,48 @@ test('zero hardcoded /home/ai/target, ~/.cache/os/build, or active crates/worker
   assert.deepEqual(violations, [], `target-dir isolation violations:\n${violations.join('\n')}`);
 });
 
-test('wrangler.toml disables workers.dev and preview URLs', async () => {
-  const toml = await readFile(join(REPO_ROOT, 'wrangler.toml'), 'utf8');
-  assert.match(toml, /^workers_dev\s*=\s*false$/m, 'wrangler.toml must set workers_dev = false');
-  assert.doesNotMatch(toml, /^workers_dev\s*=\s*true$/m, 'wrangler.toml must not enable workers_dev');
-  assert.match(toml, /^preview_urls\s*=\s*false$/m, 'wrangler.toml must keep preview_urls = false');
+test('cloudflare.config.ts disables workers.dev & preview URLs and uses durable-object container scheduling', () => {
+  for (const mode of [undefined, 'staging', 'conformance', 'oci-e2e']) {
+    const cf = cloudflareConfig({ isPreview: false, mode });
+    assert.equal(cf.worker.workersDev, false, `workersDev must be false in mode ${String(mode)}`);
+    assert.equal(cf.worker.previewUrls, false, `previewUrls must be false in mode ${String(mode)}`);
+    assert.equal(cf.worker.exports.JobRunner.container, undefined, 'legacy JobRunner must stay container-less');
+    assert.equal(cf.worker.exports.ModuleCompiler.container, undefined, 'legacy ModuleCompiler must stay container-less');
+    for (const container of cf.containers ?? []) {
+      assert.equal(
+        container.schedulingPolicy,
+        'durable-object',
+        `container ${container.name} must use durable-object scheduling (zero legacy scheduling)`,
+      );
+      assert.equal(container.image, undefined, `container ${container.name} must use named images, not legacy image`);
+      assert.ok(container.images && Object.keys(container.images).length > 0, `container ${container.name} must declare images`);
+    }
+  }
+});
+
+test('prepareCfWorkspace rejects in-repo directories and stages isolated config wrappers outside repo', async () => {
+  assert.throws(() => prepareCfWorkspace(REPO_ROOT), /overlapping repository root/);
+  assert.throws(() => prepareCfWorkspace(join(REPO_ROOT, 'sub-cf-workspace')), /inside repository root/);
+  const scratch = mkdtempSync(join(tmpdir(), 'os-cf-ws-test-'));
+  try {
+    const ws = prepareCfWorkspace(join(scratch, 'ws'));
+    assert.ok(existsSync(join(ws, 'package.json')));
+    assert.ok(existsSync(join(ws, 'cloudflare.config.ts')));
+    assert.ok(existsSync(join(ws, 'wrangler.config.ts')));
+    const cfShim = await readFile(join(ws, 'cloudflare.config.ts'), 'utf8');
+    assert.match(cfShim, /export \{ default \} from "file:\/\//);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
 
 test('scripts/paths.mjs rejects in-repo and $HOME/.cache targets consistently with Rust paths.rs', async () => {
   const { validateIsolatedDefaultDir } = await import('../scripts/paths.mjs');
   assert.throws(() => validateIsolatedDefaultDir(join(REPO_ROOT, 'target/os/dist')), /inside repository root/);
   assert.throws(() => validateIsolatedDefaultDir(join(REPO_ROOT, 'dist'), { isOverride: true }), /forbidden in-repo/);
+  assert.throws(() => validateIsolatedDefaultDir(join(REPO_ROOT, '.wrangler'), { isOverride: true }), /forbidden in-repo/);
+  assert.throws(() => validateIsolatedDefaultDir(join(REPO_ROOT, '.cloudflare'), { isOverride: true }), /forbidden in-repo/);
+  assert.throws(() => validateIsolatedDefaultDir(join(REPO_ROOT, '.cf'), { isOverride: true }), /forbidden in-repo/);
   assert.throws(() => validateIsolatedDefaultDir(REPO_ROOT, { isOverride: true }), /overlapping repository root/);
   assert.throws(() => validateIsolatedDefaultDir(join(homedir(), '.cache/os/build')), /\$HOME\/\.cache/);
 });
