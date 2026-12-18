@@ -8314,6 +8314,14 @@ async function dispatch(message, host, tab, internal = false) {
     case 'kfd_set_cloexec': kernel.kfd_set_cloexec(args.pid, args.kfd, !!args.cloexec); return null;
     case 'kfd_is_cloexec': return kernel.kfd_is_cloexec(args.pid, args.kfd);
     case 'kfd_close': await kernel.kfd_close(args.pid, args.kfd); return null;
+    case 'thread_spawn': return kernel.thread_spawn(args.tgid, args.clearChildTid ?? undefined, args.initialMask ?? 0);
+    case 'thread_exit': return kernel.thread_exit(args.tgid, args.tid);
+    case 'exit_group': return kernel.exit_group(args.tgid, args.callerTid, args.code ?? 0, args.signal ?? undefined);
+    case 'tgkill': return kernel.tgkill(args.callerTgid, args.targetTgid, args.targetTid, args.signal);
+    case 'addr_space': return kernel.addr_space(args.pid);
+    case 'anon_poll': return kernel.anon_poll(args.pid, args.kfd);
+    case 'uring_ring_meta': return kernel.uring_ring_meta(args.pid, args.ringKfd);
+    case 'uring_enter': return await kernel.uring_enter(args.pid, args.ringKfd, typeof args.req === 'string' ? args.req : JSON.stringify(args.req));
     case 'pty_register': kernel.pty_register(args.index, args.uid ?? 0, args.gid ?? 0, args.mode ?? 0o600); return null;
     case 'pty_close': return kernel.pty_close(args.index);
     case 'proc_resolve_exec': return await kernel.proc_resolve_exec(args.pid, args.file, typeof args.argv === 'string' ? args.argv : JSON.stringify(args.argv ?? []), args.pathEnv ?? undefined, !!args.searchPath);

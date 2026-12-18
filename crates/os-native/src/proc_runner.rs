@@ -12,7 +12,7 @@ use crate::signals::{
 use abi::Errno;
 use os_kernel::scheduler::{DEFAULT_SLICE_USEC, SliceDecision};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use wasmtime::{
@@ -192,30 +192,18 @@ impl GuestMem {
         }
     }
 
+    pub fn is_shared(&self) -> bool {
+        matches!(self, Self::Shared(_))
+    }
+
     pub fn read_bytes(&self, store: impl AsContext, ptr: u32, len: u32) -> Result<Vec<u8>, Errno> {
-        let start = ptr as usize;
-        let end = start.checked_add(len as usize).ok_or(Errno::EINVAL)?;
         match self {
             Self::Regular(m) => {
                 let data = m.data(&store);
-                if end > data.len() {
-                    return Err(Errno::EINVAL);
-                }
-                Ok(data[start..end].to_vec())
+                let range = crate::shared_mem::checked_wasm32_range(ptr, len, data.len())?;
+                Ok(data[range].to_vec())
             }
-            Self::Shared(m) => {
-                let cells = m.data();
-                if end > cells.len() {
-                    return Err(Errno::EINVAL);
-                }
-                let mut out = vec![0u8; len as usize];
-                for (dst, cell) in out.iter_mut().zip(&cells[start..end]) {
-                    // SAFETY: single guest thread owns this process's Wasm store; shared memory is
-                    // used strictly to satisfy WASIX `dash.wasm` imported memory type.
-                    *dst = unsafe { *cell.get() };
-                }
-                Ok(out)
-            }
+            Self::Shared(m) => crate::shared_mem::read_bytes_atomic(m, ptr, len),
         }
     }
 
@@ -225,28 +213,92 @@ impl GuestMem {
         ptr: u32,
         src: &[u8],
     ) -> Result<(), Errno> {
-        let start = ptr as usize;
-        let end = start.checked_add(src.len()).ok_or(Errno::EINVAL)?;
         match self {
             Self::Regular(m) => {
+                let len_u32 = u32::try_from(src.len()).map_err(|_| Errno::EINVAL)?;
                 let data = m.data_mut(&mut store);
-                if end > data.len() {
-                    return Err(Errno::EINVAL);
-                }
-                data[start..end].copy_from_slice(src);
+                let range = crate::shared_mem::checked_wasm32_range(ptr, len_u32, data.len())?;
+                data[range].copy_from_slice(src);
                 Ok(())
             }
-            Self::Shared(m) => {
-                let cells = m.data();
-                if end > cells.len() {
-                    return Err(Errno::EINVAL);
-                }
-                for (cell, &byte) in cells[start..end].iter().zip(src.iter()) {
-                    // SAFETY: see `read_bytes`.
-                    unsafe { *cell.get() = byte };
-                }
-                Ok(())
+            Self::Shared(m) => crate::shared_mem::write_bytes_atomic(m, ptr, src),
+        }
+    }
+
+    pub fn read_atomic_u32(
+        &self,
+        store: impl AsContext,
+        ptr: u32,
+        order: Ordering,
+    ) -> Result<u32, Errno> {
+        if !ptr.is_multiple_of(4) {
+            return Err(Errno::EINVAL);
+        }
+        match self {
+            Self::Regular(_) => self.read_u32(store, ptr),
+            Self::Shared(m) => crate::shared_mem::read_atomic_u32(m, ptr, order),
+        }
+    }
+
+    pub fn write_atomic_u32(
+        &self,
+        store: impl AsContextMut,
+        ptr: u32,
+        val: u32,
+        order: Ordering,
+    ) -> Result<(), Errno> {
+        if !ptr.is_multiple_of(4) {
+            return Err(Errno::EINVAL);
+        }
+        match self {
+            Self::Regular(_) => self.write_u32(store, ptr, val),
+            Self::Shared(m) => crate::shared_mem::write_atomic_u32(m, ptr, val, order),
+        }
+    }
+
+    pub fn read_atomic_u32_words(
+        &self,
+        store: impl AsContext,
+        ptr: u32,
+        count: usize,
+        order: Ordering,
+    ) -> Result<Vec<u32>, Errno> {
+        if !ptr.is_multiple_of(4) {
+            return Err(Errno::EINVAL);
+        }
+        match self {
+            Self::Regular(_) => {
+                let byte_len = u32::try_from(count.checked_mul(4).ok_or(Errno::EINVAL)?)
+                    .map_err(|_| Errno::EINVAL)?;
+                let raw = self.read_bytes(store, ptr, byte_len)?;
+                Ok(raw
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect())
             }
+            Self::Shared(m) => crate::shared_mem::read_atomic_u32_words(m, ptr, count, order),
+        }
+    }
+
+    pub fn write_atomic_u32_words(
+        &self,
+        mut store: impl AsContextMut,
+        ptr: u32,
+        words: &[u32],
+        order: Ordering,
+    ) -> Result<(), Errno> {
+        if !ptr.is_multiple_of(4) {
+            return Err(Errno::EINVAL);
+        }
+        match self {
+            Self::Regular(_) => {
+                let mut raw = Vec::with_capacity(words.len() * 4);
+                for &w in words {
+                    raw.extend_from_slice(&w.to_le_bytes());
+                }
+                self.write_bytes(&mut store, ptr, &raw)
+            }
+            Self::Shared(m) => crate::shared_mem::write_atomic_u32_words(m, ptr, words, order),
         }
     }
 
@@ -370,10 +422,12 @@ impl ResourceLimiter for StoreMemoryLimiter {
     }
 }
 
-/// Host trap error used to unwind Wasm execution on `proc_exit`, fatal signal, `execve`, or `SignalJump`.
+/// Host trap error used to unwind Wasm execution on `proc_exit`, `thread_exit`, fatal signal,
+/// `execve`, or `SignalJump`.
 #[derive(Debug)]
 pub enum GuestControlFlow {
     Exit { code: i32, signal: Option<u8> },
+    ThreadExit { code: i32 },
     ExecReplaced(Box<LoadedImage>),
     SignalJump { snapshot_ptr: u32, value: u64 },
 }
@@ -382,6 +436,7 @@ impl std::fmt::Display for GuestControlFlow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Exit { code, signal } => write!(f, "exit(code={code}, signal={signal:?})"),
+            Self::ThreadExit { code } => write!(f, "thread_exit(code={code})"),
             Self::ExecReplaced(img) => write!(f, "exec({})", img.resolved_path),
             Self::SignalJump { .. } => write!(f, "signal_jump"),
         }
@@ -455,13 +510,231 @@ pub struct AsyncifyState {
     pub scratch_mem: Option<Memory>,
 }
 
-/// Per-process Wasmtime `Store` host state.
+/// Thread-safe POSIX file descriptor table shared across all OS threads in one TGID.
+#[derive(Clone, Default)]
+pub struct SharedGuestFds(Arc<Mutex<BTreeMap<u32, GuestFdEntry>>>);
+
+impl SharedGuestFds {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_map(map: BTreeMap<u32, GuestFdEntry>) -> Self {
+        Self(Arc::new(Mutex::new(map)))
+    }
+
+    pub fn get(&self, fd: &u32) -> Option<GuestFdEntry> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(fd).cloned()
+    }
+
+    pub fn insert(&self, fd: u32, entry: GuestFdEntry) -> Option<GuestFdEntry> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(fd, entry)
+    }
+
+    pub fn remove(&self, fd: &u32) -> Option<GuestFdEntry> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(fd)
+    }
+
+    pub fn contains_key(&self, fd: &u32) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).contains_key(fd)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    pub fn snapshot(&self) -> BTreeMap<u32, GuestFdEntry> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn keys_vec(&self) -> Vec<u32> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    pub fn lowest_fd(&self, min: u32) -> Result<u32, Errno> {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for fd in min..FD_MAX {
+            if !map.contains_key(&fd) {
+                return Ok(fd);
+            }
+        }
+        Err(Errno::EMFILE)
+    }
+
+    pub fn alloc_lowest(&self, min: u32, entry: GuestFdEntry) -> Result<u32, Errno> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for fd in min..FD_MAX {
+            if let std::collections::btree_map::Entry::Vacant(slot) = map.entry(fd) {
+                slot.insert(entry);
+                return Ok(fd);
+            }
+        }
+        Err(Errno::EMFILE)
+    }
+
+    pub fn alloc_lowest_pair(
+        &self,
+        first: GuestFdEntry,
+        second: GuestFdEntry,
+    ) -> Result<(u32, u32), Errno> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut a = None;
+        let mut b = None;
+        for fd in 0..FD_MAX {
+            if !map.contains_key(&fd) {
+                if a.is_none() {
+                    a = Some(fd);
+                } else {
+                    b = Some(fd);
+                    break;
+                }
+            }
+        }
+        let (Some(fd_a), Some(fd_b)) = (a, b) else {
+            return Err(Errno::EMFILE);
+        };
+        map.insert(fd_a, first);
+        map.insert(fd_b, second);
+        Ok((fd_a, fd_b))
+    }
+
+    pub fn with_mut<R>(&self, fd: u32, f: impl FnOnce(&mut GuestFdEntry) -> R) -> Option<R> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.get_mut(&fd).map(f)
+    }
+
+    pub fn with_map<R>(&self, f: impl FnOnce(&BTreeMap<u32, GuestFdEntry>) -> R) -> R {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        f(&map)
+    }
+
+    pub fn with_map_mut<R>(&self, f: impl FnOnce(&mut BTreeMap<u32, GuestFdEntry>) -> R) -> R {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut map)
+    }
+}
+
+impl From<BTreeMap<u32, GuestFdEntry>> for SharedGuestFds {
+    fn from(map: BTreeMap<u32, GuestFdEntry>) -> Self {
+        Self::from_map(map)
+    }
+}
+
+/// Process-wide thread-group state shared by the main thread (`tid == tgid`) and every sibling
+/// `wasi.thread-spawn` OS thread executing in the same POSIX process.
+pub struct SharedThreadGroup {
+    pub tgid: u32,
+    pub addr_space_id: AtomicU64,
+    pub addr_space_gen: AtomicU64,
+    pub fds: SharedGuestFds,
+    pub module: Mutex<Option<Module>>,
+    pub shared_mem: Mutex<Option<(String, SharedMemory)>>,
+    pub mem_grow_lock: Mutex<()>,
+    pub linear_bytes: AtomicU64,
+    pub limit_bytes: Mutex<Option<usize>>,
+    pub leader_ctrl: Arc<SignalControl>,
+    pub worker_ctrls: Mutex<HashMap<u32, Arc<SignalControl>>>,
+    pub worker_handles: Mutex<HashMap<u32, std::thread::JoinHandle<()>>>,
+    /// Per-`ring_id` mutex serializing `os.uring_enter` SQ snapshot/submit & CQE publication
+    /// across sibling threads (never held across blocking waits).
+    pub uring_locks: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
+    pub exiting: AtomicBool,
+    pub group_exit_status: Mutex<Option<(i32, Option<u8>)>>,
+    pub active_workers: AtomicUsize,
+}
+
+impl SharedThreadGroup {
+    pub fn new(
+        tgid: u32,
+        addr_space_id: u64,
+        addr_space_gen: u64,
+        fds: SharedGuestFds,
+        leader_ctrl: Arc<SignalControl>,
+        limit_bytes: Option<usize>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            tgid,
+            addr_space_id: AtomicU64::new(addr_space_id),
+            addr_space_gen: AtomicU64::new(addr_space_gen),
+            fds,
+            module: Mutex::new(None),
+            shared_mem: Mutex::new(None),
+            mem_grow_lock: Mutex::new(()),
+            linear_bytes: AtomicU64::new(0),
+            limit_bytes: Mutex::new(limit_bytes),
+            leader_ctrl,
+            worker_ctrls: Mutex::new(HashMap::new()),
+            worker_handles: Mutex::new(HashMap::new()),
+            uring_locks: Mutex::new(HashMap::new()),
+            exiting: AtomicBool::new(false),
+            group_exit_status: Mutex::new(None),
+            active_workers: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn addr_space(&self) -> (u64, u64) {
+        (
+            self.addr_space_id.load(Ordering::Acquire),
+            self.addr_space_gen.load(Ordering::Acquire),
+        )
+    }
+
+    pub fn set_addr_space(&self, id: u64, gen_num: u64) {
+        self.addr_space_id.store(id, Ordering::Release);
+        self.addr_space_gen.store(gen_num, Ordering::Release);
+    }
+
+    pub fn uring_lock(&self, ring_id: u64) -> Arc<Mutex<()>> {
+        let mut map = self.uring_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(ring_id)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    /// Reap any already-finished worker thread handles without blocking.
+    pub fn reap_finished_workers(&self) {
+        let done: Vec<std::thread::JoinHandle<()>> = {
+            let mut handles = self.worker_handles.lock().unwrap_or_else(|e| e.into_inner());
+            let finished_tids: Vec<u32> = handles
+                .iter()
+                .filter_map(|(&tid, h)| h.is_finished().then_some(tid))
+                .collect();
+            let mut out = Vec::with_capacity(finished_tids.len());
+            for tid in finished_tids {
+                if let Some(h) = handles.remove(&tid) {
+                    out.push(h);
+                }
+            }
+            out
+        };
+        for h in done {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Per-thread Wasmtime `Store` host state (shares `fds` and `shared_group` across sibling threads).
 pub struct ProcessHost {
     pub pid: u32,
+    pub tid: u32,
+    pub addr_space_id: u64,
+    pub addr_space_gen: u64,
+    pub is_worker_thread: bool,
     pub argv: Vec<String>,
     pub env: Vec<String>,
     pub umask: u16,
-    pub fds: BTreeMap<u32, GuestFdEntry>,
+    pub fds: SharedGuestFds,
+    pub shared_group: Arc<SharedThreadGroup>,
     pub signals: ProcessSignals,
     pub sys_reply: Vec<u8>,
     pub main_mem: Option<GuestMem>,
@@ -483,24 +756,26 @@ pub struct ProcessHost {
 
 impl ProcessHost {
     pub fn lowest_fd(&self, min: u32) -> Result<u32, Errno> {
-        for fd in min..FD_MAX {
-            if !self.fds.contains_key(&fd) {
-                return Ok(fd);
-            }
-        }
-        Err(Errno::EMFILE)
+        self.fds.lowest_fd(min)
     }
 
     pub fn alloc_fd(&mut self, min: u32, entry: GuestFdEntry) -> Result<u32, Errno> {
-        let fd = self.lowest_fd(min)?;
-        self.fds.insert(fd, entry);
-        Ok(fd)
+        self.fds.alloc_lowest(min, entry)
     }
 
     pub fn lowest_fd_pair(&self) -> Result<(u32, u32), Errno> {
-        let a = self.lowest_fd(0)?;
-        let b = self.lowest_fd(a + 1)?;
-        Ok((a, b))
+        self.fds.with_map(|map| {
+            let mut a = None;
+            for fd in 0..FD_MAX {
+                if !map.contains_key(&fd) {
+                    if let Some(first) = a {
+                        return Ok((first, fd));
+                    }
+                    a = Some(fd);
+                }
+            }
+            Err(Errno::EMFILE)
+        })
     }
 
     pub fn mem(&self) -> Result<GuestMem, Errno> {
@@ -550,7 +825,7 @@ impl ProcessHost {
     }
 
     pub fn close_all_fds(&mut self) {
-        let all: Vec<u32> = self.fds.keys().copied().collect();
+        let all = self.fds.keys_vec();
         for fd in all {
             let _ = self.close_guest_fd(fd);
         }
@@ -640,10 +915,11 @@ impl ProcessHost {
     }
 
     pub fn guest_fd_map(&self) -> BTreeMap<u32, GuestFdKind> {
-        self.fds
-            .iter()
-            .map(|(&fd, e)| (fd, e.kind.clone()))
-            .collect()
+        self.fds.with_map(|map| {
+            map.iter()
+                .map(|(&fd, e)| (fd, e.kind.clone()))
+                .collect()
+        })
     }
 }
 
@@ -695,7 +971,7 @@ pub fn account_host_cpu_checkpoint(host: &mut ProcessHost, in_system_call: bool)
         let reserved = host.slice_reserved_usec;
         host.slice_reserved_usec = 0;
         if delta_usec > 0 || reserved > 0 {
-            rt.account_execution(host.pid, user_us, sys_us, reserved);
+            rt.account_execution(host.tid, user_us, sys_us, reserved);
         }
     }
 }
@@ -745,7 +1021,7 @@ pub fn enforce_cgroup_execution_gate(
     // 3. Deadlock-free `cgroup.freeze` parking (orthogonal to `SIGSTOP`/`SIGCONT`; broken by `SIGKILL`).
     if host.signals.ctrl.is_freeze_requested() {
         if let Some(rt) = host.signals.ctrl.cgroup_runtime().cloned() {
-            rt.set_task_active(host.pid, false);
+            rt.set_task_active(host.tid, false);
         }
         let mut acked_gen = 0u64;
         while host.signals.ctrl.is_freeze_requested() {
@@ -754,7 +1030,7 @@ pub fn enforce_cgroup_execution_gate(
             if !host.signals.ctrl.is_freeze_parked() || acked_gen != fgen {
                 host.signals.ctrl.mark_freeze_parked(true, fgen);
                 host.kernel.send_fire_and_forget(KernelCmd::AckFreeze {
-                    pid: host.pid,
+                    pid: host.tid,
                     freeze_gen: fgen,
                     parked: true,
                 });
@@ -765,7 +1041,7 @@ pub fn enforce_cgroup_execution_gate(
         let fgen = host.signals.ctrl.freeze_gen();
         host.signals.ctrl.mark_freeze_parked(false, fgen);
         host.kernel.send_fire_and_forget(KernelCmd::AckFreeze {
-            pid: host.pid,
+            pid: host.tid,
             freeze_gen: fgen,
             parked: false,
         });
@@ -786,7 +1062,7 @@ pub fn enforce_cgroup_execution_gate(
             if host.signals.ctrl.is_freeze_requested() {
                 return enforce_cgroup_execution_gate(host, in_system_call, request_cpu_slice);
             }
-            let (decision, now_usec) = rt.request_slice(host.pid, DEFAULT_SLICE_USEC);
+            let (decision, now_usec) = rt.request_slice(host.tid, DEFAULT_SLICE_USEC);
             match decision {
                 SliceDecision::Granted { slice_usec, .. } => {
                     host.slice_reserved_usec = slice_usec;
@@ -802,7 +1078,7 @@ pub fn enforce_cgroup_execution_gate(
                     ..
                 } => {
                     if quota_throttled {
-                        rt.set_task_active(host.pid, false);
+                        rt.set_task_active(host.tid, false);
                     }
                     let wait_us = wake_at_usec.saturating_sub(now_usec).clamp(500, 50_000);
                     host.signals
@@ -829,8 +1105,9 @@ pub fn pause_and_dispatch(
     // 2. Check SIGSTOP/SIGTSTP stop latch.
     if store.data().signals.ctrl.is_stopped() {
         let pid = store.data().pid;
+        let tid = store.data().tid;
         if let Some(rt) = store.data().signals.ctrl.cgroup_runtime().cloned() {
-            rt.set_task_active(pid, false);
+            rt.set_task_active(tid, false);
         }
         let cause = store
             .data()
@@ -1237,11 +1514,11 @@ fn instantiate_image(
     crate::wasi_host::register_all(&mut linker)
         .map_err(|e| format!("register host imports: {e}"))?;
 
-    // Check if the module imports `env::memory` (e.g. WASIX `dash.wasm.rv1`).
+    // Check if the module imports linear memory (e.g. `env::memory` for WASIX or `wasi-threads`).
     let mut imported_mem: Option<GuestMem> = None;
+    let mut shared_mem_slot: Option<(String, SharedMemory)> = None;
     for imp in module.imports() {
-        if imp.module() == "env"
-            && imp.name() == "memory"
+        if imp.name() == "memory"
             && let ExternType::Memory(mut mem_ty) = imp.ty()
         {
             if let Some(snap) = fork_snap {
@@ -1260,18 +1537,35 @@ fn instantiate_image(
                 }
             }
             if mem_ty.is_shared() {
-                let sm = SharedMemory::new(&runtime.engine, mem_ty)
+                // Enforce cgroup `memory.max` ceiling on `SharedMemory` directly because
+                // Wasmtime's `ResourceLimiter::memory_growing` does not intercept `SharedMemory::grow`.
+                let mut sm_ty = mem_ty;
+                if let Some(lim_bytes) = image.memory_limit_bytes {
+                    let lim_pages = (lim_bytes / WASM_PAGE_BYTES as u64) as u32;
+                    let min_pages = sm_ty.minimum() as u32;
+                    if lim_pages < min_pages {
+                        return Err(format!(
+                            "cgroup memory.max ({lim_bytes} bytes) below shared memory minimum ({min_pages} pages)"
+                        ));
+                    }
+                    let decl_max = sm_ty.maximum().unwrap_or(65536) as u32;
+                    let capped_max = decl_max.min(lim_pages).max(min_pages);
+                    sm_ty = MemoryType::shared(min_pages, capped_max)
+                        .map_err(|e| format!("MemoryType::shared capped: {e}"))?;
+                }
+                let sm = SharedMemory::new(&runtime.engine, sm_ty)
                     .map_err(|e| format!("SharedMemory::new: {e}"))?;
                 linker
-                    .define(&*store, "env", "memory", sm.clone())
-                    .map_err(|e| format!("define env::memory: {e}"))?;
+                    .define(&*store, imp.module(), "memory", sm.clone())
+                    .map_err(|e| format!("define {}::memory: {e}", imp.module()))?;
+                shared_mem_slot = Some((imp.module().to_string(), sm.clone()));
                 imported_mem = Some(GuestMem::Shared(sm));
             } else {
                 let m =
                     Memory::new(&mut *store, mem_ty).map_err(|e| format!("Memory::new: {e}"))?;
                 linker
-                    .define(&*store, "env", "memory", m)
-                    .map_err(|e| format!("define env::memory: {e}"))?;
+                    .define(&*store, imp.module(), "memory", m)
+                    .map_err(|e| format!("define {}::memory: {e}", imp.module()))?;
                 imported_mem = Some(GuestMem::Regular(m));
             }
         }
@@ -1289,7 +1583,7 @@ fn instantiate_image(
         return Err(format!("{} exports no memory", image.resolved_path));
     };
 
-    // Reserve initial linear memory against cgroup `memory.max`.
+    // Reserve initial linear memory against cgroup `memory.max` once per TGID.
     let initial_bytes = main_mem.byte_len(&*store) as u64;
     let pid = store.data().pid;
     if let Some(Err(e)) = store
@@ -1307,6 +1601,23 @@ fn instantiate_image(
         ));
     }
     store.data_mut().limiter.linear_bytes = initial_bytes;
+    store
+        .data()
+        .shared_group
+        .linear_bytes
+        .store(initial_bytes, Ordering::Release);
+    *store
+        .data()
+        .shared_group
+        .module
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(module);
+    *store
+        .data()
+        .shared_group
+        .shared_mem
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = shared_mem_slot;
     store.data_mut().main_mem = Some(main_mem);
     store.data_mut().instance_exports = Some(instance);
 
@@ -1588,6 +1899,420 @@ pub fn spawn_and_launch_with_deadline(
     Ok(pid)
 }
 
+/// Broadcast process-wide `exit_group` from any thread (leader or worker), preserving the
+/// first-writer exit status and immediately waking every sibling thread out of Wasm/futex/freeze.
+pub fn trigger_group_exit(
+    shared_group: &Arc<SharedThreadGroup>,
+    kernel: &KernelClient,
+    caller_tid: u32,
+    code: i32,
+    signal: Option<u8>,
+) {
+    {
+        let mut slot = shared_group
+            .group_exit_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some((code, signal));
+        }
+    }
+    shared_group.exiting.store(true, Ordering::SeqCst);
+    let (as_id, as_gen) = shared_group.addr_space();
+    kernel.futexes.interrupt_addr_space(as_id, as_gen);
+    let wake_sig = signal.unwrap_or(abi::SIGKILL);
+    shared_group.leader_ctrl.mark_killed(wake_sig);
+    let ctrls: Vec<Arc<SignalControl>> = shared_group
+        .worker_ctrls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    for c in ctrls {
+        c.mark_killed(wake_sig);
+    }
+    kernel.wake.notify();
+    let _ = kernel.try_call_sync(|reply| KernelCmd::ExitGroup {
+        tgid: shared_group.tgid,
+        caller_tid,
+        code,
+        signal,
+        reply,
+    });
+}
+
+/// Terminate and join all sibling worker OS threads (used during leader exit or `execve`).
+///
+/// Uses a bounded cooperative grace wait while continually waking `SignalControl`, `FutexTable`,
+/// and `WakeBus` so a guest thread wedged inside Wasmtime's internal `memory.atomic.wait` cannot
+/// deadlock process teardown indefinitely.
+fn terminate_and_join_workers(shared_group: &Arc<SharedThreadGroup>, kernel: &KernelClient) {
+    let wake_all = || {
+        let (as_id, as_gen) = shared_group.addr_space();
+        kernel.futexes.interrupt_addr_space(as_id, as_gen);
+        let ctrls: Vec<Arc<SignalControl>> = shared_group
+            .worker_ctrls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for c in ctrls {
+            c.mark_killed(abi::SIGKILL);
+        }
+        kernel.wake.notify();
+    };
+    wake_all();
+    let mut handles: Vec<std::thread::JoinHandle<()>> = shared_group
+        .worker_handles
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain()
+        .map(|(_, h)| h)
+        .collect();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while !handles.is_empty() && Instant::now() < deadline {
+        let mut remaining = Vec::new();
+        for h in handles.drain(..) {
+            if h.is_finished() {
+                let _ = h.join();
+            } else {
+                remaining.push(h);
+            }
+        }
+        handles = remaining;
+        if !handles.is_empty() {
+            wake_all();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    // Detach any remaining rogue handle wedged inside Wasmtime's uninterruptible atomic wait
+    // rather than hanging parent exit indefinitely; `SharedThreadGroup` keeps shared state valid.
+    drop(handles);
+}
+
+/// Spawn a real OS worker thread executing `wasi_thread_start(tid, start_arg)` against the
+/// process's shared Wasmtime `SharedMemory` and `SharedGuestFds`.
+pub fn spawn_worker_thread(host: &ProcessHost, start_arg: i32) -> Result<u32, Errno> {
+    if host.shared_group.exiting.load(Ordering::Acquire) {
+        return Err(Errno::EAGAIN);
+    }
+    host.shared_group.reap_finished_workers();
+
+    let module = host
+        .shared_group
+        .module
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(Errno::EOPNOTSUPP)?;
+    let (mem_mod, shared_mem) = host
+        .shared_group
+        .shared_mem
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(Errno::EOPNOTSUPP)?;
+
+    // Validate `wasi_thread_start(i32, i32)` export exists before allocating a kernel TID.
+    let valid_entry = matches!(
+        module.get_export("wasi_thread_start"),
+        Some(ExternType::Func(ft))
+            if ft.params().len() == 2
+                && ft.results().len() == 0
+                && ft.params().all(|p| p.is_i32())
+    );
+    if !valid_entry {
+        return Err(Errno::ENOEXEC);
+    }
+
+    let prepared = host.kernel.call_sync(|reply| KernelCmd::SpawnThread {
+        tgid: host.pid,
+        clear_child_tid: None,
+        tls_base: 0,
+        stack_ptr: 0,
+        initial_mask: host.signals.mask(),
+        reply,
+    })?;
+    let tid = prepared.tid;
+    let tgid = prepared.tgid;
+    let as_id = prepared.addr_space_id;
+    let as_gen = prepared.addr_space_gen;
+    let worker_ctrl = prepared.sig_ctrl;
+
+    {
+        let mut ctrls = host
+            .shared_group
+            .worker_ctrls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if host.shared_group.exiting.load(Ordering::Acquire) {
+            drop(ctrls);
+            let _ = host.kernel.try_call_sync(|reply| KernelCmd::ThreadExited {
+                tgid,
+                tid,
+                code: 0,
+                reply,
+            });
+            return Err(Errno::EAGAIN);
+        }
+        ctrls.insert(tid, Arc::clone(&worker_ctrl));
+    }
+    host.shared_group
+        .active_workers
+        .fetch_add(1, Ordering::AcqRel);
+
+    let shared_group = Arc::clone(&host.shared_group);
+    let kernel = host.kernel.clone();
+    let runtime = Arc::clone(&host.runtime);
+    let argv = host.argv.clone();
+    let env = host.env.clone();
+    let umask = host.umask;
+    let boot_instant = host.boot_instant;
+    let cancel_flag = host.cancel_flag.clone();
+    let sig_snap = host.signals.snapshot();
+
+    let spawn_res = std::thread::Builder::new()
+        .name(format!("os-pid-{tgid}-tid-{tid}"))
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            run_worker_thread(
+                tgid,
+                tid,
+                as_id,
+                as_gen,
+                start_arg,
+                worker_ctrl,
+                sig_snap,
+                argv,
+                env,
+                umask,
+                boot_instant,
+                module,
+                mem_mod,
+                shared_mem,
+                shared_group,
+                kernel,
+                runtime,
+                cancel_flag,
+            );
+        });
+
+    match spawn_res {
+        Ok(handle) => {
+            host.shared_group
+                .worker_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(tid, handle);
+            Ok(tid)
+        }
+        Err(_) => {
+            host.shared_group
+                .worker_ctrls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&tid);
+            host.shared_group
+                .active_workers
+                .fetch_sub(1, Ordering::AcqRel);
+            let _ = host.kernel.try_call_sync(|reply| KernelCmd::ThreadExited {
+                tgid,
+                tid,
+                code: 0,
+                reply,
+            });
+            Err(Errno::EAGAIN)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_worker_thread(
+    tgid: u32,
+    tid: u32,
+    addr_space_id: u64,
+    addr_space_gen: u64,
+    start_arg: i32,
+    worker_ctrl: Arc<SignalControl>,
+    sig_snap: SignalSnapshot,
+    argv: Vec<String>,
+    env: Vec<String>,
+    umask: u16,
+    boot_instant: Instant,
+    module: Module,
+    mem_mod: String,
+    shared_mem: SharedMemory,
+    shared_group: Arc<SharedThreadGroup>,
+    kernel: KernelClient,
+    runtime: Arc<WasmRuntime>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+) {
+    let _guest_epoch_guard = runtime.enter_guest();
+    let limit_bytes = *shared_group
+        .limit_bytes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let signals = ProcessSignals::new(Arc::clone(&worker_ctrl), Some(sig_snap), false);
+
+    let host = ProcessHost {
+        pid: tgid,
+        tid,
+        addr_space_id,
+        addr_space_gen,
+        is_worker_thread: true,
+        argv,
+        env,
+        umask,
+        fds: shared_group.fds.clone(),
+        shared_group: Arc::clone(&shared_group),
+        signals,
+        sys_reply: Vec::new(),
+        main_mem: Some(GuestMem::Shared(shared_mem.clone())),
+        asyncify: AsyncifyState::default(),
+        snapshots: HashMap::new(),
+        next_snapshot_id: 1,
+        kernel: kernel.clone(),
+        runtime: Arc::clone(&runtime),
+        limiter: StoreMemoryLimiter {
+            limit_bytes,
+            linear_bytes: shared_group.linear_bytes.load(Ordering::Acquire),
+            grow_reserved: 0,
+        },
+        boot_instant,
+        in_signal_dispatch: false,
+        sig_callback_fn: None,
+        instance_exports: None,
+        cancel_flag,
+        last_cpu_sample_usec: current_thread_cpu_usec().unwrap_or(0),
+        last_mono_sample: Instant::now(),
+        slice_reserved_usec: 0,
+    };
+
+    let mut store = Store::new(&runtime.engine, host);
+    store.limiter(|h| &mut h.limiter);
+    store.set_epoch_deadline((DEFAULT_SLICE_USEC / (EPOCH_QUANTUM_MS * 1_000)).max(1));
+    store.epoch_deadline_callback(|mut ctx| {
+        let slice_usec = enforce_cgroup_execution_gate(ctx.data_mut(), false, true)?;
+        let ticks = (slice_usec / (EPOCH_QUANTUM_MS * 1_000)).max(1);
+        Ok(UpdateDeadline::Continue(ticks))
+    });
+
+    let mut linker: Linker<ProcessHost> = Linker::new(&runtime.engine);
+    linker.allow_shadowing(true);
+    let init_res = (|| -> wasmtime::Result<Instance> {
+        crate::wasi_host::register_all(&mut linker)?;
+        linker.define(&store, &mem_mod, "memory", shared_mem.clone())?;
+        linker.instantiate(&mut store, &module)
+    })();
+
+    if let Ok(instance) = init_res {
+        store.data_mut().instance_exports = Some(instance);
+        if let Ok(entry) = instance.get_typed_func::<(i32, i32), ()>(&mut store, "wasi_thread_start")
+        {
+            match enforce_cgroup_execution_gate(store.data_mut(), false, true) {
+                Ok(granted_slice_usec) => {
+                    store.set_epoch_deadline(
+                        (granted_slice_usec / (EPOCH_QUANTUM_MS * 1_000)).max(1),
+                    );
+                    let mut thread_exit_code = 0i32;
+                    match entry.call(&mut store, (tid as i32, start_arg)) {
+                        Ok(()) => {}
+                        Err(err) => {
+                            if let Some(cf) = err.downcast_ref::<GuestControlFlow>() {
+                                match cf {
+                                    GuestControlFlow::ThreadExit { code } => {
+                                        thread_exit_code = *code;
+                                    }
+                                    GuestControlFlow::Exit { code, signal } => {
+                                        thread_exit_code = *code;
+                                        if !shared_group.exiting.load(Ordering::Acquire) {
+                                            trigger_group_exit(
+                                                &shared_group,
+                                                &kernel,
+                                                tid,
+                                                *code,
+                                                *signal,
+                                            );
+                                        }
+                                    }
+                                    GuestControlFlow::ExecReplaced(_)
+                                    | GuestControlFlow::SignalJump { .. } => {
+                                        thread_exit_code = 128 + 6;
+                                        if !shared_group.exiting.load(Ordering::Acquire) {
+                                            trigger_group_exit(
+                                                &shared_group,
+                                                &kernel,
+                                                tid,
+                                                128 + 6,
+                                                Some(6),
+                                            );
+                                        }
+                                    }
+                                }
+                            } else if !shared_group.exiting.load(Ordering::Acquire) {
+                                thread_exit_code = 128 + 6;
+                                write_stderr_diag(
+                                    &store,
+                                    &format!("worker tid={tid}: trap: {err}\n"),
+                                );
+                                trigger_group_exit(&shared_group, &kernel, tid, 128 + 6, Some(6));
+                            }
+                        }
+                    }
+                    let _ = thread_exit_code;
+                }
+                Err(err) => {
+                    if let Some(GuestControlFlow::Exit { code, signal }) =
+                        err.downcast_ref::<GuestControlFlow>()
+                        && !shared_group.exiting.load(Ordering::Acquire)
+                    {
+                        trigger_group_exit(&shared_group, &kernel, tid, *code, *signal);
+                    }
+                }
+            }
+        }
+    } else if let Err(err) = init_res {
+        write_stderr_diag(&store, &format!("worker tid={tid} init failed: {err}\n"));
+    }
+
+    account_host_cpu_checkpoint(store.data_mut(), false);
+    if let Some(rt) = store.data().signals.ctrl.cgroup_runtime().cloned() {
+        rt.set_task_active(tid, false);
+    }
+
+    shared_group
+        .worker_ctrls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&tid);
+    shared_group.active_workers.fetch_sub(1, Ordering::AcqRel);
+
+    if let Some(reply) = kernel.try_call_sync(|reply| KernelCmd::ThreadExited {
+        tgid,
+        tid,
+        code: 0,
+        reply,
+    }) && let Some(ptr) = reply.clear_child_tid
+    {
+        if crate::shared_mem::write_atomic_u32(&shared_mem, ptr, 0, Ordering::Release).is_ok() {
+            if let Ok(key) = os_kernel::futex::FutexKey::new(
+                addr_space_id,
+                addr_space_gen,
+                ptr,
+                os_kernel::futex::FutexWidth::Bits32,
+            ) {
+                let _ = kernel.futexes.wake(
+                    key,
+                    1,
+                    abi::io_uring::FUTEX_BITSET_MATCH_ANY,
+                );
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_process_thread(
     pid: u32,
@@ -1616,14 +2341,33 @@ fn run_process_thread(
 
     let _guest_epoch_guard = runtime.enter_guest();
     let is_fork = fork_snap.is_some();
+    let (addr_space_id, addr_space_gen) = kernel
+        .try_call_sync(|reply| KernelCmd::GetAddrSpace { pid, reply })
+        .flatten()
+        .unwrap_or((u64::from(pid), 1));
+    let shared_fds = SharedGuestFds::from_map(fds);
+    let limit_bytes = image.memory_limit_bytes.map(|b| b as usize);
+    let shared_group = SharedThreadGroup::new(
+        pid,
+        addr_space_id,
+        addr_space_gen,
+        shared_fds.clone(),
+        Arc::clone(&sig_ctrl),
+        limit_bytes,
+    );
     let signals = ProcessSignals::new(sig_ctrl, sig_snap, !is_fork);
 
     let host = ProcessHost {
         pid,
+        tid: pid,
+        addr_space_id,
+        addr_space_gen,
+        is_worker_thread: false,
         argv: image.argv.clone(),
         env: image.env.clone(),
         umask,
-        fds,
+        fds: shared_fds,
+        shared_group: Arc::clone(&shared_group),
         signals,
         sys_reply: Vec::new(),
         main_mem: None,
@@ -1633,7 +2377,7 @@ fn run_process_thread(
         kernel: kernel.clone(),
         runtime: Arc::clone(&runtime),
         limiter: StoreMemoryLimiter {
-            limit_bytes: image.memory_limit_bytes.map(|b| b as usize),
+            limit_bytes,
             linear_bytes: 0,
             grow_reserved: 0,
         },
@@ -1710,14 +2454,36 @@ fn run_process_thread(
                             GuestControlFlow::Exit { code, signal } => {
                                 break 'exec_loop (*code, *signal);
                             }
+                            GuestControlFlow::ThreadExit { code } => {
+                                break 'exec_loop (*code, None);
+                            }
                             GuestControlFlow::ExecReplaced(next_img) => {
+                                // Terminate and join any sibling worker threads before replacing address space.
+                                terminate_and_join_workers(&shared_group, &kernel);
+                                *shared_group
+                                    .shared_mem
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = None;
+                                *shared_group
+                                    .module
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = None;
+                                if let Some(Some((as_id, as_gen))) =
+                                    kernel.try_call_sync(|reply| KernelCmd::GetAddrSpace {
+                                        pid,
+                                        reply,
+                                    })
+                                {
+                                    shared_group.set_addr_space(as_id, as_gen);
+                                    store.data_mut().addr_space_id = as_id;
+                                    store.data_mut().addr_space_gen = as_gen;
+                                }
                                 // Apply CLOEXEC on guest fds, reset signal handlers, reload image!
-                                let cloexec_fds: Vec<u32> = store
-                                    .data()
-                                    .fds
-                                    .iter()
-                                    .filter_map(|(&fd, e)| e.cloexec.then_some(fd))
-                                    .collect();
+                                let cloexec_fds: Vec<u32> = store.data().fds.with_map(|map| {
+                                    map.iter()
+                                        .filter_map(|(&fd, e)| e.cloexec.then_some(fd))
+                                        .collect()
+                                });
                                 for fd in cloexec_fds {
                                     // Note: kernel kfds were already closed by `vfs.exec_preserve`.
                                     if let Some(entry) = store.data_mut().fds.remove(&fd)
@@ -1731,8 +2497,12 @@ fn run_process_thread(
                                 store.data_mut().snapshots.clear();
                                 store.data_mut().sys_reply.clear();
                                 store.data_mut().signals.on_exec();
-                                store.data_mut().limiter.limit_bytes =
-                                    next_img.memory_limit_bytes.map(|b| b as usize);
+                                let next_lim = next_img.memory_limit_bytes.map(|b| b as usize);
+                                store.data_mut().limiter.limit_bytes = next_lim;
+                                *shared_group
+                                    .limit_bytes
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = next_lim;
                                 image = (**next_img).clone();
                                 continue 'exec_loop;
                             }
@@ -1770,6 +2540,21 @@ fn run_process_thread(
 
             match pending {
                 AsyncifyPending::Fork => {
+                    if shared_group.active_workers.load(Ordering::Acquire) > 0 {
+                        if asyncify_start_rewind(
+                            &mut store,
+                            AsyncifyAnswer::Fork {
+                                pid: 0,
+                                errno: crate::errno::WASI_EAGAIN,
+                            },
+                            None,
+                        )
+                        .is_err()
+                        {
+                            break 'exec_loop (128 + 6, Some(6));
+                        }
+                        continue;
+                    }
                     let snap = match capture_fork_snapshot(&mut store, &instance, &image) {
                         Ok(s) => s,
                         Err(_) => {
@@ -1784,7 +2569,7 @@ fn run_process_thread(
                             continue;
                         }
                     };
-                    let parent_fds = store.data().fds.clone();
+                    let parent_fds = store.data().fds.snapshot();
                     match store
                         .data()
                         .kernel
@@ -1876,6 +2661,18 @@ fn run_process_thread(
         }
     };
 
+    // Prefer an explicit `exit_group` status recorded by a worker thread over our wakeup signal.
+    let (exit_code, exit_sig) = shared_group
+        .group_exit_status
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or((exit_code, exit_sig));
+
+    // Mark process exiting, terminate and join all sibling worker OS threads BEFORE closing fds.
+    shared_group.exiting.store(true, Ordering::SeqCst);
+    terminate_and_join_workers(&shared_group, &kernel);
+
     // Reconcile final CPU execution & unused slice budget before exiting so short-lived tasks
     // accurately update `cpu.stat` and never leak reserved quota.
     account_host_cpu_checkpoint(store.data_mut(), false);
@@ -1883,7 +2680,7 @@ fn run_process_thread(
         rt.set_task_active(pid, false);
     }
 
-    // Cleanly release all guest descriptors and notify Kernel Actor of exit.
+    // Cleanly release all shared guest descriptors once and notify Kernel Actor of process exit.
     store.data_mut().close_all_fds();
     let _ = kernel.try_call_sync(|reply| KernelCmd::ProcessExited {
         pid,

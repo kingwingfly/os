@@ -22,6 +22,7 @@ pub mod ext_ctl;
 pub mod fs;
 pub mod gui;
 pub mod homed;
+pub mod io_uring;
 pub mod kubelet_ctl;
 pub mod local_helper;
 pub mod mount_ctl;

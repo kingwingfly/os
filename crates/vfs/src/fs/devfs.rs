@@ -165,6 +165,7 @@ impl<D: DeviceBackend> DevTmpFs<D> {
             ("homed-ctl", 0o644, "homed-ctl"),
             ("boot-ctl", 0o644, "boot-ctl"),
             ("tpm-ctl", 0o644, "tpm-ctl"),
+            ("io-uring", 0o666, "io-uring"),
         ] {
             now_or_never(inner.mknod(&root_cred, &root, name, mode, rdev))
                 .expect("sync memfs mknod")

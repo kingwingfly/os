@@ -491,6 +491,7 @@ pub fn run_sandbox_attempt_blocking(spec: SandboxRunSpec) -> Result<SandboxExecO
                 crate::kernel_rpc::LoadedImage,
                 String,
                 String,
+                Arc<os_kernel::futex::FutexTable>,
             ),
             Errno,
         >,
@@ -530,11 +531,13 @@ pub fn run_sandbox_attempt_blocking(spec: SandboxRunSpec) -> Result<SandboxExecO
             local.block_on(&rt, async move {
                 match boot_sandbox_actor(&actor_spec, actor_wake, actor_ptys).await {
                     Ok((mut actor, pid1_sig, pid1_img, root_fork_vol, output_vol, output_fs)) => {
+                        let futexes = Arc::clone(&actor.concurrency.futexes);
                         let _ = ready_tx.send(Ok((
                             pid1_sig,
                             pid1_img,
                             root_fork_vol.0.clone(),
                             output_vol.0.clone(),
+                            futexes,
                         )));
                         // Run event loop until `Shutdown`.
                         let shutdown_reply = actor.run_sandbox_loop(cmd_rx).await;
@@ -598,7 +601,7 @@ pub fn run_sandbox_attempt_blocking(spec: SandboxRunSpec) -> Result<SandboxExecO
         })
         .map_err(|_| Errno::EIO)?;
 
-    let (pid1_sig, pid1_img, _root_vol_id, output_vol_id) = match ready_rx.recv() {
+    let (pid1_sig, pid1_img, _root_vol_id, output_vol_id, futexes) = match ready_rx.recv() {
         Ok(Ok(tuple)) => tuple,
         Ok(Err(e)) => {
             let _ = actor_thread.join();
@@ -614,6 +617,7 @@ pub fn run_sandbox_attempt_blocking(spec: SandboxRunSpec) -> Result<SandboxExecO
         tx: cmd_tx,
         wake: Arc::clone(&wake),
         ptys,
+        futexes,
     };
 
     let (stdout_r, stdout_w) = PipeHandle::pair();
@@ -1113,6 +1117,12 @@ async fn boot_sandbox_actor(
                     .map(|tbl| tbl.all_pids())
                     .unwrap_or_default()
             }));
+            let pt_t = Rc::clone(&proc_table);
+            vfs.set_proc_threads_hook(Rc::new(move |pid| {
+                pt_t.try_borrow()
+                    .map(|tbl| tbl.live_tids(pid))
+                    .unwrap_or_else(|_| vec![pid])
+            }));
             let pt3 = Rc::clone(&proc_table);
             let clk = Rc::clone(&clock);
             vfs.set_uptime_hook(Rc::new(move || {
@@ -1558,6 +1568,7 @@ async fn boot_sandbox_actor(
             wake,
             ptys,
             clock,
+            concurrency: crate::io_uring_actor::NativeConcurrencyRuntime::new(),
             closed: false,
         };
 

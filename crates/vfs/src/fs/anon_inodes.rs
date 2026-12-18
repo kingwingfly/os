@@ -5,6 +5,7 @@
 //! - [`SignalFd`] (`fs/signalfd.c` -> `anon_inode:[signalfd]`)
 //! - [`EpollFd`] (`fs/eventpoll.c` -> `anon_inode:[eventpoll]`)
 //! - [`PidFd`] (`kernel/fork.c` -> `anon_inode:[pidfd]`)
+//! - [`IoUringFd`] (`io_uring/io_uring.c` -> `anon_inode:[io_uring]`)
 
 use crate::file::WaitQueue;
 use crate::{BoxFuture, Fd, Result};
@@ -13,6 +14,15 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::task::Poll;
+
+/// Linux-compatible `poll(2)` / `epoll(7)` readiness event masks.
+pub const POLLIN: u32 = 0x0001;
+pub const POLLPRI: u32 = 0x0002;
+pub const POLLOUT: u32 = 0x0004;
+pub const POLLERR: u32 = 0x0008;
+pub const POLLHUP: u32 = 0x0010;
+pub const POLLNVAL: u32 = 0x0020;
+pub const POLLRDHUP: u32 = 0x2000;
 
 /// Operations implemented by an `anon_inodefs` kernel object.
 pub trait AnonInodeOps {
@@ -28,11 +38,51 @@ pub trait AnonInodeOps {
     fn write_async<'a>(&'a self, buf: &'a [u8], nonblock: bool) -> BoxFuture<'a, usize> {
         Box::pin(async move { self.write(buf, nonblock) })
     }
+    /// Current level-triggered readiness event bitmask (`POLLIN` | `POLLOUT` | `POLLHUP` | `POLLERR`).
+    fn poll_events(&self) -> u32 {
+        0
+    }
+    /// Subscribe-then-recheck readiness wait returning the matching subset of `events` (plus
+    /// always-reported error/hangup bits `POLLERR | POLLHUP | POLLNVAL`).
+    fn wait_ready<'a>(&'a self, events: u32) -> BoxFuture<'a, u32> {
+        Box::pin(async move {
+            let mask = events | POLLERR | POLLHUP | POLLNVAL;
+            let cur = self.poll_events() & mask;
+            if cur != 0 {
+                Ok(cur)
+            } else {
+                Err(Errno::EAGAIN)
+            }
+        })
+    }
+    /// Whether this anonymous kernel descriptor may be passed over `AF_UNIX` `SCM_RIGHTS`.
+    /// `io_uring` descriptors return `false` (`EPERM` on transfer across processes).
+    fn allow_scm_rights(&self) -> bool {
+        true
+    }
     /// Extra lines appended to `/proc/<pid>/fdinfo/<fd>` (e.g. `eventfd-count:`, `Pid:`, `tfd:`).
     fn fdinfo(&self) -> Option<String> {
         None
     }
     fn on_close(&self) {}
+}
+
+async fn wait_readiness(
+    queue: &WaitQueue,
+    events: u32,
+    mut check: impl FnMut() -> u32,
+) -> Result<u32> {
+    let mask = events | POLLERR | POLLHUP | POLLNVAL;
+    queue
+        .wait(|| {
+            let ready = check() & mask;
+            if ready != 0 {
+                Poll::Ready(Ok(ready))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
 }
 
 async fn wait_io(
@@ -134,6 +184,27 @@ impl AnonInodeOps for EventFd {
         self.counter.set(cur + add);
         self.readers.wake_all();
         Ok(8)
+    }
+
+    fn poll_events(&self) -> u32 {
+        let cur = self.counter.get();
+        let mut ev = 0u32;
+        if cur > 0 {
+            ev |= POLLIN;
+        }
+        if cur < Self::MAX_COUNTER {
+            ev |= POLLOUT;
+        }
+        ev
+    }
+
+    fn wait_ready<'a>(&'a self, events: u32) -> BoxFuture<'a, u32> {
+        let q = if (events & POLLOUT) != 0 && (events & POLLIN) == 0 {
+            &self.writers
+        } else {
+            &self.readers
+        };
+        Box::pin(wait_readiness(q, events, move || self.poll_events()))
     }
 
     fn fdinfo(&self) -> Option<String> {
@@ -294,6 +365,20 @@ impl AnonInodeOps for TimerFd {
         Ok(8)
     }
 
+    fn poll_events(&self) -> u32 {
+        let (has_ticks, deadline_changed) = self.advance();
+        if let Some(next_deadline) = deadline_changed {
+            self.notify_deadline(next_deadline);
+        }
+        if has_ticks { POLLIN } else { 0 }
+    }
+
+    fn wait_ready<'a>(&'a self, events: u32) -> BoxFuture<'a, u32> {
+        Box::pin(wait_readiness(&self.readers, events, move || {
+            self.poll_events()
+        }))
+    }
+
     fn fdinfo(&self) -> Option<String> {
         let (_, deadline_changed) = self.advance();
         if let Some(next_deadline) = deadline_changed {
@@ -384,6 +469,20 @@ impl AnonInodeOps for SignalFd {
         slot[12..16].copy_from_slice(&sig.sender_pid.to_le_bytes());
         slot[16..20].copy_from_slice(&sig.sender_uid.to_le_bytes());
         Ok(SIGNALFD_SIGINFO_SIZE)
+    }
+
+    fn poll_events(&self) -> u32 {
+        if !self.queue.borrow().is_empty() {
+            POLLIN
+        } else {
+            0
+        }
+    }
+
+    fn wait_ready<'a>(&'a self, events: u32) -> BoxFuture<'a, u32> {
+        Box::pin(wait_readiness(&self.readers, events, move || {
+            self.poll_events()
+        }))
     }
 
     fn fdinfo(&self) -> Option<String> {
@@ -486,6 +585,96 @@ impl PidFd {
 impl AnonInodeOps for PidFd {
     fn fdinfo(&self) -> Option<String> {
         Some(format!("Pid:\t{}\n", self.pid))
+    }
+}
+
+/// Process-owned `io_uring` descriptor (`anon_inode:[io_uring]`).
+///
+/// Readable (`POLLIN`) whenever at least one CQE is pending in the completion ring;
+/// wakes readiness waiters on CQE publication and refuses `SCM_RIGHTS` cross-process transfer.
+pub struct IoUringFd {
+    ring_id: u64,
+    ready_cqes: Cell<u32>,
+    closed: Cell<bool>,
+    readers: WaitQueue,
+    on_close_hook: Option<Rc<dyn Fn(u64)>>,
+}
+
+impl IoUringFd {
+    pub fn new(ring_id: u64, on_close_hook: Option<Rc<dyn Fn(u64)>>) -> Rc<Self> {
+        Rc::new(Self {
+            ring_id,
+            ready_cqes: Cell::new(0),
+            closed: Cell::new(false),
+            readers: WaitQueue::default(),
+            on_close_hook,
+        })
+    }
+
+    pub fn ring_id(&self) -> u64 {
+        self.ring_id
+    }
+
+    pub fn set_ready_cqes(&self, count: u32) {
+        self.ready_cqes.set(count);
+        if count > 0 {
+            self.readers.wake_all();
+        }
+    }
+
+    pub fn ready_cqes(&self) -> u32 {
+        self.ready_cqes.get()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.get()
+    }
+
+    pub fn into_file(self: Rc<Self>) -> AnonInodeFile {
+        AnonInodeFile {
+            label: "[io_uring]".into(),
+            ops: Some(self),
+        }
+    }
+}
+
+impl AnonInodeOps for IoUringFd {
+    fn poll_events(&self) -> u32 {
+        if self.closed.get() {
+            return POLLHUP;
+        }
+        if self.ready_cqes.get() > 0 {
+            POLLIN
+        } else {
+            0
+        }
+    }
+
+    fn wait_ready<'a>(&'a self, events: u32) -> BoxFuture<'a, u32> {
+        Box::pin(wait_readiness(&self.readers, events, move || {
+            self.poll_events()
+        }))
+    }
+
+    fn allow_scm_rights(&self) -> bool {
+        false
+    }
+
+    fn fdinfo(&self) -> Option<String> {
+        Some(format!(
+            "ring_id:\t{}\ncq_ready:\t{}\n",
+            self.ring_id,
+            self.ready_cqes.get()
+        ))
+    }
+
+    fn on_close(&self) {
+        if !self.closed.replace(true) {
+            self.readers.wake_all();
+            if let Some(hook) = &self.on_close_hook {
+                hook(self.ring_id);
+            }
+        }
     }
 }
 

@@ -1988,6 +1988,13 @@ impl CgroupBridge for SandboxCgroupBridge {
             .subtree_control)
     }
 
+    fn direct_threads(&self, path: &str) -> vfs::Result<Vec<u32>> {
+        self.proc_table
+            .borrow()
+            .direct_tids_in_cgroup(path)
+            .map_err(|e| e.errno)
+    }
+
     fn list_children(&self, path: &str) -> vfs::Result<Vec<String>> {
         self.proc_table
             .borrow()

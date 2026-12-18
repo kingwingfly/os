@@ -20,6 +20,7 @@ pub mod homed_ctl;
 pub mod homed_seam;
 pub mod host_dir_fs;
 pub mod http_client;
+pub mod io_uring_actor;
 pub mod kernel_actor;
 pub mod kernel_rpc;
 pub mod kubelet;
@@ -34,11 +35,14 @@ pub mod release;
 pub mod sandbox;
 pub mod seat_proto;
 pub mod seat_server;
+pub mod shared_mem;
 pub mod signals;
 pub mod tls;
 pub mod tpm_ctl;
 pub mod varlink_bridge;
 pub mod wasi_host;
+#[cfg(test)]
+mod p2_tests;
 
 pub use attach_cli::{SeatClient, send_control_request};
 pub use boot::{ExecOutput, NativeBootConfig, NativeOsHost};

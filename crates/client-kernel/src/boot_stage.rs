@@ -1098,6 +1098,13 @@ impl CgroupBridge for Stage1CgroupBridge {
         })
     }
 
+    fn direct_threads(&self, path: &str) -> vfs::Result<Vec<u32>> {
+        self.proc_table
+            .borrow()
+            .direct_tids_in_cgroup(path)
+            .map_err(|e| e.errno)
+    }
+
     fn subtree_control(&self, path: &str) -> vfs::Result<String> {
         Ok(self
             .proc_table

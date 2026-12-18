@@ -34,8 +34,9 @@ fn check_signals_caller(
     let _ = crate::proc_runner::enforce_cgroup_execution_gate(caller.data_mut(), true, false)?;
     if caller.data().signals.ctrl.is_stopped() {
         let pid = caller.data().pid;
+        let tid = caller.data().tid;
         if let Some(rt) = caller.data().signals.ctrl.cgroup_runtime().cloned() {
-            rt.set_task_active(pid, false);
+            rt.set_task_active(tid, false);
         }
         let cause = caller
             .data()
@@ -168,7 +169,7 @@ fn pace_kfd_io_on_guest_thread(
         return Ok(Ok(()));
     }
     if let Some(rt) = caller.data().signals.ctrl.cgroup_runtime().cloned() {
-        rt.set_task_active(pid, false);
+        rt.set_task_active(caller.data().tid, false);
     }
     let deadline = std::time::Instant::now() + Duration::from_millis(sleep_ms);
     loop {
@@ -386,13 +387,6 @@ fn open_path_at(
             reply,
         });
     };
-    let fd = match caller.data().lowest_fd(0) {
-        Ok(f) => f,
-        Err(e) => {
-            close_opened_kfd(caller);
-            return Err(e);
-        }
-    };
 
     if !path_only {
         match opened.device.as_deref() {
@@ -406,8 +400,8 @@ fn open_path_at(
                         locked: true,
                         reply,
                     })?;
-                caller.data_mut().fds.insert(
-                    fd,
+                return caller.data_mut().alloc_fd(
+                    0,
                     GuestFdEntry {
                         kind: GuestFdKind::PtyMaster {
                             pty: master,
@@ -416,7 +410,6 @@ fn open_path_at(
                         cloexec,
                     },
                 );
-                return Ok(fd);
             }
             Some("tty") => {
                 close_opened_kfd(caller);
@@ -429,8 +422,8 @@ fn open_path_at(
                 if pty.is_hungup() {
                     return Err(Errno::ENXIO);
                 }
-                caller.data_mut().fds.insert(
-                    fd,
+                return caller.data_mut().alloc_fd(
+                    0,
                     GuestFdEntry {
                         kind: GuestFdKind::PtySlave {
                             pty: PtySlaveHandle::new(pty),
@@ -441,7 +434,6 @@ fn open_path_at(
                         cloexec,
                     },
                 );
-                return Ok(fd);
             }
             Some(dev) if dev.starts_with("pts:") => {
                 close_opened_kfd(caller);
@@ -478,8 +470,8 @@ fn open_path_at(
                         });
                     }
                 }
-                caller.data_mut().fds.insert(
-                    fd,
+                return caller.data_mut().alloc_fd(
+                    0,
                     GuestFdEntry {
                         kind: GuestFdKind::PtySlave {
                             pty: PtySlaveHandle::new(pty),
@@ -490,14 +482,13 @@ fn open_path_at(
                         cloexec,
                     },
                 );
-                return Ok(fd);
             }
             _ => {}
         }
     }
 
-    caller.data_mut().fds.insert(
-        fd,
+    match caller.data_mut().alloc_fd(
+        0,
         GuestFdEntry {
             kind: GuestFdKind::Kfd {
                 kfd: opened.kfd,
@@ -511,8 +502,13 @@ fn open_path_at(
             },
             cloexec,
         },
-    );
-    Ok(fd)
+    ) {
+        Ok(fd) => Ok(fd),
+        Err(e) => {
+            close_opened_kfd(caller);
+            Err(e)
+        }
+    }
 }
 
 fn do_execve(
@@ -1117,11 +1113,747 @@ fn do_fd_write(
 /// `os`) onto `linker`.
 pub fn register_all(linker: &mut Linker<ProcessHost>) -> wasmtime::Result<()> {
     register_os_runtime(linker)?;
+    register_wasi_threads(linker)?;
     register_wasi_preview1(linker, "wasi_snapshot_preview1")?;
     register_wasi_preview1(linker, "wasix_32v1")?;
     register_wasix_extensions(linker)?;
     register_os_module(linker, "os")?;
     Ok(())
+}
+
+fn register_wasi_threads(linker: &mut Linker<ProcessHost>) -> wasmtime::Result<()> {
+    linker.func_wrap(
+        "wasi",
+        "thread-spawn",
+        |mut caller: Caller<'_, ProcessHost>, start_arg: i32| -> HostRes<i32> {
+            let _ = check_signals_caller(&mut caller, false)?;
+            match crate::proc_runner::spawn_worker_thread(caller.data(), start_arg) {
+                Ok(tid) => Ok(tid as i32),
+                Err(e) => Ok(-(abi_to_wasi(e) as i32)),
+            }
+        },
+    )?;
+    Ok(())
+}
+
+/// Shared futex wait implementation backing both `os.futex_wait` and `wasix_32v1.futex_wait`.
+///
+/// Honors `cgroup.freeze` and `SIGSTOP` transparently (parking and resuming with remaining timeout
+/// without returning spurious `EINTR`) while `SIGKILL` / `exit_group` unwind immediately and
+/// caught non-`SA_RESTART` signals return `Err(Errno::EINTR)`.
+fn host_futex_wait(
+    caller: &mut Caller<'_, ProcessHost>,
+    addr: u32,
+    expected: u32,
+    timeout: Option<Duration>,
+) -> HostRes<Result<(), Errno>> {
+    use std::sync::atomic::Ordering;
+    let deadline = timeout.map(|d| Instant::now() + d);
+    loop {
+        if check_signals_caller(caller, true)? {
+            return Ok(Err(Errno::EINTR));
+        }
+        let rem = match deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return Ok(Err(Errno::ETIMEDOUT));
+                }
+                Some(dl.saturating_duration_since(now))
+            }
+            None => None,
+        };
+        let (as_id, as_gen) = caller.data().shared_group.addr_space();
+        let tid = caller.data().tid;
+        let key = match os_kernel::futex::FutexKey::new(
+            as_id,
+            as_gen,
+            addr,
+            os_kernel::futex::FutexWidth::Bits32,
+        ) {
+            Ok(k) => k,
+            Err(e) => return Ok(Err(e)),
+        };
+        let mem = match caller.data().mem() {
+            Ok(m) => m,
+            Err(e) => return Ok(Err(e)),
+        };
+        let futexes = Arc::clone(&caller.data().kernel.futexes);
+        let slot = match futexes.prepare_wait_with(
+            key,
+            tid,
+            u64::from(expected),
+            abi::io_uring::FUTEX_BITSET_MATCH_ANY,
+            || Ok(u64::from(mem.read_atomic_u32(&*caller, addr, Ordering::SeqCst)?)),
+        ) {
+            Ok(s) => s,
+            Err(e) => return Ok(Err(e)),
+        };
+        if let Some(rt) = caller.data().signals.ctrl.cgroup_runtime().cloned() {
+            rt.set_task_active(tid, false);
+        }
+        let ctrl = Arc::clone(&caller.data().signals.ctrl);
+        let cancel = caller.data().cancel_flag.clone();
+        let wait_res = futexes.wait_slot_blocking(&slot, rem, || {
+            let pending = ctrl.pending.load(Ordering::SeqCst);
+            let mask = ctrl.mask.load(Ordering::SeqCst);
+            ctrl.is_freeze_requested()
+                || ctrl.killed_signal().is_some()
+                || ctrl.is_stopped()
+                || (pending & !mask) != 0
+                || cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::Acquire))
+        });
+        match wait_res {
+            Ok(()) => return Ok(Ok(())),
+            Err(Errno::ETIMEDOUT) => return Ok(Err(Errno::ETIMEDOUT)),
+            Err(Errno::EINTR) => {
+                if caller.data().shared_group.exiting.load(Ordering::Acquire) {
+                    let _ = check_signals_caller(caller, true)?;
+                    return Ok(Err(Errno::EINTR));
+                }
+                // Check signals / freeze / stop; if freeze or SIGSTOP occurred, resume loop cleanly.
+                if check_signals_caller(caller, true)? {
+                    return Ok(Err(Errno::EINTR));
+                }
+                continue;
+            }
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+}
+
+fn host_futex_wake(
+    caller: &Caller<'_, ProcessHost>,
+    addr: u32,
+    max_wake: u32,
+) -> Result<u32, Errno> {
+    let (as_id, as_gen) = caller.data().shared_group.addr_space();
+    let key = os_kernel::futex::FutexKey::new(
+        as_id,
+        as_gen,
+        addr,
+        os_kernel::futex::FutexWidth::Bits32,
+    )?;
+    caller
+        .data()
+        .kernel
+        .futexes
+        .wake(key, max_wake, abi::io_uring::FUTEX_BITSET_MATCH_ANY)
+}
+
+fn host_futex_requeue(
+    caller: &Caller<'_, ProcessHost>,
+    addr: u32,
+    max_wake: u32,
+    max_requeue: u32,
+    dst_addr: u32,
+) -> Result<u32, Errno> {
+    let (as_id, as_gen) = caller.data().shared_group.addr_space();
+    let src = os_kernel::futex::FutexKey::new(
+        as_id,
+        as_gen,
+        addr,
+        os_kernel::futex::FutexWidth::Bits32,
+    )?;
+    let dst = os_kernel::futex::FutexKey::new(
+        as_id,
+        as_gen,
+        dst_addr,
+        os_kernel::futex::FutexWidth::Bits32,
+    )?;
+    let res = caller
+        .data()
+        .kernel
+        .futexes
+        .requeue(src, dst, max_wake, max_requeue)?;
+    Ok(res.woken.saturating_add(res.requeued))
+}
+
+/// Publish a batch of drained `io_uring` completions + generation-verified read copyouts into
+/// guest linear memory using Release ordering on `sq_head`/`cq_tail` (uniform 32-bit atomics).
+///
+/// Returns `(reaped_count, published_cq_tail)`.
+fn publish_uring_reply(
+    caller: &mut Caller<'_, ProcessHost>,
+    mem: &crate::proc_runner::GuestMem,
+    meta: &crate::kernel_rpc::NativeUringMeta,
+    mut reply: crate::kernel_rpc::NativeUringEnterReply,
+) -> Result<(u32, u32), Errno> {
+    use abi::io_uring::{IoUringHeader, URING_CQE_SIZE};
+    use std::sync::atomic::Ordering;
+
+    let cur_as = caller.data().shared_group.addr_space();
+    let gen_live = cur_as == (meta.addr_space_id, meta.addr_space_gen);
+    let pid = caller.data().pid;
+
+    // Install any accepted AF_UNIX sockets into this thread group's shared fd table.
+    for (cqe_idx, sock_id, sock_type, nonblock) in reply.accepted_socks.drain(..) {
+        if !gen_live {
+            let _ = caller
+                .data()
+                .kernel
+                .try_call_sync(|r| KernelCmd::SockClose { pid, sock_id, reply: r });
+            continue;
+        }
+        match caller.data().fds.alloc_lowest(
+            0,
+            GuestFdEntry {
+                kind: GuestFdKind::UnixSock {
+                    sock_id,
+                    sock_type,
+                    nonblock,
+                },
+                cloexec: true,
+            },
+        ) {
+            Ok(gfd) => {
+                if let Some(entry) = reply.completed.get_mut(cqe_idx) {
+                    entry.cqe.result = gfd as i32;
+                }
+            }
+            Err(e) => {
+                let _ = caller
+                    .data()
+                    .kernel
+                    .try_call_sync(|r| KernelCmd::SockClose { pid, sock_id, reply: r });
+                if let Some(entry) = reply.completed.get_mut(cqe_idx) {
+                    entry.cqe.result = abi_to_neg_wasi(e);
+                }
+            }
+        }
+    }
+
+    if !gen_live {
+        return Ok((0, reply.cq_tail));
+    }
+
+    let cq_mask = meta.cq_entries.saturating_sub(1);
+    let count = reply.completed.len() as u32;
+    let start_seq = reply.cq_tail.wrapping_sub(count);
+    for (idx, mut entry) in reply.completed.into_iter().enumerate() {
+        if let Some(copyout) = entry.copyout {
+            if copyout.addr_space_id == meta.addr_space_id
+                && copyout.addr_space_gen == meta.addr_space_gen
+                && caller.data().shared_group.addr_space()
+                    == (meta.addr_space_id, meta.addr_space_gen)
+            {
+                let mut offset = 0usize;
+                for (seg_ptr, seg_len) in copyout.segments {
+                    if offset >= copyout.data.len() {
+                        break;
+                    }
+                    let take = seg_len.min(copyout.data.len() - offset);
+                    if take > 0 {
+                        if let Err(e) = mem.write_bytes(
+                            &mut *caller,
+                            seg_ptr,
+                            &copyout.data[offset..offset + take],
+                        ) {
+                            entry.cqe.result = abi_to_neg_wasi(e);
+                            break;
+                        }
+                        offset += take;
+                    }
+                }
+            }
+        }
+        let slot = start_seq.wrapping_add(idx as u32) & cq_mask;
+        let cqe_addr = meta
+            .ring_addr
+            .checked_add(meta.cq_ring_off)
+            .and_then(|base| base.checked_add(slot.saturating_mul(URING_CQE_SIZE as u32)))
+            .ok_or(Errno::EINVAL)?;
+        let cqe_bytes = entry.cqe.encode();
+        let cqe_words = [
+            u32::from_le_bytes([cqe_bytes[0], cqe_bytes[1], cqe_bytes[2], cqe_bytes[3]]),
+            u32::from_le_bytes([cqe_bytes[4], cqe_bytes[5], cqe_bytes[6], cqe_bytes[7]]),
+            u32::from_le_bytes([cqe_bytes[8], cqe_bytes[9], cqe_bytes[10], cqe_bytes[11]]),
+            u32::from_le_bytes([cqe_bytes[12], cqe_bytes[13], cqe_bytes[14], cqe_bytes[15]]),
+        ];
+        mem.write_atomic_u32_words(&mut *caller, cqe_addr, &cqe_words, Ordering::Release)?;
+    }
+
+    // Publish updated kernel indices AFTER all copyout bytes and CQEs are written.
+    mem.write_atomic_u32(
+        &mut *caller,
+        meta.ring_addr + IoUringHeader::OFF_SQ_HEAD,
+        reply.sq_head,
+        Ordering::Release,
+    )?;
+    mem.write_atomic_u32(
+        &mut *caller,
+        meta.ring_addr + IoUringHeader::OFF_DROPPED,
+        reply.dropped,
+        Ordering::Release,
+    )?;
+    mem.write_atomic_u32(
+        &mut *caller,
+        meta.ring_addr + IoUringHeader::OFF_CQ_OVERFLOW,
+        reply.cq_overflow,
+        Ordering::Release,
+    )?;
+    mem.write_atomic_u32(
+        &mut *caller,
+        meta.ring_addr + IoUringHeader::OFF_CQ_TAIL,
+        reply.cq_tail,
+        Ordering::Release,
+    )?;
+    Ok((count, reply.cq_tail))
+}
+
+#[inline]
+fn ranges_overlap(a: &std::ops::Range<usize>, b: &std::ops::Range<usize>) -> bool {
+    !a.is_empty() && !b.is_empty() && a.start < b.end && b.start < a.end
+}
+
+/// Binary `os.uring_enter(ring_fd, to_submit, min_complete, flags) -> i32` adapter.
+///
+/// Serializes per-ring SQ snapshot/submit/publish across sibling threads via a per-`ring_id`
+/// lock (released before any `IORING_ENTER_GETEVENTS` wait), validates attacker-controlled guest
+/// ring indices using uniform 32-bit atomic loads, enforces identical 64-bit bounds checks across
+/// admission and copyout, and runs `GETEVENTS` waiting on the guest thread so `SIGKILL`, `SIGINT`,
+/// `SIGSTOP`, and `cgroup.freeze` always interrupt cleanly without stalling the kernel actor.
+fn host_uring_enter(
+    caller: &mut Caller<'_, ProcessHost>,
+    ring_fd: u32,
+    to_submit: u32,
+    min_complete: u32,
+    flags: u32,
+) -> HostRes<i32> {
+    use abi::io_uring::*;
+    use crate::kernel_rpc::{NativeUringOp, NativeUringTarget};
+    use crate::shared_mem::checked_wasm32_range;
+    use std::sync::atomic::Ordering;
+
+    let _ = check_signals_caller(caller, false)?;
+    if (flags & !IORING_ENTER_VALID_FLAGS) != 0 {
+        return Ok(abi_to_neg_wasi(Errno::EINVAL));
+    }
+    let Some(entry) = caller.data().fds.get(&ring_fd) else {
+        return Ok(abi_to_neg_wasi(Errno::EBADF));
+    };
+    let ring_kfd = match entry.kind {
+        GuestFdKind::Kfd {
+            kfd,
+            ref device,
+            ..
+        } if device.as_deref() == Some("io-uring-ring") => kfd,
+        GuestFdKind::Kfd { .. } => return Ok(abi_to_neg_wasi(Errno::ENOTTY)),
+        _ => return Ok(abi_to_neg_wasi(Errno::EBADF)),
+    };
+
+    let tgid = caller.data().pid;
+    let tid = caller.data().tid;
+    // Resolve ring_id first so we can acquire the per-ring serialization mutex before reading
+    // authoritative `sq_head`/`cq_tail` and snapshotting SQEs.
+    let initial_meta = match caller
+        .data()
+        .kernel
+        .call_sync(|reply| KernelCmd::UringGetRingMeta {
+            tgid,
+            ring_kfd,
+            reply,
+        }) {
+        Ok(m) => m,
+        Err(e) => return Ok(abi_to_neg_wasi(e)),
+    };
+    let ring_lock = caller.data().shared_group.uring_lock(initial_meta.ring_id);
+    let mem = match caller.data().mem() {
+        Ok(m) => m,
+        Err(e) => return Ok(abi_to_neg_wasi(e)),
+    };
+
+    let (meta, submitted, mut reaped, mut published_cq_tail, guest_cq_head) = {
+        let _ring_guard = ring_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let meta = match caller
+            .data()
+            .kernel
+            .call_sync(|reply| KernelCmd::UringGetRingMeta {
+                tgid,
+                ring_kfd,
+                reply,
+            }) {
+            Ok(m) => m,
+            Err(e) => return Ok(abi_to_neg_wasi(e)),
+        };
+        if meta.ring_id != initial_meta.ring_id {
+            return Ok(abi_to_neg_wasi(Errno::EBADF));
+        }
+        if meta.ring_addr == 0 || !meta.ring_addr.is_multiple_of(URING_HEADER_SIZE as u32) {
+            return Ok(abi_to_neg_wasi(Errno::EINVAL));
+        }
+        let mem_len = mem.byte_len(&*caller);
+        let ring_range = match checked_wasm32_range(meta.ring_addr, meta.ring_bytes, mem_len) {
+            Ok(r) => r,
+            Err(e) => return Ok(abi_to_neg_wasi(e)),
+        };
+
+        // Read all 16 header control words via uniform 32-bit Acquire loads.
+        let hdr_words = match mem.read_atomic_u32_words(&*caller, meta.ring_addr, 16, Ordering::Acquire) {
+            Ok(w) => w,
+            Err(e) => return Ok(abi_to_neg_wasi(e)),
+        };
+        let hdr = match IoUringHeader::from_words(&hdr_words) {
+            Ok(h) => h,
+            Err(e) => return Ok(abi_to_neg_wasi(e)),
+        };
+        if hdr.magic != URING_HEADER_MAGIC
+            || hdr.version != URING_HEADER_VERSION
+            || hdr.sq_entries != meta.sq_entries
+            || hdr.cq_entries != meta.cq_entries
+            || hdr.sq_mask != meta.sq_entries.saturating_sub(1)
+            || hdr.cq_mask != meta.cq_entries.saturating_sub(1)
+        {
+            return Ok(abi_to_neg_wasi(Errno::EINVAL));
+        }
+        let guest_sq_tail = hdr.sq_tail;
+        let guest_cq_head = hdr.cq_head;
+
+        let avail_sqes = guest_sq_tail.wrapping_sub(meta.sq_head);
+        if avail_sqes > meta.sq_entries {
+            return Ok(abi_to_neg_wasi(Errno::EINVAL));
+        }
+        if meta.cq_tail.wrapping_sub(guest_cq_head) > meta.cq_entries {
+            return Ok(abi_to_neg_wasi(Errno::EINVAL));
+        }
+
+        let n_submit = to_submit.min(avail_sqes);
+        let sq_mask = meta.sq_entries.saturating_sub(1);
+        let mut ops = Vec::with_capacity(n_submit as usize);
+
+        for i in 0..n_submit {
+            let slot = meta.sq_head.wrapping_add(i) & sq_mask;
+            let sqe_addr = match meta
+                .ring_addr
+                .checked_add(meta.sq_ring_off)
+                .and_then(|b| b.checked_add(slot.saturating_mul(URING_SQE_SIZE as u32)))
+            {
+                Some(a) => a,
+                None => return Ok(abi_to_neg_wasi(Errno::EINVAL)),
+            };
+            let sqe_words = match mem.read_atomic_u32_words(&*caller, sqe_addr, 16, Ordering::Acquire) {
+                Ok(w) => w,
+                Err(e) => return Ok(abi_to_neg_wasi(e)),
+            };
+            let mut sqe_raw = [0u8; URING_SQE_SIZE];
+            for (wi, &w) in sqe_words.iter().enumerate() {
+                sqe_raw[wi * 4..wi * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            let sqe = match IoUringSqe::decode(&sqe_raw) {
+                Ok(s) => s,
+                Err(e) => return Ok(abi_to_neg_wasi(e)),
+            };
+            let opcode = match sqe.parsed_opcode() {
+                Ok(op) => op,
+                Err(e) => return Ok(abi_to_neg_wasi(e)),
+            };
+            if (sqe.flags & !IOSQE_VALID_FLAGS) != 0 {
+                return Ok(abi_to_neg_wasi(Errno::EINVAL));
+            }
+
+            // Resolve target fd once at submit time.
+            let needs_fd = matches!(
+                opcode,
+                IoUringOpcode::Read
+                    | IoUringOpcode::Write
+                    | IoUringOpcode::Readv
+                    | IoUringOpcode::Writev
+                    | IoUringOpcode::Fsync
+                    | IoUringOpcode::PollAdd
+                    | IoUringOpcode::Send
+                    | IoUringOpcode::Recv
+                    | IoUringOpcode::Accept
+            );
+            let target = if needs_fd {
+                let resolved_gfd = if (sqe.flags & IOSQE_FIXED_FILE) != 0 {
+                    if sqe.fd < 0 {
+                        None
+                    } else {
+                        meta.fixed_files.get(sqe.fd as usize).and_then(|o| *o)
+                    }
+                } else if sqe.fd >= 0 {
+                    Some(sqe.fd as u32)
+                } else {
+                    None
+                };
+                match resolved_gfd.and_then(|gfd| caller.data().fds.get(&gfd)) {
+                    Some(e) => match e.kind {
+                        GuestFdKind::Kfd { kfd, .. } => NativeUringTarget::Kfd(kfd),
+                        GuestFdKind::Pipe { handle, .. } => NativeUringTarget::Pipe(handle),
+                        GuestFdKind::UnixSock { sock_id, .. } => NativeUringTarget::UnixSock(sock_id),
+                        _ => NativeUringTarget::None,
+                    },
+                    None => NativeUringTarget::None,
+                }
+            } else {
+                NativeUringTarget::None
+            };
+
+            // Snapshot guest buffers / iovecs / timespec once at submit time (no TOCTOU).
+            let mut write_data = Vec::new();
+            let mut read_segments = Vec::new();
+            let mut timeout = None;
+
+            match opcode {
+                IoUringOpcode::Write | IoUringOpcode::Send => {
+                    if sqe.len > MAX_RING_RW_BYTES {
+                        return Ok(abi_to_neg_wasi(Errno::EINVAL));
+                    }
+                    let ptr = match u32::try_from(sqe.addr) {
+                        Ok(p) => p,
+                        Err(_) => return Ok(abi_to_neg_wasi(Errno::EINVAL)),
+                    };
+                    let buf_range = match checked_wasm32_range(ptr, sqe.len, mem_len) {
+                        Ok(r) => r,
+                        Err(e) => return Ok(abi_to_neg_wasi(e)),
+                    };
+                    if ranges_overlap(&buf_range, &ring_range) {
+                        return Ok(abi_to_neg_wasi(Errno::EINVAL));
+                    }
+                    if sqe.len > 0 {
+                        write_data = match mem.read_bytes(&*caller, ptr, sqe.len) {
+                            Ok(b) => b,
+                            Err(e) => return Ok(abi_to_neg_wasi(e)),
+                        };
+                    }
+                }
+                IoUringOpcode::Writev => {
+                    if sqe.len > 64 {
+                        return Ok(abi_to_neg_wasi(Errno::EINVAL));
+                    }
+                    let iov_ptr = match u32::try_from(sqe.addr) {
+                        Ok(p) => p,
+                        Err(_) => return Ok(abi_to_neg_wasi(Errno::EINVAL)),
+                    };
+                    let iovs = match read_iovecs(caller, iov_ptr, sqe.len) {
+                        Ok(v) => v,
+                        Err(e) => return Ok(abi_to_neg_wasi(e)),
+                    };
+                    let mut total = 0usize;
+                    for (p, l) in iovs {
+                        total = total.saturating_add(l as usize);
+                        if total > MAX_RING_RW_BYTES as usize {
+                            return Ok(abi_to_neg_wasi(Errno::EINVAL));
+                        }
+                        let seg_range = match checked_wasm32_range(p, l, mem_len) {
+                            Ok(r) => r,
+                            Err(e) => return Ok(abi_to_neg_wasi(e)),
+                        };
+                        if ranges_overlap(&seg_range, &ring_range) {
+                            return Ok(abi_to_neg_wasi(Errno::EINVAL));
+                        }
+                        if l > 0 {
+                            let chunk = match mem.read_bytes(&*caller, p, l) {
+                                Ok(b) => b,
+                                Err(e) => return Ok(abi_to_neg_wasi(e)),
+                            };
+                            write_data.extend_from_slice(&chunk);
+                        }
+                    }
+                }
+                IoUringOpcode::Read | IoUringOpcode::Recv => {
+                    if sqe.len > MAX_RING_RW_BYTES {
+                        return Ok(abi_to_neg_wasi(Errno::EINVAL));
+                    }
+                    let ptr = match u32::try_from(sqe.addr) {
+                        Ok(p) => p,
+                        Err(_) => return Ok(abi_to_neg_wasi(Errno::EINVAL)),
+                    };
+                    let buf_range = match checked_wasm32_range(ptr, sqe.len, mem_len) {
+                        Ok(r) => r,
+                        Err(e) => return Ok(abi_to_neg_wasi(e)),
+                    };
+                    if ranges_overlap(&buf_range, &ring_range) {
+                        return Ok(abi_to_neg_wasi(Errno::EINVAL));
+                    }
+                    read_segments.push((ptr, sqe.len as usize));
+                }
+                IoUringOpcode::Readv => {
+                    if sqe.len > 64 {
+                        return Ok(abi_to_neg_wasi(Errno::EINVAL));
+                    }
+                    let iov_ptr = match u32::try_from(sqe.addr) {
+                        Ok(p) => p,
+                        Err(_) => return Ok(abi_to_neg_wasi(Errno::EINVAL)),
+                    };
+                    let iovs = match read_iovecs(caller, iov_ptr, sqe.len) {
+                        Ok(v) => v,
+                        Err(e) => return Ok(abi_to_neg_wasi(e)),
+                    };
+                    let mut total = 0usize;
+                    for (p, l) in iovs {
+                        total = total.saturating_add(l as usize);
+                        if total > MAX_RING_RW_BYTES as usize {
+                            return Ok(abi_to_neg_wasi(Errno::EINVAL));
+                        }
+                        let seg_range = match checked_wasm32_range(p, l, mem_len) {
+                            Ok(r) => r,
+                            Err(e) => return Ok(abi_to_neg_wasi(e)),
+                        };
+                        if ranges_overlap(&seg_range, &ring_range) {
+                            return Ok(abi_to_neg_wasi(Errno::EINVAL));
+                        }
+                        read_segments.push((p, l as usize));
+                    }
+                }
+                IoUringOpcode::Timeout => {
+                    if sqe.addr != 0 && sqe.len >= 16 {
+                        let ts_ptr = match u32::try_from(sqe.addr) {
+                            Ok(p) => p,
+                            Err(_) => return Ok(abi_to_neg_wasi(Errno::EINVAL)),
+                        };
+                        if let Err(e) = checked_wasm32_range(ts_ptr, 16, mem_len) {
+                            return Ok(abi_to_neg_wasi(e));
+                        }
+                        let sec = match mem.read_i64(&*caller, ts_ptr) {
+                            Ok(v) => v,
+                            Err(e) => return Ok(abi_to_neg_wasi(e)),
+                        };
+                        let nsec = match mem.read_i64(&*caller, ts_ptr + 8) {
+                            Ok(v) => v,
+                            Err(e) => return Ok(abi_to_neg_wasi(e)),
+                        };
+                        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                            return Ok(abi_to_neg_wasi(Errno::EINVAL));
+                        }
+                        timeout = Some(Duration::new(sec as u64, nsec as u32));
+                    } else {
+                        timeout = Some(Duration::from_nanos(sqe.offset));
+                    }
+                }
+                _ => {}
+            }
+
+            ops.push(NativeUringOp {
+                sqe,
+                target,
+                write_data,
+                read_segments,
+                timeout,
+            });
+        }
+
+        // 1. Submit SQEs nonblockingly and drain any immediately ready CQEs under `ring_lock`.
+        let first_reply = match caller
+            .data()
+            .kernel
+            .call_sync(|reply| KernelCmd::UringEnter {
+                tgid,
+                tid,
+                addr_space_gen: meta.addr_space_gen,
+                ring_kfd,
+                expected_ring_id: meta.ring_id,
+                expected_sq_head: Some(meta.sq_head),
+                guest_cq_head,
+                ops,
+                min_complete: 0,
+                flags: 0,
+                reply,
+            }) {
+            Ok(r) => r,
+            Err(e) => return Ok(abi_to_neg_wasi(e)),
+        };
+        let submitted = first_reply.submitted;
+        let (reaped, published_cq_tail) = match publish_uring_reply(caller, &mem, &meta, first_reply) {
+            Ok(p) => p,
+            Err(e) => return Ok(abi_to_neg_wasi(e)),
+        };
+        (meta, submitted, reaped, published_cq_tail, guest_cq_head)
+    };
+
+    // 2. If `IORING_ENTER_GETEVENTS` requested `min_complete`, count BOTH already-published unread
+    //    CQEs and newly reaped completions, and wait on the guest thread (without holding
+    //    `ring_lock`) so `SIGKILL`, `SIGINT` (`EINTR`), `SIGSTOP`, and `cgroup.freeze` interrupt!
+    let want_wait = (flags & IORING_ENTER_GETEVENTS) != 0 && min_complete > 0;
+    if want_wait {
+        loop {
+            let cur_cq_head = mem
+                .read_atomic_u32(
+                    &*caller,
+                    meta.ring_addr + IoUringHeader::OFF_CQ_HEAD,
+                    Ordering::Acquire,
+                )
+                .unwrap_or(guest_cq_head);
+            let unread = published_cq_tail.wrapping_sub(cur_cq_head);
+            if reaped >= min_complete || unread >= min_complete {
+                break;
+            }
+            if check_signals_caller(caller, true)? {
+                return Ok(if submitted > 0 {
+                    submitted as i32
+                } else {
+                    abi_to_neg_wasi(Errno::EINTR)
+                });
+            }
+            let seen = caller.data().kernel.wake.current();
+            let poll_res = {
+                let _ring_guard = ring_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let cur_cq_head = mem
+                    .read_atomic_u32(
+                        &*caller,
+                        meta.ring_addr + IoUringHeader::OFF_CQ_HEAD,
+                        Ordering::Acquire,
+                    )
+                    .unwrap_or(guest_cq_head);
+                let poll_reply = caller
+                    .data()
+                    .kernel
+                    .call_sync(|reply| KernelCmd::UringEnter {
+                        tgid,
+                        tid,
+                        addr_space_gen: meta.addr_space_gen,
+                        ring_kfd,
+                        expected_ring_id: meta.ring_id,
+                        expected_sq_head: None,
+                        guest_cq_head: cur_cq_head,
+                        ops: Vec::new(),
+                        min_complete: 0,
+                        flags: 0,
+                        reply,
+                    });
+                match poll_reply {
+                    Ok(reply) => publish_uring_reply(caller, &mem, &meta, reply),
+                    Err(e) => Err(e),
+                }
+            };
+            match poll_res {
+                Ok((got, new_cq_tail)) => {
+                    reaped = reaped.saturating_add(got);
+                    published_cq_tail = new_cq_tail;
+                    let cur_cq_head = mem
+                        .read_atomic_u32(
+                            &*caller,
+                            meta.ring_addr + IoUringHeader::OFF_CQ_HEAD,
+                            Ordering::Acquire,
+                        )
+                        .unwrap_or(guest_cq_head);
+                    let unread = published_cq_tail.wrapping_sub(cur_cq_head);
+                    if reaped >= min_complete || unread >= min_complete {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    return Ok(if submitted > 0 {
+                        submitted as i32
+                    } else {
+                        abi_to_neg_wasi(e)
+                    });
+                }
+            }
+            if let Some(rt) = caller.data().signals.ctrl.cgroup_runtime().cloned() {
+                rt.set_task_active(tid, false);
+            }
+            caller
+                .data()
+                .kernel
+                .wake
+                .wait_since(seen, Duration::from_millis(10));
+        }
+    }
+
+    Ok(submitted as i32)
 }
 
 fn register_os_runtime(linker: &mut Linker<ProcessHost>) -> wasmtime::Result<()> {
@@ -1135,8 +1867,22 @@ fn register_os_runtime(linker: &mut Linker<ProcessHost>) -> wasmtime::Result<()>
             if bytes == 0 {
                 return Ok(delta);
             }
-            let desired = caller.data().limiter.linear_bytes.saturating_add(bytes);
-            if let Some(lim) = caller.data().limiter.limit_bytes
+            let group = Arc::clone(&caller.data().shared_group);
+            let _grow_guard = group
+                .mem_grow_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let cur = group
+                .linear_bytes
+                .load(std::sync::atomic::Ordering::Acquire)
+                .max(caller.data().limiter.linear_bytes);
+            let desired = cur.saturating_add(bytes);
+            let lim = group
+                .limit_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .or(caller.data().limiter.limit_bytes);
+            if let Some(lim) = lim
                 && desired > lim as u64
             {
                 return Ok(-1);
@@ -1151,6 +1897,9 @@ fn register_os_runtime(linker: &mut Linker<ProcessHost>) -> wasmtime::Result<()>
                     reply,
                 }) {
                 Ok(()) => {
+                    group
+                        .linear_bytes
+                        .store(desired, std::sync::atomic::Ordering::Release);
                     caller.data_mut().limiter.linear_bytes = desired;
                     caller.data_mut().limiter.grow_reserved = bytes;
                     Ok(delta)
@@ -1165,7 +1914,19 @@ fn register_os_runtime(linker: &mut Linker<ProcessHost>) -> wasmtime::Result<()>
         |mut caller: Caller<'_, ProcessHost>, _mem_idx: i32, result: i32| -> i32 {
             let reserved = caller.data().limiter.grow_reserved;
             if result == -1 && reserved > 0 {
-                let next = caller.data().limiter.linear_bytes.saturating_sub(reserved);
+                let group = Arc::clone(&caller.data().shared_group);
+                let _grow_guard = group
+                    .mem_grow_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let cur = group
+                    .linear_bytes
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    .max(caller.data().limiter.linear_bytes);
+                let next = cur.saturating_sub(reserved);
+                group
+                    .linear_bytes
+                    .store(next, std::sync::atomic::Ordering::Release);
                 caller.data_mut().limiter.linear_bytes = next;
                 let pid = caller.data().pid;
                 let _ = caller
@@ -1410,7 +2171,7 @@ fn register_wasi_preview1(linker: &mut Linker<ProcessHost>, module: &str) -> was
                 buf[8..16].copy_from_slice(&WASI_ALL_RIGHTS.to_le_bytes());
                 buf[16..24].copy_from_slice(&WASI_ALL_RIGHTS.to_le_bytes());
             } else {
-                let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+                let Some(entry) = caller.data().fds.get(&fd) else {
                     return Ok(WASI_EBADF);
                 };
                 let (ft, flags, rights) = match &entry.kind {
@@ -1549,10 +2310,7 @@ fn register_wasi_preview1(linker: &mut Linker<ProcessHost>, module: &str) -> was
             let nb = (f16 & WASI_FDFLAG_NONBLOCK) != 0;
             let app = (f16 & WASI_FDFLAG_APPEND) != 0;
             let pid = caller.data().pid;
-            let Some(entry) = caller.data_mut().fds.get_mut(&fd) else {
-                return Ok(WASI_EBADF);
-            };
-            match &mut entry.kind {
+            let Some(sync_op) = caller.data().fds.with_mut(fd, |entry| match &mut entry.kind {
                 GuestFdKind::Kfd {
                     kfd,
                     append,
@@ -1562,38 +2320,48 @@ fn register_wasi_preview1(linker: &mut Linker<ProcessHost>, module: &str) -> was
                     let k = *kfd;
                     *append = app;
                     *nonblock = nb;
-                    let _ = caller
-                        .data()
-                        .kernel
-                        .call_sync(|reply| KernelCmd::SetKfdAppend {
-                            pid,
-                            kfd: k,
-                            append: app,
-                            reply,
-                        });
+                    Some((true, u64::from(k)))
                 }
                 GuestFdKind::UnixSock {
                     sock_id, nonblock, ..
                 } => {
                     let sid = *sock_id;
                     *nonblock = nb;
-                    let _ = caller
-                        .data()
-                        .kernel
-                        .call_sync(|reply| KernelCmd::SockSetNonblock {
-                            pid,
-                            sock_id: sid,
-                            nonblock: nb,
-                            reply,
-                        });
+                    Some((false, sid))
                 }
                 GuestFdKind::Pipe { nonblock, .. }
                 | GuestFdKind::InetSock { nonblock, .. }
                 | GuestFdKind::PtyMaster { nonblock, .. }
                 | GuestFdKind::PtySlave { nonblock, .. } => {
                     *nonblock = nb;
+                    None
                 }
-                _ => {}
+                _ => None,
+            }) else {
+                return Ok(WASI_EBADF);
+            };
+            if let Some((is_kfd, id)) = sync_op {
+                if is_kfd {
+                    let _ = caller
+                        .data()
+                        .kernel
+                        .call_sync(|reply| KernelCmd::SetKfdAppend {
+                            pid,
+                            kfd: id as u32,
+                            append: app,
+                            reply,
+                        });
+                } else {
+                    let _ = caller
+                        .data()
+                        .kernel
+                        .call_sync(|reply| KernelCmd::SockSetNonblock {
+                            pid,
+                            sock_id: id,
+                            nonblock: nb,
+                            reply,
+                        });
+                }
             }
             Ok(0)
         },
@@ -1630,7 +2398,7 @@ fn register_wasi_preview1(linker: &mut Linker<ProcessHost>, module: &str) -> was
                     },
                 );
             }
-            let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+            let Some(entry) = caller.data().fds.get(&fd) else {
                 return Ok(WASI_EBADF);
             };
             let st = match entry.kind {
@@ -1695,7 +2463,7 @@ fn register_wasi_preview1(linker: &mut Linker<ProcessHost>, module: &str) -> was
         |mut caller: Caller<'_, ProcessHost>, fd: u32, size: u64| -> HostRes<u32> {
             let _ = check_signals_caller(&mut caller, false)?;
             let Some(GuestFdKind::Kfd { kfd, .. }) =
-                caller.data().fds.get(&fd).map(|e| &e.kind).cloned()
+                caller.data().fds.get(&fd).map(|e| e.kind)
             else {
                 return Ok(WASI_EINVAL);
             };
@@ -1753,7 +2521,7 @@ fn register_wasi_preview1(linker: &mut Linker<ProcessHost>, module: &str) -> was
                     },
                 );
             }
-            let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+            let Some(entry) = caller.data().fds.get(&fd) else {
                 return Ok(WASI_EBADF);
             };
             match entry.kind {
@@ -2157,7 +2925,7 @@ fn register_wasi_preview1(linker: &mut Linker<ProcessHost>, module: &str) -> was
                     WASI_EBADF
                 });
             }
-            let Some(src) = caller.data().fds.get(&from).cloned() else {
+            let Some(src) = caller.data().fds.get(&from) else {
                 return Ok(WASI_EBADF);
             };
             // In `wasix_32v1`, `fd_renumber` acts like `dup2` (keeps `from` open); in preview1
@@ -2805,7 +3573,7 @@ fn register_wasi_preview1(linker: &mut Linker<ProcessHost>, module: &str) -> was
                         }
                     } else if sub.kind != 1 && sub.kind != 2 {
                         err = WASI_EINVAL as u16;
-                    } else if let Some(entry) = caller.data().fds.get(&sub.fd).cloned() {
+                    } else if let Some(entry) = caller.data().fds.get(&sub.fd) {
                         let writing = sub.kind == 2;
                         match entry.kind {
                             GuestFdKind::UnixSock { sock_id, .. } => {
@@ -2905,6 +3673,30 @@ fn register_wasi_preview1(linker: &mut Linker<ProcessHost>, module: &str) -> was
                                 }) {
                                     Ok(0) => continue,
                                     Ok(n) => nbytes = n as u64,
+                                    Err(e) => err = abi_to_wasi(e) as u16,
+                                }
+                            }
+                            GuestFdKind::Kfd { kfd, device, .. }
+                                if device.as_deref() == Some("io-uring-ring") =>
+                            {
+                                match caller.data().kernel.call_sync(|reply| KernelCmd::AnonPoll {
+                                    pid,
+                                    kfd,
+                                    reply,
+                                }) {
+                                    Ok(mask) => {
+                                        let ready_bit = if writing {
+                                            vfs::fs::anon_inodes::POLLOUT
+                                        } else {
+                                            vfs::fs::anon_inodes::POLLIN
+                                        };
+                                        let is_hup = (mask & vfs::fs::anon_inodes::POLLHUP) != 0;
+                                        if (mask & ready_bit) == 0 && !is_hup {
+                                            continue;
+                                        }
+                                        nbytes = u64::from((mask & ready_bit) != 0);
+                                        hangup = is_hup;
+                                    }
                                     Err(e) => err = abi_to_wasi(e) as u16,
                                 }
                             }
@@ -3012,7 +3804,7 @@ fn register_wasi_preview1(linker: &mut Linker<ProcessHost>, module: &str) -> was
         "sock_accept",
         |mut caller: Caller<'_, ProcessHost>, fd: u32, fdflags: u32, ro_fd: u32| -> HostRes<u32> {
             let _ = check_signals_caller(&mut caller, false)?;
-            let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+            let Some(entry) = caller.data().fds.get(&fd) else {
                 return Ok(WASI_EBADF);
             };
             match entry.kind {
@@ -3106,7 +3898,7 @@ fn register_wasi_preview1(linker: &mut Linker<ProcessHost>, module: &str) -> was
             if (ri_f & !3) != 0 {
                 return Ok(WASI_EINVAL);
             }
-            let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+            let Some(entry) = caller.data().fds.get(&fd) else {
                 return Ok(WASI_EBADF);
             };
             let (sock_id, nonblock) = match entry.kind {
@@ -3220,7 +4012,7 @@ fn register_wasi_preview1(linker: &mut Linker<ProcessHost>, module: &str) -> was
             if si_flags != 0 {
                 return Ok(WASI_EINVAL);
             }
-            let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+            let Some(entry) = caller.data().fds.get(&fd) else {
                 return Ok(WASI_EBADF);
             };
             let (sock_id, nonblock) = match entry.kind {
@@ -3294,7 +4086,7 @@ fn register_wasi_preview1(linker: &mut Linker<ProcessHost>, module: &str) -> was
                 3 => abi::socket::SHUT_RDWR,
                 _ => return Ok(WASI_EINVAL),
             };
-            let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+            let Some(entry) = caller.data().fds.get(&fd) else {
                 return Ok(WASI_EBADF);
             };
             let sock_id = match entry.kind {
@@ -3706,7 +4498,7 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
             if to >= FD_MAX {
                 return Ok(WASI_EBADF);
             }
-            let Some(src) = caller.data().fds.get(&from).cloned() else {
+            let Some(src) = caller.data().fds.get(&from) else {
                 return Ok(WASI_EBADF);
             };
             if from == to {
@@ -3734,24 +4526,50 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
         "fd_dup",
         |mut caller: Caller<'_, ProcessHost>, fd: u32, out_ptr: u32| -> HostRes<u32> {
             let _ = check_signals_caller(&mut caller, false)?;
-            let Some(src) = caller.data().fds.get(&fd).cloned() else {
+            let Some(src) = caller.data().fds.get(&fd) else {
                 return Ok(WASI_EBADF);
-            };
-            let new_fd = match caller.data().lowest_fd(0) {
-                Ok(f) => f,
-                Err(e) => return Ok(abi_to_wasi(e)),
             };
             let duped = match caller.data().duplicate_fd_kind(&src.kind, false) {
                 Ok(k) => k,
                 Err(e) => return Ok(abi_to_wasi(e)),
             };
-            caller.data_mut().fds.insert(
-                new_fd,
+            let rollback = match &duped {
+                GuestFdKind::Kfd { kfd, .. } => Some(GuestFdKind::Kfd {
+                    kfd: *kfd,
+                    is_dir: false,
+                    path_only: false,
+                    readable: false,
+                    writable: false,
+                    append: false,
+                    nonblock: false,
+                    device: None,
+                }),
+                GuestFdKind::UnixSock {
+                    sock_id,
+                    sock_type,
+                    nonblock,
+                } => Some(GuestFdKind::UnixSock {
+                    sock_id: *sock_id,
+                    sock_type: *sock_type,
+                    nonblock: *nonblock,
+                }),
+                _ => None,
+            };
+            let new_fd = match caller.data_mut().alloc_fd(
+                0,
                 GuestFdEntry {
                     kind: duped,
                     cloexec: false,
                 },
-            );
+            ) {
+                Ok(f) => f,
+                Err(e) => {
+                    if let Some(rb) = rollback {
+                        caller.data().drop_fd_kind(rb);
+                    }
+                    return Ok(abi_to_wasi(e));
+                }
+            };
             Ok(caller
                 .data()
                 .mem()
@@ -3770,25 +4588,51 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
          out_ptr: u32|
          -> HostRes<u32> {
             let _ = check_signals_caller(&mut caller, false)?;
-            let Some(src) = caller.data().fds.get(&fd).cloned() else {
+            let Some(src) = caller.data().fds.get(&fd) else {
                 return Ok(WASI_EBADF);
-            };
-            let new_fd = match caller.data().lowest_fd(min) {
-                Ok(f) => f,
-                Err(e) => return Ok(abi_to_wasi(e)),
             };
             let ce = cloexec != 0;
             let duped = match caller.data().duplicate_fd_kind(&src.kind, ce) {
                 Ok(k) => k,
                 Err(e) => return Ok(abi_to_wasi(e)),
             };
-            caller.data_mut().fds.insert(
-                new_fd,
+            let rollback = match &duped {
+                GuestFdKind::Kfd { kfd, .. } => Some(GuestFdKind::Kfd {
+                    kfd: *kfd,
+                    is_dir: false,
+                    path_only: false,
+                    readable: false,
+                    writable: false,
+                    append: false,
+                    nonblock: false,
+                    device: None,
+                }),
+                GuestFdKind::UnixSock {
+                    sock_id,
+                    sock_type,
+                    nonblock,
+                } => Some(GuestFdKind::UnixSock {
+                    sock_id: *sock_id,
+                    sock_type: *sock_type,
+                    nonblock: *nonblock,
+                }),
+                _ => None,
+            };
+            let new_fd = match caller.data_mut().alloc_fd(
+                min,
                 GuestFdEntry {
                     kind: duped,
                     cloexec: ce,
                 },
-            );
+            ) {
+                Ok(f) => f,
+                Err(e) => {
+                    if let Some(rb) = rollback {
+                        caller.data().drop_fd_kind(rb);
+                    }
+                    return Ok(abi_to_wasi(e));
+                }
+            };
             Ok(caller
                 .data()
                 .mem()
@@ -3802,13 +4646,8 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
         "fd_pipe",
         |mut caller: Caller<'_, ProcessHost>, r_ptr: u32, w_ptr: u32| -> HostRes<u32> {
             let _ = check_signals_caller(&mut caller, false)?;
-            let (rfd, wfd) = match caller.data().lowest_fd_pair() {
-                Ok(p) => p,
-                Err(e) => return Ok(abi_to_wasi(e)),
-            };
             let (rh, wh) = PipeHandle::pair();
-            caller.data_mut().fds.insert(
-                rfd,
+            let (rfd, wfd) = match caller.data().fds.alloc_lowest_pair(
                 GuestFdEntry {
                     kind: GuestFdKind::Pipe {
                         handle: rh,
@@ -3816,9 +4655,6 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
                     },
                     cloexec: false,
                 },
-            );
-            caller.data_mut().fds.insert(
-                wfd,
                 GuestFdEntry {
                     kind: GuestFdKind::Pipe {
                         handle: wh,
@@ -3826,7 +4662,10 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
                     },
                     cloexec: false,
                 },
-            );
+            ) {
+                Ok(p) => p,
+                Err(e) => return Ok(abi_to_wasi(e)),
+            };
             let mem = match caller.data().mem() {
                 Ok(m) => m,
                 Err(e) => return Ok(abi_to_wasi(e)),
@@ -3840,7 +4679,7 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
         M,
         "fd_fdflags_get",
         |mut caller: Caller<'_, ProcessHost>, fd: u32, ptr: u32| -> HostRes<u32> {
-            let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+            let Some(entry) = caller.data().fds.get(&fd) else {
                 return Ok(WASI_EBADF);
             };
             let ce = if let GuestFdKind::Kfd { kfd, .. } = entry.kind {
@@ -3864,17 +4703,22 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
     linker.func_wrap(
         M,
         "fd_fdflags_set",
-        |mut caller: Caller<'_, ProcessHost>, fd: u32, flags: u32| -> HostRes<u32> {
+        |caller: Caller<'_, ProcessHost>, fd: u32, flags: u32| -> HostRes<u32> {
             if (flags & !1) != 0 {
                 return Ok(WASI_EINVAL);
             }
             let ce = (flags & 1) != 0;
             let pid = caller.data().pid;
-            let Some(entry) = caller.data_mut().fds.get_mut(&fd) else {
+            let Some(sync_kfd) = caller.data().fds.with_mut(fd, |entry| {
+                entry.cloexec = ce;
+                match entry.kind {
+                    GuestFdKind::Kfd { kfd, .. } => Some(kfd),
+                    _ => None,
+                }
+            }) else {
                 return Ok(WASI_EBADF);
             };
-            entry.cloexec = ce;
-            if let GuestFdKind::Kfd { kfd, .. } = entry.kind {
+            if let Some(kfd) = sync_kfd {
                 let _ = caller
                     .data()
                     .kernel
@@ -4165,10 +5009,11 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
         M,
         "thread_id",
         |mut caller: Caller<'_, ProcessHost>, ptr: u32| -> u32 {
+            let tid = caller.data().tid;
             caller
                 .data()
                 .mem()
-                .and_then(|m| m.write_u32(&mut caller, ptr, 1))
+                .and_then(|m| m.write_u32(&mut caller, ptr, tid))
                 .err()
                 .map_or(0, abi_to_wasi)
         },
@@ -4177,32 +5022,53 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
         M,
         "thread_signal",
         |mut caller: Caller<'_, ProcessHost>, tid: u32, sig: u32| -> HostRes<u32> {
-            if tid != 1 {
-                return Ok(WASI_ESRCH);
-            }
-            let err = caller.data().signals.queue(sig);
+            let pid = caller.data().pid;
+            let Ok(signal) = u8::try_from(sig) else {
+                return Ok(WASI_EINVAL);
+            };
+            let res = caller
+                .data()
+                .kernel
+                .call_sync(|reply| KernelCmd::Tgkill {
+                    caller_tgid: pid,
+                    target_tgid: pid,
+                    target_tid: tid,
+                    signal,
+                    reply,
+                });
             let _ = check_signals_caller(&mut caller, false)?;
-            Ok(err)
+            Ok(match res {
+                Ok(()) => 0,
+                Err(e) => abi_to_wasi(e),
+            })
         },
     )?;
     linker.func_wrap(
         M,
         "thread_exit",
-        |_: Caller<'_, ProcessHost>, code: i32| -> HostRes<()> {
-            Err(wasmtime::Error::new(GuestControlFlow::Exit {
-                code,
-                signal: None,
-            }))
+        |caller: Caller<'_, ProcessHost>, code: i32| -> HostRes<()> {
+            if caller.data().is_worker_thread {
+                Err(wasmtime::Error::new(GuestControlFlow::ThreadExit { code }))
+            } else {
+                Err(wasmtime::Error::new(GuestControlFlow::Exit {
+                    code,
+                    signal: None,
+                }))
+            }
         },
     )?;
     linker.func_wrap(
         M,
         "thread_parallelism",
         |mut caller: Caller<'_, ProcessHost>, ptr: u32| -> u32 {
+            let par = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 8) as u32;
             caller
                 .data()
                 .mem()
-                .and_then(|m| m.write_u32(&mut caller, ptr, 1))
+                .and_then(|m| m.write_u32(&mut caller, ptr, par))
                 .err()
                 .map_or(0, abi_to_wasi)
         },
@@ -4211,27 +5077,55 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
         M,
         "futex_wait",
         |mut caller: Caller<'_, ProcessHost>,
-         _addr: u32,
-         _expected: u32,
-         _timeout: u32,
+         addr: u32,
+         expected: u32,
+         timeout_ptr: u32,
          woken: u32|
-         -> u32 {
+         -> HostRes<u32> {
+            let timeout = if timeout_ptr == 0 {
+                None
+            } else {
+                let mem = match caller.data().mem() {
+                    Ok(m) => m,
+                    Err(e) => return Ok(abi_to_wasi(e)),
+                };
+                match mem.read_u8(&caller, timeout_ptr) {
+                    Ok(0) => None,
+                    Ok(1) => match mem.read_u64(&caller, timeout_ptr + 8) {
+                        Ok(ns) => Some(Duration::from_nanos(ns)),
+                        Err(e) => return Ok(abi_to_wasi(e)),
+                    },
+                    Ok(_) => return Ok(WASI_EINVAL),
+                    Err(e) => return Ok(abi_to_wasi(e)),
+                }
+            };
+            let res = host_futex_wait(&mut caller, addr, expected, timeout)?;
+            let (out_woken, errno) = match res {
+                Ok(()) => (1u8, 0u32),
+                Err(Errno::EAGAIN) | Err(Errno::ETIMEDOUT) => (0u8, 0u32),
+                Err(e) => (0u8, abi_to_wasi(e)),
+            };
             let _ = caller
                 .data()
                 .mem()
-                .and_then(|m| m.write_u8(&mut caller, woken, 0));
-            0
+                .and_then(|m| m.write_u8(&mut caller, woken, out_woken));
+            Ok(errno)
         },
     )?;
     linker.func_wrap(
         M,
         "futex_wake",
-        |mut caller: Caller<'_, ProcessHost>, _addr: u32, woken: u32| -> u32 {
-            let _ = caller
-                .data()
-                .mem()
-                .and_then(|m| m.write_u8(&mut caller, woken, 0));
-            0
+        |mut caller: Caller<'_, ProcessHost>, addr: u32, woken: u32| -> u32 {
+            match host_futex_wake(&caller, addr, 1) {
+                Ok(n) => {
+                    let _ = caller
+                        .data()
+                        .mem()
+                        .and_then(|m| m.write_u8(&mut caller, woken, u8::from(n > 0)));
+                    0
+                }
+                Err(e) => abi_to_wasi(e),
+            }
         },
     )?;
     linker.func_wrap(
@@ -4353,7 +5247,7 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
         "sock_connect",
         |mut caller: Caller<'_, ProcessHost>, fd: u32, addr_ptr: u32| -> HostRes<u32> {
             let _ = check_signals_caller(&mut caller, false)?;
-            let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+            let Some(entry) = caller.data().fds.get(&fd) else {
                 return Ok(WASI_EBADF);
             };
             let (af, nonblock) = match entry.kind {
@@ -4384,13 +5278,14 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
             let port = sock_addr.port();
             match netd_connect_over_unix(&mut caller, &host, port, nonblock)? {
                 Ok(sock_id) => {
-                    if let Some(slot) = caller.data_mut().fds.get_mut(&fd) {
+                    let updated = caller.data().fds.with_mut(fd, |slot| {
                         slot.kind = GuestFdKind::UnixSock {
                             sock_id,
                             sock_type: abi::socket::SOCK_STREAM,
                             nonblock,
                         };
-                    } else {
+                    });
+                    if updated.is_none() {
                         let pid = caller.data().pid;
                         let _ = caller
                             .data()
@@ -4413,7 +5308,7 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
         "sock_bind",
         |mut caller: Caller<'_, ProcessHost>, fd: u32, _addr_ptr: u32| -> HostRes<u32> {
             let _ = check_signals_caller(&mut caller, false)?;
-            match caller.data().fds.get(&fd).map(|e| &e.kind) {
+            match caller.data().fds.get(&fd).map(|e| e.kind) {
                 Some(GuestFdKind::InetSock { .. } | GuestFdKind::UnixSock { .. }) => {
                     Ok(WASI_EOPNOTSUPP)
                 }
@@ -4427,7 +5322,7 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
         "sock_listen",
         |mut caller: Caller<'_, ProcessHost>, fd: u32, _backlog: u32| -> HostRes<u32> {
             let _ = check_signals_caller(&mut caller, false)?;
-            match caller.data().fds.get(&fd).map(|e| &e.kind) {
+            match caller.data().fds.get(&fd).map(|e| e.kind) {
                 Some(GuestFdKind::InetSock { .. } | GuestFdKind::UnixSock { .. }) => {
                     Ok(WASI_EOPNOTSUPP)
                 }
@@ -4448,7 +5343,7 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
          _: u32|
          -> HostRes<u32> {
             let _ = check_signals_caller(&mut caller, false)?;
-            match caller.data().fds.get(&fd).map(|e| &e.kind) {
+            match caller.data().fds.get(&fd).map(|e| e.kind) {
                 Some(GuestFdKind::InetSock { .. } | GuestFdKind::UnixSock { .. }) => {
                     Ok(abi_to_wasi(Errno::EPROTONOSUPPORT))
                 }
@@ -4470,7 +5365,7 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
          _: u32|
          -> HostRes<u32> {
             let _ = check_signals_caller(&mut caller, false)?;
-            match caller.data().fds.get(&fd).map(|e| &e.kind) {
+            match caller.data().fds.get(&fd).map(|e| e.kind) {
                 Some(GuestFdKind::InetSock { .. } | GuestFdKind::UnixSock { .. }) => {
                     Ok(abi_to_wasi(Errno::EPROTONOSUPPORT))
                 }
@@ -4542,12 +5437,17 @@ fn register_wasix_extensions(linker: &mut Linker<ProcessHost>) -> wasmtime::Resu
     linker.func_wrap(
         M,
         "futex_wake_all",
-        |mut caller: Caller<'_, ProcessHost>, _addr: u32, woken: u32| -> u32 {
-            let _ = caller
-                .data()
-                .mem()
-                .and_then(|m| m.write_u8(&mut caller, woken, 0));
-            0
+        |mut caller: Caller<'_, ProcessHost>, addr: u32, woken: u32| -> u32 {
+            match host_futex_wake(&caller, addr, u32::MAX) {
+                Ok(n) => {
+                    let _ = caller
+                        .data()
+                        .mem()
+                        .and_then(|m| m.write_u8(&mut caller, woken, u8::from(n > 0)));
+                    0
+                }
+                Err(e) => abi_to_wasi(e),
+            }
         },
     )?;
     Ok(())
@@ -4743,9 +5643,9 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
             if fd < 0 {
                 return Ok(abi_to_neg_wasi(Errno::EBADF));
             }
-            let kfd = match caller.data().fds.get(&(fd as u32)).map(|e| &e.kind) {
+            let kfd = match caller.data().fds.get(&(fd as u32)).map(|e| e.kind) {
                 Some(GuestFdKind::Preopen) => OS_FD_ROOT as u32,
-                Some(GuestFdKind::Kfd { kfd, .. }) => *kfd,
+                Some(GuestFdKind::Kfd { kfd, .. }) => kfd,
                 Some(_) => return Ok(abi_to_neg_wasi(Errno::ENOTDIR)),
                 None => return Ok(abi_to_neg_wasi(Errno::EBADF)),
             };
@@ -4959,7 +5859,7 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
             if fd < 0 {
                 return Ok(abi_to_neg_wasi(Errno::EBADF));
             }
-            let Some(entry) = caller.data().fds.get(&(fd as u32)).cloned() else {
+            let Some(entry) = caller.data().fds.get(&(fd as u32)) else {
                 return Ok(abi_to_neg_wasi(Errno::EBADF));
             };
             let pid = caller.data().pid;
@@ -5172,7 +6072,7 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
         module,
         "tcgetpgrp",
         |caller: Caller<'_, ProcessHost>, fd: u32| -> i32 {
-            match caller.data().fds.get(&fd).map(|e| &e.kind) {
+            match caller.data().fds.get(&fd).map(|e| e.kind) {
                 Some(GuestFdKind::PtySlave { pty, .. }) => pty.pgrp() as i32,
                 Some(GuestFdKind::PtyMaster { pty, .. }) => pty.pgrp() as i32,
                 Some(_) => abi_to_neg_wasi(Errno::ENOTTY),
@@ -5187,7 +6087,7 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
             if pgid <= 0 {
                 return abi_to_neg_wasi(Errno::EINVAL);
             }
-            match caller.data().fds.get(&fd).map(|e| &e.kind) {
+            match caller.data().fds.get(&fd).map(|e| e.kind) {
                 Some(GuestFdKind::PtySlave { pty, .. }) => {
                     pty.set_pgrp(pgid as u32);
                     0
@@ -5397,14 +6297,14 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
             };
 
             // Build inherited descriptor table with `dup2`, `stdin`, and `FD_CLOEXEC` filtering.
-            let mut inherited = caller.data().fds.clone();
+            let mut inherited = caller.data().fds.snapshot();
             let mut dup_kfds_map: std::collections::BTreeMap<u32, (u32, bool)> =
                 std::collections::BTreeMap::new();
             let mut clear_cloexec_kfds: Vec<u32> = Vec::new();
             let mut overwritten_kfds: Vec<u32> = Vec::new();
             let input_action = req.dup2.iter().any(|&[_, to]| to == 0);
             for &[from, to] in &req.dup2 {
-                let Some(src) = caller.data().fds.get(&from).cloned() else {
+                let Some(src) = caller.data().fds.get(&from) else {
                     return Ok(WASI_EBADF);
                 };
                 if from != to {
@@ -5540,12 +6440,24 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
                 }
             };
             let calls: Vec<Call> = serde_json::from_str(&raw).unwrap_or_default();
-            let call_fd_meta: Vec<(Option<u32>, Option<abi::FdRef>)> = calls
+            let call_fd_meta: Vec<(Option<u32>, Option<abi::FdRef>, Option<u32>)> = calls
                 .iter()
                 .map(|c| match c {
-                    Call::Open { flags, .. } | Call::OpenAt { flags, .. } => (Some(*flags), None),
-                    Call::Close { fd } | Call::Discard { fd } => (None, Some(*fd)),
-                    _ => (None, None),
+                    Call::Open { flags, .. } | Call::OpenAt { flags, .. } => {
+                        (Some(*flags), None, None)
+                    }
+                    Call::Close { fd } | Call::Discard { fd } => (None, Some(*fd), None),
+                    Call::Ioctl { request, arg, .. }
+                        if *request == abi::io_uring::URING_IOC_SETUP =>
+                    {
+                        let ring_addr = arg
+                            .get("ring_addr")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(0);
+                        (None, None, Some(ring_addr))
+                    }
+                    _ => (None, None, None),
                 })
                 .collect();
             let pid = caller.data().pid;
@@ -5563,7 +6475,7 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
             };
             if io_sleep_ms > 0 {
                 if let Some(rt) = caller.data().signals.ctrl.cgroup_runtime().cloned() {
-                    rt.set_task_active(pid, false);
+                    rt.set_task_active(caller.data().tid, false);
                 }
                 let deadline = Instant::now() + Duration::from_millis(io_sleep_ms);
                 loop {
@@ -5577,7 +6489,7 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
                 }
             }
             let mut closed_refs = std::collections::HashSet::new();
-            for (idx, (_, close_ref)) in call_fd_meta.iter().enumerate() {
+            for (idx, (_, close_ref, _)) in call_fd_meta.iter().enumerate() {
                 if let Some(fdref) = close_ref
                     && matches!(results.get(idx), Some(abi::Return::Ok(_)))
                 {
@@ -5591,7 +6503,92 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
                     }
                 }
             }
-            for (idx, (open_flags, _)) in call_fd_meta.iter().enumerate() {
+            for (idx, (open_flags, _, uring_setup_addr)) in call_fd_meta.iter().enumerate() {
+                if let Some(ring_addr) = *uring_setup_addr {
+                    let Some(abi::Return::Ok(val)) = results.get_mut(idx) else {
+                        continue;
+                    };
+                    let Some(ring_kfd) = val
+                        .get("ring_fd")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|v| u32::try_from(v).ok())
+                    else {
+                        continue;
+                    };
+                    let sq_entries = val
+                        .get("sq_entries")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32;
+                    let cq_entries = val
+                        .get("cq_entries")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32;
+                    let ring_bytes = val
+                        .get("ring_bytes")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32;
+                    if ring_addr != 0 {
+                        let init_res = caller.data().mem().and_then(|mem| {
+                            let mem_len = mem.byte_len(&caller);
+                            let _ = crate::shared_mem::checked_wasm32_range(
+                                ring_addr, ring_bytes, mem_len,
+                            )?;
+                            let hdr_words =
+                                abi::io_uring::IoUringHeader::new(sq_entries, cq_entries, 0)
+                                    .to_words();
+                            mem.write_atomic_u32_words(
+                                &mut caller,
+                                ring_addr,
+                                &hdr_words,
+                                std::sync::atomic::Ordering::Release,
+                            )
+                        });
+                        if let Err(e) = init_res {
+                            let _ = caller.data().kernel.try_call_sync(|reply| {
+                                KernelCmd::CloseKfd {
+                                    pid,
+                                    kfd: ring_kfd,
+                                    reply,
+                                }
+                            });
+                            results[idx] = abi::Return::Err(abi::Error::from(e));
+                            continue;
+                        }
+                    }
+                    match caller.data_mut().alloc_fd(
+                        0,
+                        GuestFdEntry {
+                            kind: GuestFdKind::Kfd {
+                                kfd: ring_kfd,
+                                is_dir: false,
+                                path_only: false,
+                                readable: true,
+                                writable: true,
+                                append: false,
+                                nonblock: true,
+                                device: Some("io-uring-ring".to_string()),
+                            },
+                            cloexec: true,
+                        },
+                    ) {
+                        Ok(gfd) => {
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("ring_fd".to_string(), serde_json::json!(gfd));
+                            }
+                        }
+                        Err(e) => {
+                            let _ = caller.data().kernel.try_call_sync(|reply| {
+                                KernelCmd::CloseKfd {
+                                    pid,
+                                    kfd: ring_kfd,
+                                    reply,
+                                }
+                            });
+                            results[idx] = abi::Return::Err(abi::Error::from(e));
+                        }
+                    }
+                    continue;
+                }
                 let Some(flags) = *open_flags else {
                     continue;
                 };
@@ -5703,10 +6700,6 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
             let base = sock_type & type_mask;
             let nonblock = (sock_type & abi::socket::SOCK_NONBLOCK) != 0;
             let cloexec = (sock_type & abi::socket::SOCK_CLOEXEC) != 0;
-            let fd = match caller.data().lowest_fd(0) {
-                Ok(f) => f,
-                Err(e) => return Ok(abi_to_wasi(e)),
-            };
             let pid = caller.data().pid;
             let sock_id = match caller
                 .data()
@@ -5720,8 +6713,8 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
                 Ok(id) => id,
                 Err(e) => return Ok(abi_to_wasi(e)),
             };
-            caller.data_mut().fds.insert(
-                fd,
+            let fd = match caller.data_mut().alloc_fd(
+                0,
                 GuestFdEntry {
                     kind: GuestFdKind::UnixSock {
                         sock_id,
@@ -5730,7 +6723,17 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
                     },
                     cloexec,
                 },
-            );
+            ) {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = caller.data().kernel.try_call_sync(|reply| KernelCmd::SockClose {
+                        pid,
+                        sock_id,
+                        reply,
+                    });
+                    return Ok(abi_to_wasi(e));
+                }
+            };
             Ok(caller
                 .data()
                 .mem()
@@ -5759,10 +6762,6 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
             let base = sock_type & type_mask;
             let nonblock = (sock_type & abi::socket::SOCK_NONBLOCK) != 0;
             let cloexec = (sock_type & abi::socket::SOCK_CLOEXEC) != 0;
-            let (fd_a, fd_b) = match caller.data().lowest_fd_pair() {
-                Ok(p) => p,
-                Err(e) => return Ok(abi_to_wasi(e)),
-            };
             let pid = caller.data().pid;
             let (sock_a, sock_b) =
                 match caller.data().kernel.call_sync(|reply| KernelCmd::SockPair {
@@ -5774,8 +6773,7 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
                     Ok(p) => p,
                     Err(e) => return Ok(abi_to_wasi(e)),
                 };
-            caller.data_mut().fds.insert(
-                fd_a,
+            let (fd_a, fd_b) = match caller.data().fds.alloc_lowest_pair(
                 GuestFdEntry {
                     kind: GuestFdKind::UnixSock {
                         sock_id: sock_a,
@@ -5784,9 +6782,6 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
                     },
                     cloexec,
                 },
-            );
-            caller.data_mut().fds.insert(
-                fd_b,
                 GuestFdEntry {
                     kind: GuestFdKind::UnixSock {
                         sock_id: sock_b,
@@ -5795,7 +6790,22 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
                     },
                     cloexec,
                 },
-            );
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = caller.data().kernel.try_call_sync(|reply| KernelCmd::SockClose {
+                        pid,
+                        sock_id: sock_a,
+                        reply,
+                    });
+                    let _ = caller.data().kernel.try_call_sync(|reply| KernelCmd::SockClose {
+                        pid,
+                        sock_id: sock_b,
+                        reply,
+                    });
+                    return Ok(abi_to_wasi(e));
+                }
+            };
             let mem = match caller.data().mem() {
                 Ok(m) => m,
                 Err(e) => return Ok(abi_to_wasi(e)),
@@ -5869,12 +6879,12 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
             if (flags & !(abi::socket::SOCK_NONBLOCK | abi::socket::SOCK_CLOEXEC)) != 0 {
                 return Ok(WASI_EINVAL);
             }
-            let (sock_id, sock_type, nonblock) = match caller.data().fds.get(&fd).map(|e| &e.kind) {
+            let (sock_id, sock_type, nonblock) = match caller.data().fds.get(&fd).map(|e| e.kind) {
                 Some(GuestFdKind::UnixSock {
                     sock_id,
                     sock_type,
                     nonblock,
-                }) => (*sock_id, *sock_type, *nonblock),
+                }) => (sock_id, sock_type, nonblock),
                 Some(_) => return Ok(WASI_ENOTSOCK),
                 None => return Ok(WASI_EBADF),
             };
@@ -5886,10 +6896,6 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
                 if check_signals_caller(&mut caller, true)? {
                     return Ok(WASI_EINTR);
                 }
-                let target_fd = match caller.data().lowest_fd(0) {
-                    Ok(f) => f,
-                    Err(e) => return Ok(abi_to_wasi(e)),
-                };
                 let seen = caller.data().kernel.wake.current();
                 match caller
                     .data()
@@ -5901,8 +6907,8 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
                         reply,
                     }) {
                     Ok(Some((new_sock_id, _peer))) => {
-                        caller.data_mut().fds.insert(
-                            target_fd,
+                        let target_fd = match caller.data().fds.alloc_lowest(
+                            0,
                             GuestFdEntry {
                                 kind: GuestFdKind::UnixSock {
                                     sock_id: new_sock_id,
@@ -5911,7 +6917,19 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
                                 },
                                 cloexec: cloexec_new,
                             },
-                        );
+                        ) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                let _ = caller.data().kernel.try_call_sync(|reply| {
+                                    KernelCmd::SockClose {
+                                        pid,
+                                        sock_id: new_sock_id,
+                                        reply,
+                                    }
+                                });
+                                return Ok(abi_to_wasi(e));
+                            }
+                        };
                         return Ok(caller
                             .data()
                             .mem()
@@ -5936,10 +6954,10 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
         module,
         "sock_connect",
         |mut caller: Caller<'_, ProcessHost>, fd: u32, p: u32, l: u32| -> HostRes<u32> {
-            let (sock_id, nonblock) = match caller.data().fds.get(&fd).map(|e| &e.kind) {
+            let (sock_id, nonblock) = match caller.data().fds.get(&fd).map(|e| e.kind) {
                 Some(GuestFdKind::UnixSock {
                     sock_id, nonblock, ..
-                }) => (*sock_id, *nonblock),
+                }) => (sock_id, nonblock),
                 Some(_) => return Ok(WASI_ENOTSOCK),
                 None => return Ok(WASI_EBADF),
             };
@@ -6014,10 +7032,10 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
          flags: u32,
          out_sent_ptr: u32|
          -> HostRes<u32> {
-            let (sock_id, nonblock) = match caller.data().fds.get(&fd).map(|e| &e.kind) {
+            let (sock_id, nonblock) = match caller.data().fds.get(&fd).map(|e| e.kind) {
                 Some(GuestFdKind::UnixSock {
                     sock_id, nonblock, ..
-                }) => (*sock_id, *nonblock),
+                }) => (sock_id, nonblock),
                 Some(_) => return Ok(WASI_ENOTSOCK),
                 None => return Ok(WASI_EBADF),
             };
@@ -6170,10 +7188,10 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
          out_recv_ptr: u32,
          out_flags_ptr: u32|
          -> HostRes<u32> {
-            let (sock_id, nonblock) = match caller.data().fds.get(&fd).map(|e| &e.kind) {
+            let (sock_id, nonblock) = match caller.data().fds.get(&fd).map(|e| e.kind) {
                 Some(GuestFdKind::UnixSock {
                     sock_id, nonblock, ..
-                }) => (*sock_id, *nonblock),
+                }) => (sock_id, nonblock),
                 Some(_) => return Ok(WASI_ENOTSOCK),
                 None => return Ok(WASI_EBADF),
             };
@@ -6258,19 +7276,42 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
                         nonblock: false,
                     },
                 };
-                match caller.data().lowest_fd(0) {
+                let rollback = match &kind {
+                    GuestFdKind::Kfd { kfd, .. } => Some(GuestFdKind::Kfd {
+                        kfd: *kfd,
+                        is_dir: false,
+                        path_only: false,
+                        readable: false,
+                        writable: false,
+                        append: false,
+                        nonblock: false,
+                        device: None,
+                    }),
+                    GuestFdKind::UnixSock {
+                        sock_id,
+                        sock_type,
+                        nonblock,
+                    } => Some(GuestFdKind::UnixSock {
+                        sock_id: *sock_id,
+                        sock_type: *sock_type,
+                        nonblock: *nonblock,
+                    }),
+                    _ => None,
+                };
+                match caller.data_mut().alloc_fd(
+                    0,
+                    GuestFdEntry {
+                        kind,
+                        cloexec: cmsg_cloexec,
+                    },
+                ) {
                     Ok(gfd) => {
-                        caller.data_mut().fds.insert(
-                            gfd,
-                            GuestFdEntry {
-                                kind,
-                                cloexec: cmsg_cloexec,
-                            },
-                        );
                         installed.push(gfd);
                     }
                     Err(_) => {
-                        caller.data().drop_fd_kind(kind);
+                        if let Some(rb) = rollback {
+                            caller.data().drop_fd_kind(rb);
+                        }
                         out_flags |= MSG_CTRUNC;
                     }
                 }
@@ -6463,12 +7504,121 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
         },
     )?;
 
+    // ---- Multi-Threading, Futex & `/dev/io-uring` Concurrency Imports (Phase 2 Priority 3) ----
+    linker.func_wrap(
+        module,
+        "gettid",
+        |caller: Caller<'_, ProcessHost>| -> i32 { caller.data().tid as i32 },
+    )?;
+    linker.func_wrap(
+        module,
+        "exit_group",
+        |caller: Caller<'_, ProcessHost>, code: i32| -> HostRes<()> {
+            if caller.data().is_worker_thread {
+                crate::proc_runner::trigger_group_exit(
+                    &caller.data().shared_group,
+                    &caller.data().kernel,
+                    caller.data().tid,
+                    code,
+                    None,
+                );
+                Err(wasmtime::Error::new(GuestControlFlow::ThreadExit { code }))
+            } else {
+                Err(wasmtime::Error::new(GuestControlFlow::Exit {
+                    code,
+                    signal: None,
+                }))
+            }
+        },
+    )?;
+    linker.func_wrap(
+        module,
+        "futex_wait",
+        |mut caller: Caller<'_, ProcessHost>,
+         addr: u32,
+         expected: u32,
+         timeout_ns: i64|
+         -> HostRes<u32> {
+            let timeout = if timeout_ns < 0 {
+                None
+            } else {
+                Some(Duration::from_nanos(timeout_ns as u64))
+            };
+            match host_futex_wait(&mut caller, addr, expected, timeout)? {
+                Ok(()) => Ok(0),
+                Err(e) => Ok(abi_to_wasi(e)),
+            }
+        },
+    )?;
+    linker.func_wrap(
+        module,
+        "futex_wake",
+        |mut caller: Caller<'_, ProcessHost>,
+         addr: u32,
+         max_wake: u32,
+         out_woken_ptr: u32|
+         -> HostRes<u32> {
+            let _ = check_signals_caller(&mut caller, false)?;
+            match host_futex_wake(&caller, addr, max_wake) {
+                Ok(n) => {
+                    if out_woken_ptr != 0
+                        && let Err(e) = caller
+                            .data()
+                            .mem()
+                            .and_then(|m| m.write_u32(&mut caller, out_woken_ptr, n))
+                    {
+                        return Ok(abi_to_wasi(e));
+                    }
+                    Ok(0)
+                }
+                Err(e) => Ok(abi_to_wasi(e)),
+            }
+        },
+    )?;
+    linker.func_wrap(
+        module,
+        "futex_requeue",
+        |mut caller: Caller<'_, ProcessHost>,
+         addr: u32,
+         max_wake: u32,
+         max_requeue: u32,
+         dst_addr: u32,
+         out_woken_ptr: u32|
+         -> HostRes<u32> {
+            let _ = check_signals_caller(&mut caller, false)?;
+            match host_futex_requeue(&caller, addr, max_wake, max_requeue, dst_addr) {
+                Ok(n) => {
+                    if out_woken_ptr != 0
+                        && let Err(e) = caller
+                            .data()
+                            .mem()
+                            .and_then(|m| m.write_u32(&mut caller, out_woken_ptr, n))
+                    {
+                        return Ok(abi_to_wasi(e));
+                    }
+                    Ok(0)
+                }
+                Err(e) => Ok(abi_to_wasi(e)),
+            }
+        },
+    )?;
+    linker.func_wrap(
+        module,
+        "uring_enter",
+        |mut caller: Caller<'_, ProcessHost>,
+         ring_fd: u32,
+         to_submit: u32,
+         min_complete: u32,
+         flags: u32|
+         -> HostRes<i32> { host_uring_enter(&mut caller, ring_fd, to_submit, min_complete, flags) },
+    )?;
+
     Ok(())
 }
 
 fn sock_id_of(caller: &Caller<'_, ProcessHost>, fd: u32) -> Result<u64, Errno> {
-    match caller.data().fds.get(&fd).map(|e| &e.kind) {
-        Some(GuestFdKind::UnixSock { sock_id, .. }) => Ok(*sock_id),
+    match caller.data().fds.get(&fd).map(|e| e.kind) {
+        Some(GuestFdKind::UnixSock { sock_id, .. }) => Ok(sock_id),
         Some(_) => Err(Errno::ENOTSOCK),
         None => Err(Errno::EBADF),
     }

@@ -42,6 +42,8 @@ const TAG_PID_FIXED: u64 = 2;
 const TAG_PID_FD: u64 = 3;
 const TAG_PID_FDINFO: u64 = 4;
 const TAG_PID_DYN: u64 = 5;
+const TAG_PID_TASK_TID: u64 = 6;
+const TAG_PID_TASK_STATUS: u64 = 7;
 
 const SUB_PID_DIR: u16 = 0;
 const SUB_MOUNTINFO: u16 = 1;
@@ -56,6 +58,7 @@ const SUB_STATUS: u16 = 9;
 const SUB_CMDLINE: u16 = 10;
 const SUB_STAT: u16 = 11;
 const SUB_CGROUP: u16 = 12;
+const SUB_TASK_DIR: u16 = 13;
 
 /// Decoded 53-bit `/proc` inode kind (`<= abi::fs::JS_SAFE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +94,9 @@ pub enum ProcNode {
     PidCmdline(u32),
     PidStat(u32),
     PidCgroup(u32),
+    PidTaskDir(u32),
+    PidTaskTidDir(u32, u16),
+    PidTaskStatus(u32, u16),
     PidFd(u32, u16),
     PidFdinfo(u32, u16),
     PidDynamic(u32, u16),
@@ -130,6 +136,9 @@ pub fn encode_proc_ino(node: ProcNode) -> u64 {
         ProcNode::PidCmdline(pid) => pack(TAG_PID_FIXED, pid, SUB_CMDLINE),
         ProcNode::PidStat(pid) => pack(TAG_PID_FIXED, pid, SUB_STAT),
         ProcNode::PidCgroup(pid) => pack(TAG_PID_FIXED, pid, SUB_CGROUP),
+        ProcNode::PidTaskDir(pid) => pack(TAG_PID_FIXED, pid, SUB_TASK_DIR),
+        ProcNode::PidTaskTidDir(pid, tid) => pack(TAG_PID_TASK_TID, pid, tid),
+        ProcNode::PidTaskStatus(pid, tid) => pack(TAG_PID_TASK_STATUS, pid, tid),
         ProcNode::PidFd(pid, fd) => pack(TAG_PID_FD, pid, fd),
         ProcNode::PidFdinfo(pid, fd) => pack(TAG_PID_FDINFO, pid, fd),
         ProcNode::PidDynamic(pid, idx) => pack(TAG_PID_DYN, pid, idx),
@@ -179,11 +188,14 @@ pub fn decode_proc_ino(ino: u64) -> Option<ProcNode> {
             SUB_CMDLINE => Some(ProcNode::PidCmdline(pid)),
             SUB_STAT => Some(ProcNode::PidStat(pid)),
             SUB_CGROUP => Some(ProcNode::PidCgroup(pid)),
+            SUB_TASK_DIR => Some(ProcNode::PidTaskDir(pid)),
             _ => None,
         },
         TAG_PID_FD => Some(ProcNode::PidFd(pid, sub)),
         TAG_PID_FDINFO => Some(ProcNode::PidFdinfo(pid, sub)),
         TAG_PID_DYN if sub > 0 => Some(ProcNode::PidDynamic(pid, sub)),
+        TAG_PID_TASK_TID if sub > 0 => Some(ProcNode::PidTaskTidDir(pid, sub)),
+        TAG_PID_TASK_STATUS if sub > 0 => Some(ProcNode::PidTaskStatus(pid, sub)),
         _ => None,
     }
 }
@@ -235,6 +247,10 @@ pub trait ProcBridge {
     fn current_caller(&self) -> Option<ProcCallerInfo>;
     fn local_pids(&self) -> Vec<u32>;
     fn process_info(&self, pid: u32) -> Option<ProcTargetInfo>;
+    /// Live thread IDs (TIDs) belonging to thread group `pid`. Defaults to `vec![pid]`.
+    fn thread_ids(&self, pid: u32) -> Vec<u32> {
+        vec![pid]
+    }
     fn namespace_by_id(
         &self,
         _id: crate::mount::NamespaceId,
@@ -537,6 +553,36 @@ impl<P: ProcProvider> ProcFs<P> {
                 }
                 Ok(self.make_meta(FileType::Dir, 0o500, uid, gid, 4096))
             }
+            ProcNode::PidTaskDir(pid) => {
+                let (uid, gid, is_local) = self.pid_owner(cred, pid).await?;
+                if !is_local {
+                    return Err(Errno::ENOENT);
+                }
+                Ok(self.make_meta(FileType::Dir, 0o555, uid, gid, 4096))
+            }
+            ProcNode::PidTaskTidDir(pid, tid) => {
+                let (uid, gid, is_local) = self.pid_owner(cred, pid).await?;
+                if !is_local {
+                    return Err(Errno::ENOENT);
+                }
+                let tids = self
+                    .bridge()
+                    .map_or_else(|| vec![pid], |b| b.thread_ids(pid));
+                if !tids.contains(&u32::from(tid)) {
+                    return Err(Errno::ENOENT);
+                }
+                Ok(self.make_meta(FileType::Dir, 0o555, uid, gid, 4096))
+            }
+            ProcNode::PidTaskStatus(pid, tid) => {
+                let (info, _) = self.local_snapshot(cred, pid)?;
+                let tids = self
+                    .bridge()
+                    .map_or_else(|| vec![pid], |b| b.thread_ids(pid));
+                if !tids.contains(&u32::from(tid)) {
+                    return Err(Errno::ENOENT);
+                }
+                Ok(self.make_meta(FileType::File, 0o444, info.uid, info.gid, 0))
+            }
             ProcNode::PidFd(pid, fd) => {
                 let bridge = self.bridge().ok_or(Errno::ENOENT)?;
                 let info = bridge.process_info(pid).ok_or(Errno::ENOENT)?;
@@ -658,6 +704,7 @@ impl<P: ProcProvider> ProcFs<P> {
                     "cwd" if is_local => ProcNode::PidCwd(pid),
                     "fd" if is_local => ProcNode::PidFdDir(pid),
                     "fdinfo" if is_local => ProcNode::PidFdinfoDir(pid),
+                    "task" if is_local => ProcNode::PidTaskDir(pid),
                     _ => {
                         if has_snapshot {
                             return Err(Errno::ENOENT);
@@ -711,6 +758,27 @@ impl<P: ProcProvider> ProcFs<P> {
                     return Err(Errno::ENOENT);
                 }
                 ProcNode::PidFdinfo(pid, fd)
+            }
+            ProcNode::PidTaskDir(pid) => {
+                let (_, _, is_local) = self.pid_owner(cred, pid).await?;
+                if !is_local {
+                    return Err(Errno::ENOENT);
+                }
+                let tid: u16 = name.parse().map_err(|_| Errno::ENOENT)?;
+                let tids = self
+                    .bridge()
+                    .map_or_else(|| vec![pid], |b| b.thread_ids(pid));
+                if tid.to_string() != name || !tids.contains(&u32::from(tid)) {
+                    return Err(Errno::ENOENT);
+                }
+                ProcNode::PidTaskTidDir(pid, tid)
+            }
+            ProcNode::PidTaskTidDir(pid, tid) => {
+                let (_, _, is_local) = self.pid_owner(cred, pid).await?;
+                if !is_local || name != "status" {
+                    return Err(Errno::ENOENT);
+                }
+                ProcNode::PidTaskStatus(pid, tid)
             }
             _ => return Err(Errno::ENOTDIR),
         };
@@ -781,11 +849,15 @@ impl<P: ProcProvider> ProcFs<P> {
                     abi::ProcState::Stopped => ('T', "stopped"),
                     abi::ProcState::Zombie => ('Z', "zombie"),
                 };
+                let threads = self
+                    .bridge()
+                    .map_or(1usize, |b| b.thread_ids(pid).len().max(1));
                 Ok(format!(
-                    "Name:\t{}\nState:\t{} ({})\nPid:\t{}\nPPid:\t{}\nPgid:\t{}\nSid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\n",
+                    "Name:\t{}\nState:\t{} ({})\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nPgid:\t{}\nSid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nThreads:\t{}\n",
                     snap.comm,
                     code,
                     word,
+                    info.pid,
                     info.pid,
                     snap.ppid,
                     snap.pgid,
@@ -797,7 +869,41 @@ impl<P: ProcProvider> ProcFs<P> {
                     info.gid,
                     info.gid,
                     info.gid,
-                    info.gid
+                    info.gid,
+                    threads
+                )
+                .into_bytes())
+            }
+            ProcNode::PidTaskStatus(pid, tid) => {
+                let (info, snap) = self.local_snapshot(cred, pid)?;
+                let (code, word) = match snap.state {
+                    abi::ProcState::Running => ('R', "running"),
+                    abi::ProcState::Sleeping => ('S', "sleeping"),
+                    abi::ProcState::Stopped => ('T', "stopped"),
+                    abi::ProcState::Zombie => ('Z', "zombie"),
+                };
+                let threads = self
+                    .bridge()
+                    .map_or(1usize, |b| b.thread_ids(pid).len().max(1));
+                Ok(format!(
+                    "Name:\t{}\nState:\t{} ({})\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nPgid:\t{}\nSid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nThreads:\t{}\n",
+                    snap.comm,
+                    code,
+                    word,
+                    info.pid,
+                    tid,
+                    snap.ppid,
+                    snap.pgid,
+                    snap.sid,
+                    info.uid,
+                    info.uid,
+                    info.uid,
+                    info.uid,
+                    info.gid,
+                    info.gid,
+                    info.gid,
+                    info.gid,
+                    threads
                 )
                 .into_bytes())
             }
@@ -1150,6 +1256,10 @@ impl<P: ProcProvider> Filesystem for ProcFs<P> {
                 ProcNode::PidNsDir(pid) => (ProcNode::PidDir(pid), "ns".to_string()),
                 ProcNode::PidFdDir(pid) => (ProcNode::PidDir(pid), "fd".to_string()),
                 ProcNode::PidFdinfoDir(pid) => (ProcNode::PidDir(pid), "fdinfo".to_string()),
+                ProcNode::PidTaskDir(pid) => (ProcNode::PidDir(pid), "task".to_string()),
+                ProcNode::PidTaskTidDir(pid, tid) => {
+                    (ProcNode::PidTaskDir(pid), tid.to_string())
+                }
                 _ => return Err(Errno::ENOTDIR),
             };
             let ino = encode_proc_ino(parent_node);
@@ -1324,6 +1434,7 @@ impl<P: ProcProvider> Filesystem for ProcFs<P> {
                             ("mounts", ProcNode::PidMounts(pid), FileType::File),
                             ("ns", ProcNode::PidNsDir(pid), FileType::Dir),
                             ("root", ProcNode::PidRoot(pid), FileType::Symlink),
+                            ("task", ProcNode::PidTaskDir(pid), FileType::Dir),
                         ] {
                             out.push(DirEntry {
                                 name: name.into(),
@@ -1434,6 +1545,41 @@ impl<P: ProcProvider> Filesystem for ProcFs<P> {
                             });
                         }
                     }
+                }
+                ProcNode::PidTaskDir(pid) => {
+                    let (_, _, is_local) = self.pid_owner(cred, pid).await?;
+                    if !is_local {
+                        return Err(Errno::ENOENT);
+                    }
+                    let tids = self
+                        .bridge()
+                        .map_or_else(|| vec![pid], |b| b.thread_ids(pid));
+                    for tid in tids {
+                        if let Ok(tid16) = u16::try_from(tid) {
+                            out.push(DirEntry {
+                                name: tid.to_string(),
+                                node: NodeId {
+                                    ino: encode_proc_ino(ProcNode::PidTaskTidDir(pid, tid16)),
+                                    generation: GENERATION,
+                                },
+                                file_type: FileType::Dir,
+                            });
+                        }
+                    }
+                }
+                ProcNode::PidTaskTidDir(pid, tid) => {
+                    let (_, _, is_local) = self.pid_owner(cred, pid).await?;
+                    if !is_local {
+                        return Err(Errno::ENOENT);
+                    }
+                    out.push(DirEntry {
+                        name: "status".into(),
+                        node: NodeId {
+                            ino: encode_proc_ino(ProcNode::PidTaskStatus(pid, tid)),
+                            generation: GENERATION,
+                        },
+                        file_type: FileType::File,
+                    });
                 }
                 _ => return Err(Errno::ENOTDIR),
             }

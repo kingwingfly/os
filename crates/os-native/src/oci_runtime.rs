@@ -2007,8 +2007,16 @@ impl OciContainerHandle {
         std::fs::create_dir_all(&spec.work_store_dir).map_err(|_| Errno::EIO)?;
         let runtime = WasmRuntime::shared().map_err(|_| Errno::EIO)?;
 
-        let (ready_tx, ready_rx) =
-            std::sync::mpsc::channel::<Result<(Arc<SignalControl>, Option<LoadedImage>), Errno>>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<
+            Result<
+                (
+                    Arc<SignalControl>,
+                    Option<LoadedImage>,
+                    Arc<os_kernel::futex::FutexTable>,
+                ),
+                Errno,
+            >,
+        >();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), Errno>>();
 
         let wake = WakeBus::new();
@@ -2044,7 +2052,8 @@ impl OciContainerHandle {
                 local.block_on(&rt, async move {
                     match boot_oci_actor(&actor_spec, actor_wake, actor_ptys).await {
                         Ok(mut booted) => {
-                            let _ = ready_tx.send(Ok((booted.pid1_sig, booted.pid1_img)));
+                            let futexes = Arc::clone(&booted.actor.concurrency.futexes);
+                            let _ = ready_tx.send(Ok((booted.pid1_sig, booted.pid1_img, futexes)));
                             let shutdown_reply = booted.actor.run_sandbox_loop(cmd_rx).await;
 
                             // Flush & fence-verify ALL writable CSI CowFs, RawBlock, and NBD mounts!
@@ -2147,7 +2156,7 @@ impl OciContainerHandle {
             })
             .map_err(|_| Errno::EIO)?;
 
-        let (pid1_sig, pid1_img) = match ready_rx.recv() {
+        let (pid1_sig, pid1_img, futexes) = match ready_rx.recv() {
             Ok(Ok(pair)) => pair,
             Ok(Err(e)) => {
                 let _ = actor_thread.join();
@@ -2163,6 +2172,7 @@ impl OciContainerHandle {
             tx: cmd_tx,
             wake,
             ptys,
+            futexes,
         };
 
         Ok(Self {
@@ -2805,6 +2815,12 @@ async fn boot_oci_actor(
                     .map(|tbl| tbl.all_pids())
                     .unwrap_or_default()
             }));
+            let pt_t = Rc::clone(&proc_table);
+            vfs.set_proc_threads_hook(Rc::new(move |pid| {
+                pt_t.try_borrow()
+                    .map(|tbl| tbl.live_tids(pid))
+                    .unwrap_or_else(|_| vec![pid])
+            }));
             let pt3 = Rc::clone(&proc_table);
             let clk = Rc::clone(&clock);
             vfs.set_uptime_hook(Rc::new(move || {
@@ -3429,6 +3445,7 @@ async fn boot_oci_actor(
             wake,
             ptys,
             clock,
+            concurrency: crate::io_uring_actor::NativeConcurrencyRuntime::new(),
             closed: false,
         };
 

@@ -680,6 +680,13 @@ impl Kernel {
                         .check_gui_pick_delivery(pid, sock_id, kfd)
                         .map_err(map_errno)?;
                     let file = vfs.get_file(pid, kfd).map_err(map_errno)?;
+                    if file
+                        .anon_inode_file()
+                        .and_then(|a| a.ops.as_ref())
+                        .is_some_and(|ops| !ops.allow_scm_rights())
+                    {
+                        return Err(map_errno(Errno::EPERM));
+                    }
                     // A provider cannot service calls on its own export from its control loop.
                     if unix_sock
                         .borrow()

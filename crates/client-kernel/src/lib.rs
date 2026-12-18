@@ -40,6 +40,7 @@ mod share_bridge;
 pub mod tpm_ctl;
 pub mod tun_bridge;
 pub mod unix_sock_bridge;
+pub mod uring_bridge;
 mod vfs_engine;
 pub mod ws_bridge;
 

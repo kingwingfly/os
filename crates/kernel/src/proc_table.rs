@@ -21,6 +21,7 @@ use crate::local_cgroups::{
 };
 use crate::registry::{in_subtree, may_manage_process};
 use crate::scheduler::{CgroupSchedNode, CgroupScheduler, SliceDecision};
+use crate::task_table::{ExitGroupOutcome, SignalRoute, TaskEntry, TaskTable, ThreadExitOutcome};
 use crate::watch::{IN_DELETE_SELF, IN_MODIFY, LocalWatchTable};
 use abi::auth_v2::RemoteScope;
 use abi::contract::InstanceIdentity;
@@ -388,6 +389,26 @@ pub struct ProcSnapshot {
     pub login_scope: Option<String>,
 }
 
+/// Metadata returned when a new worker thread is admitted via [`LocalProcessTable::spawn_thread`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnedThreadInfo {
+    pub tgid: u32,
+    pub tid: u32,
+    pub addr_space_id: u64,
+    pub addr_space_gen: u64,
+    pub cgroup: String,
+    pub frozen: bool,
+    pub freeze_gen: u64,
+}
+
+/// Combined outcome of [`LocalProcessTable::thread_exit`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadExitDispatch {
+    pub thread: ThreadExitOutcome,
+    /// Populated iff this thread was the last live thread in the group (process exited to zombie).
+    pub process_exit: Option<ExitOutcome>,
+}
+
 /// Portable, instance-owned process table.
 #[derive(Clone, Debug)]
 pub struct LocalProcessTable {
@@ -398,6 +419,7 @@ pub struct LocalProcessTable {
     last_birth: u64,
     next_signal_seq: u64,
     procs: BTreeMap<u32, LocalProc>,
+    tasks: TaskTable,
     host_wait_grace_until_ms: BTreeMap<u32, u64>,
     cgroups: CgroupTable,
     scheduler: CgroupScheduler,
@@ -452,6 +474,7 @@ impl LocalProcessTable {
             last_birth: 0,
             next_signal_seq: 0,
             procs: BTreeMap::new(),
+            tasks: TaskTable::new(),
             host_wait_grace_until_ms: BTreeMap::new(),
             cgroups: CgroupTable::new(),
             scheduler: CgroupScheduler::new(),
@@ -511,6 +534,214 @@ impl LocalProcessTable {
         &mut self.watches
     }
 
+    pub fn tasks(&self) -> &TaskTable {
+        &self.tasks
+    }
+
+    pub fn tasks_mut(&mut self) -> &mut TaskTable {
+        &mut self.tasks
+    }
+
+    /// Return all live TIDs belonging to thread group `tgid`.
+    pub fn live_tids(&self, tgid: u32) -> Vec<u32> {
+        let tids = self.tasks.live_tids(tgid);
+        if !tids.is_empty() {
+            tids
+        } else if self
+            .procs
+            .get(&tgid)
+            .is_some_and(|p| p.state != ProcState::Zombie)
+        {
+            vec![tgid]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn live_thread_count(&self, tgid: u32) -> usize {
+        self.live_tids(tgid).len()
+    }
+
+    pub fn tid_to_tgid(&self, tid: u32) -> Option<u32> {
+        self.tasks
+            .tid_to_tgid(tid)
+            .or_else(|| self.procs.contains_key(&tid).then_some(tid))
+    }
+
+    pub fn addr_space(&self, tgid: u32) -> Option<(u64, u64)> {
+        self.tasks.addr_space(tgid)
+    }
+
+    pub fn is_addr_space_live(&self, tgid: u32, addr_space_id: u64, addr_space_gen: u64) -> bool {
+        self.tasks
+            .is_addr_space_live(tgid, addr_space_id, addr_space_gen)
+    }
+
+    /// Return all live TIDs directly assigned to cgroup `path` (for `cgroup.threads`).
+    pub fn direct_tids_in_cgroup(&self, path: &str) -> Result<Vec<u32>, Error> {
+        let norm = normalize_cgroup_path(path)?;
+        if self.cgroups.get(&norm).is_none() {
+            return Err(Errno::ENOENT.into());
+        }
+        let mut tids = Vec::new();
+        for p in self.procs.values() {
+            if p.state != ProcState::Zombie && p.cgroup == norm {
+                tids.extend(self.live_tids(p.pid));
+            }
+        }
+        tids.sort_unstable();
+        tids.dedup();
+        Ok(tids)
+    }
+
+    /// Admit and register a new worker thread in thread group `tgid`.
+    ///
+    /// Enforces `pids.max` per task/thread across all cgroup ancestors while keeping linear memory
+    /// charged ONCE per TGID (`memory.max` is never double-charged per thread).
+    pub fn spawn_thread(
+        &mut self,
+        caller_host: &str,
+        tgid: u32,
+        clear_child_tid: Option<u32>,
+        tls_base: u32,
+        stack_ptr: u32,
+        initial_signal_mask: u32,
+    ) -> Result<SpawnedThreadInfo, Error> {
+        let cg = {
+            let p = self.verify_owner(caller_host, tgid)?;
+            if p.state == ProcState::Zombie {
+                return Err(Errno::ESRCH.into());
+            }
+            p.cgroup.clone()
+        };
+        if self
+            .tasks
+            .thread_group(tgid)
+            .is_some_and(|g| g.exiting_group)
+        {
+            return Err(Errno::ESRCH.into());
+        }
+        // Every live task/thread counts against hierarchical `pids.max`!
+        let subtree_counts: BTreeMap<String, usize> = ancestors(&cg)
+            .into_iter()
+            .map(|a| {
+                let c = self.subtree_proc_count(&a);
+                (a, c)
+            })
+            .collect();
+        if let Err((breached, err)) =
+            self.cgroups
+                .check_pids_admit_and_record(None, &cg, 1, |root| {
+                    subtree_counts.get(root).copied().unwrap_or(0)
+                })
+        {
+            if let Some(anc) = breached {
+                self.watches
+                    .notify_cgroup_event(&anc, Some("pids.events"), IN_MODIFY);
+            }
+            return Err(err);
+        }
+        let tid = self.alloc_pid()?;
+        let (_entry, addr_space_id, addr_space_gen) = self
+            .tasks
+            .spawn_thread(
+                tgid,
+                tid,
+                clear_child_tid,
+                tls_base,
+                stack_ptr,
+                initial_signal_mask,
+            )
+            .map_err(Error::from)?;
+        let (frozen, freeze_gen) = self
+            .cgroups
+            .get(&cg)
+            .map(|g| (g.effective_freeze_requested(), g.freeze_gen))
+            .unwrap_or((false, 0));
+        Ok(SpawnedThreadInfo {
+            tgid,
+            tid,
+            addr_space_id,
+            addr_space_gen,
+            cgroup: cg,
+            frozen,
+            freeze_gen,
+        })
+    }
+
+    /// Tear down one thread `tid`. If `tid` was the last live thread in its TGID, transitions the
+    /// process to Zombie (emitting one parent wait status and revoking last-holder remote tokens).
+    pub fn thread_exit(
+        &mut self,
+        caller_host: &str,
+        tid: u32,
+        code: i32,
+        now: u64,
+    ) -> Result<ThreadExitDispatch, Error> {
+        let tgid = self.tid_to_tgid(tid).ok_or(Errno::ESRCH)?;
+        self.verify_owner(caller_host, tgid)?;
+        let thread = self.tasks.thread_exit(tid, code).map_err(Error::from)?;
+        self.scheduler.remove_task(tid);
+        let process_exit = if thread.was_last_thread && tgid != 1 {
+            Some(self.terminate_process(
+                tgid,
+                thread.group_exit_code,
+                thread.group_exit_signal,
+                now,
+            )?)
+        } else {
+            None
+        };
+        Ok(ThreadExitDispatch {
+            thread,
+            process_exit,
+        })
+    }
+
+    /// Initiate process-wide `exit_group(code)`: blocks future thread spawns in `tgid` and returns
+    /// live sibling TIDs that must be interrupted/terminated.
+    pub fn exit_group(
+        &mut self,
+        caller_host: &str,
+        tgid: u32,
+        caller_tid: Option<u32>,
+        code: i32,
+        signal: Option<u8>,
+    ) -> Result<ExitGroupOutcome, Error> {
+        self.verify_owner(caller_host, tgid)?;
+        self.tasks
+            .exit_group(tgid, caller_tid, code, signal)
+            .map_err(Error::from)
+    }
+
+    /// Send a thread-directed signal (`tgkill(tgid, tid, signal)`), checking credentials via
+    /// `may_manage_process`.
+    pub fn tgkill(
+        &mut self,
+        caller_cred: &Identity,
+        tgid: u32,
+        tid: u32,
+        signal: u8,
+        fatal_default: bool,
+    ) -> Result<SignalRoute, Error> {
+        let p = self.procs.get(&tgid).ok_or(Errno::ESRCH)?;
+        if p.state == ProcState::Zombie {
+            return Err(Errno::ESRCH.into());
+        }
+        if !may_manage_process(caller_cred, p.cred.identity.id) {
+            return Err(Errno::EPERM.into());
+        }
+        self.next_signal_seq = self.next_signal_seq.saturating_add(1);
+        let seq = self.next_signal_seq;
+        self.tasks
+            .tgkill(tgid, tid, signal, fatal_default, seq)
+            .map_err(Error::from)
+    }
+
+    pub fn task_entry(&self, tid: u32) -> Option<&TaskEntry> {
+        self.tasks.task(tid)
+    }
+
     /// Return `(effective_freeze_requested, freeze_gen)` for `pid`'s current cgroup.
     pub fn proc_freeze_target(&self, pid: u32) -> Option<(bool, u64)> {
         let p = self.procs.get(&pid)?;
@@ -567,7 +798,11 @@ impl LocalProcessTable {
         self.procs
             .values()
             .filter(|p| p.state != ProcState::Zombie && in_subtree(&p.cgroup, &norm))
-            .all(|p| p.frozen_parked && p.freeze_ack_gen >= req_gen)
+            .all(|p| {
+                p.frozen_parked
+                    && p.freeze_ack_gen >= req_gen
+                    && self.tasks.all_threads_frozen_acked(p.pid, req_gen)
+            })
     }
 
     /// Record a guest thread/worker acknowledging quiescence (or resuming) for `cgroup.freeze`.
@@ -578,12 +813,13 @@ impl LocalProcessTable {
         freeze_gen: u64,
         parked: bool,
     ) -> Result<CgroupEffectBatch, Error> {
+        let tgid = self.tid_to_tgid(pid).ok_or(Errno::ESRCH)?;
         let cg_path = {
-            let p = self.procs.get(&pid).ok_or(Errno::ESRCH)?;
+            let p = self.procs.get(&tgid).ok_or(Errno::ESRCH)?;
             if p.state == ProcState::Zombie {
                 return Err(Errno::ESRCH.into());
             }
-            if parked && p.host_critical_depth > 0 {
+            if parked && tgid == pid && p.host_critical_depth > 0 {
                 return Err(Error::because(
                     Errno::EBUSY,
                     "cannot park on cgroup.freeze while inside host critical section",
@@ -592,11 +828,23 @@ impl LocalProcessTable {
             p.cgroup.clone()
         };
         let ancs = ancestors(&cg_path);
+        // Compute pre-transition frozen state BEFORE updating `tasks.ack_freeze` so the final
+        // worker acknowledging freeze accurately emits `cgroup.events` (`IN_MODIFY`).
         let before: Vec<bool> = ancs
             .iter()
             .map(|a| self.is_cgroup_effectively_frozen(a))
             .collect();
-        if let Some(p) = self.procs.get_mut(&pid) {
+        if self.tasks.task(pid).is_some()
+            && self.tasks.ack_freeze(pid, freeze_gen, parked).is_err()
+        {
+            return Err(Error::because(
+                Errno::EBUSY,
+                "cannot park on cgroup.freeze while inside host critical section",
+            ));
+        }
+        if tgid == pid
+            && let Some(p) = self.procs.get_mut(&tgid)
+        {
             p.frozen_parked = parked;
             if freeze_gen >= p.freeze_ack_gen {
                 p.freeze_ack_gen = freeze_gen;
@@ -922,6 +1170,7 @@ impl LocalProcessTable {
 
     fn pid_in_use(&self, candidate: u32) -> bool {
         self.procs.contains_key(&candidate)
+            || self.tasks.tid_in_use(candidate)
             || self
                 .procs
                 .values()
@@ -929,7 +1178,12 @@ impl LocalProcessTable {
     }
 
     fn alloc_pid(&mut self) -> Result<u32, Error> {
-        if self.procs.len() >= PROC_MAX {
+        let total_tasks: usize = self
+            .procs
+            .values()
+            .map(|p| 1 + self.tasks.extra_thread_count(p.pid))
+            .sum();
+        if total_tasks >= PROC_MAX {
             return Err(Errno::EAGAIN.into());
         }
         let start = self.next_pid.clamp(2, PID_MAX);
@@ -959,7 +1213,8 @@ impl LocalProcessTable {
         self.procs
             .values()
             .filter(|p| in_subtree(&p.cgroup, root))
-            .count()
+            .map(|p| 1 + self.tasks.extra_thread_count(p.pid))
+            .sum()
     }
 
     fn subtree_memory_bytes(&self, root: &str) -> u64 {
@@ -1064,6 +1319,7 @@ impl LocalProcessTable {
             host_critical_depth: 0,
         };
         self.procs.insert(1, init);
+        self.tasks.register_process(1);
         Ok(self.procs.get(&1).unwrap())
     }
 
@@ -1193,6 +1449,7 @@ impl LocalProcessTable {
             host_critical_depth: 0,
         };
         self.procs.insert(pid, proc.clone());
+        self.tasks.register_process(pid);
         for (anc, prev_pop) in target_ancs.iter().zip(was_populated) {
             if !prev_pop {
                 self.watches
@@ -1245,6 +1502,12 @@ impl LocalProcessTable {
             let proc = self.verify_owner(caller_host, pid)?;
             if proc.state == ProcState::Zombie {
                 return Err(Errno::ESRCH.into());
+            }
+            if self.tasks.live_thread_count(pid) > 1 {
+                return Err(Error::because(
+                    Errno::EAGAIN,
+                    "execve() in a multi-threaded process is unsupported in MVP",
+                ));
             }
             let rt = spec
                 .runtime
@@ -1301,6 +1564,7 @@ impl LocalProcessTable {
                 self.refresh_pending_pids.remove(&pid);
             }
             proc.execed = true;
+            let _ = self.tasks.on_exec(pid);
             proc.loading = false;
             proc.runtime_tracked = runtime_tracked;
             proc.memory_bytes = 0;
@@ -1334,6 +1598,12 @@ impl LocalProcessTable {
         let parent = self.verify_owner(caller_host, parent_pid)?.clone();
         if parent.state == ProcState::Zombie {
             return Err(Errno::ESRCH.into());
+        }
+        if self.tasks.live_thread_count(parent_pid) > 1 {
+            return Err(Error::because(
+                Errno::EAGAIN,
+                "fork() in a multi-threaded process is unsupported; use posix_spawn",
+            ));
         }
         let child_mem = if empty_memory { 0 } else { parent.memory_bytes };
         let subtree_counts: BTreeMap<String, usize> = ancestors(&parent.cgroup)
@@ -1423,6 +1693,7 @@ impl LocalProcessTable {
             host_critical_depth: 0,
         };
         self.procs.insert(child_pid, child.clone());
+        self.tasks.register_process(child_pid);
         let mem_by_anc: BTreeMap<String, u64> = ancestors(&child_cg)
             .into_iter()
             .map(|a| {
@@ -1547,6 +1818,10 @@ impl LocalProcessTable {
                 });
             }
             self.scheduler.remove_task(cur_pid);
+            for tid in self.tasks.live_tids(cur_pid) {
+                self.scheduler.remove_task(tid);
+            }
+            self.tasks.remove_process(cur_pid);
             self.watches.remove_process(cur_pid);
             for ((anc, was_pop), was_froz) in cur_ancs.iter().zip(prev_pop).zip(prev_frozen) {
                 let now_pop = self
@@ -3131,6 +3406,8 @@ impl LocalProcessTable {
                                 p.frozen_parked = false;
                             }
                         }
+                        self.tasks
+                            .apply_group_freeze_state(mpid, *eff_frozen, *freeze_gen, false);
                         batch.freeze_transitions.push(FreezeTransition {
                             pid: mpid,
                             owner_host: mhost,
@@ -3194,19 +3471,21 @@ impl LocalProcessTable {
         // Linux cgroup v2 no-internal-process rule.
         self.cgroups.check_no_internal_process_attach(&dest)?;
 
-        // Atomic hierarchical `pids.max` and `memory.max` admission on migration.
+        // Atomic hierarchical `pids.max` and `memory.max` admission on migration (counting all live
+        // threads in the migrating TGID, matching `subtree_proc_count`).
+        let task_delta = self.tasks.live_thread_count(pid).max(1);
         let dest_ancs = ancestors(&dest);
         let src_ancs = ancestors(&target_proc.cgroup);
         let counts: BTreeMap<String, usize> = dest_ancs
             .iter()
             .map(|a| (a.clone(), self.subtree_proc_count(a)))
             .collect();
-        if let Err((breached, err)) =
-            self.cgroups
-                .check_pids_admit_and_record(Some(&target_proc.cgroup), &dest, 1, |root| {
-                    counts.get(root).copied().unwrap_or(0)
-                })
-        {
+        if let Err((breached, err)) = self.cgroups.check_pids_admit_and_record(
+            Some(&target_proc.cgroup),
+            &dest,
+            task_delta,
+            |root| counts.get(root).copied().unwrap_or(0),
+        ) {
             if let Some(anc) = breached {
                 self.watches
                     .notify_cgroup_event(&anc, Some("pids.events"), IN_MODIFY);
@@ -3272,7 +3551,14 @@ impl LocalProcessTable {
                 p.frozen_parked = false;
             }
         }
+        self.tasks
+            .apply_group_freeze_state(pid, dest_frozen, dest_freeze_gen, true);
         self.scheduler.migrate_task(pid, &old_ids, &new_ids);
+        for tid in self.tasks.live_tids(pid) {
+            if tid != pid {
+                self.scheduler.migrate_task(tid, &old_ids, &new_ids);
+            }
+        }
 
         let dest_mems_after: BTreeMap<String, u64> = dest_ancs
             .iter()
@@ -3327,12 +3613,15 @@ impl LocalProcessTable {
             .filter(|p| p.cgroup == norm)
             .map(|p| p.pid)
             .collect();
-        let subtree: Vec<u32> = self
-            .procs
-            .values()
-            .filter(|p| in_subtree(&p.cgroup, &norm))
-            .map(|p| p.pid)
-            .collect();
+        let mut subtree: Vec<u32> = Vec::new();
+        for p in self.procs.values().filter(|p| in_subtree(&p.cgroup, &norm)) {
+            let tids = self.tasks.live_tids(p.pid);
+            if tids.is_empty() {
+                subtree.push(p.pid);
+            } else {
+                subtree.extend(tids);
+            }
+        }
         let mem = self.subtree_memory_bytes(&norm);
         let untracked = self
             .procs
@@ -3376,11 +3665,7 @@ impl LocalProcessTable {
         // Match Linux cgroup v2 and `cgroup_stat`: `pids.current` counts all non-reaped tasks
         // (including zombies until reaped, consistent with `pids.max` admission), while
         // `cgroup.events populated` reflects live non-zombie tasks in the subtree.
-        let pids_current = self
-            .procs
-            .values()
-            .filter(|p| in_subtree(&p.cgroup, &norm))
-            .count() as u64;
+        let pids_current = self.subtree_proc_count(&norm) as u64;
         let subtree_populated = self
             .procs
             .values()
@@ -5621,5 +5906,122 @@ mod tests {
         assert_eq!(stat_a["pids.current"].as_u64(), Some(1));
         assert!(!snap_a.subtree_populated);
         assert_eq!(stat_a["cgroup.events"]["populated"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn multithread_task_table_pids_max_memory_once_fork_eagain_freeze_and_exit_group() {
+        let mut t = table_with_init();
+        t.cgroup_create(&id(0), None, "/user/mt", None, None).unwrap();
+        t.cgroup_set_effects(&id(0), "/user/mt", "pids.max", "3", 200)
+            .unwrap();
+        t.cgroup_set_effects(&id(0), "/user/mt", "memory.max", "1048576", 201)
+            .unwrap();
+
+        let mut sp = SpawnSpec::new("/usr/bin/mt", LocalCred::local_only(id(0), 0o022), "host-a");
+        sp.cgroup = Some("/user/mt".into());
+        let leader = t.spawn(sp, 202).unwrap().pid;
+        t.reserve_memory("host-a", leader, 524_288).unwrap();
+
+        // Spawn 2 worker threads (total tasks = 3 == pids.max); memory stays charged ONCE per TGID!
+        let th1 = t
+            .spawn_thread("host-a", leader, Some(0x1000), 0, 0, 0)
+            .unwrap();
+        let th2 = t
+            .spawn_thread("host-a", leader, None, 0, 0, 0)
+            .unwrap();
+        assert_ne!(th1.tid, leader);
+        assert_ne!(th2.tid, leader);
+        assert_ne!(th1.tid, th2.tid);
+
+        let snap = t.cgroup_snapshot("/user/mt").unwrap();
+        assert_eq!(snap.pids_current, 3);
+        assert_eq!(snap.memory_current, 524_288, "memory.max must be charged once per TGID");
+        assert_eq!(snap.direct_pids, vec![leader]);
+        assert_eq!(
+            t.direct_tids_in_cgroup("/user/mt").unwrap(),
+            {
+                let mut v = vec![leader, th1.tid, th2.tid];
+                v.sort_unstable();
+                v
+            }
+        );
+
+        // 4th task exceeds pids.max = 3 -> EAGAIN + pids.events.max incremented.
+        assert_eq!(
+            t.spawn_thread("host-a", leader, None, 0, 0, 0)
+                .unwrap_err()
+                .errno,
+            Errno::EAGAIN
+        );
+        assert_eq!(t.cgroup_snapshot("/user/mt").unwrap().pids_events.max, 1);
+
+        // fork() and reexec() in a multi-threaded process fail cleanly with EAGAIN.
+        assert_eq!(
+            t.fork("host-a", leader, false, 203).unwrap_err().errno,
+            Errno::EAGAIN
+        );
+        assert_eq!(
+            t.reexec(
+                "host-a",
+                leader,
+                ReexecSpec {
+                    path: "/usr/bin/other".into(),
+                    argv: vec!["other".into()],
+                    env: Vec::new(),
+                    cwd: None,
+                    runtime: None,
+                    cloud_access: false,
+                    new_remote: None,
+                },
+                204
+            )
+            .unwrap_err()
+            .errno,
+            Errno::EAGAIN
+        );
+
+        // Freeze requires ALL live threads (leader + th1 + th2) to acknowledge!
+        let fb = t
+            .cgroup_set_effects(&id(0), "/user/mt", "cgroup.freeze", "1", 205)
+            .unwrap();
+        let fgen = fb.freeze_transitions[0].freeze_gen;
+        t.ack_freeze(leader, fgen, true).unwrap();
+        t.ack_freeze(th1.tid, fgen, true).unwrap();
+        assert!(!t.is_cgroup_effectively_frozen("/user/mt"));
+        t.ack_freeze(th2.tid, fgen, true).unwrap();
+        assert!(t.is_cgroup_effectively_frozen("/user/mt"));
+        t.cgroup_set_effects(&id(0), "/user/mt", "cgroup.freeze", "0", 206)
+            .unwrap();
+
+        // Worker thread exit frees a pids.max slot without zombifying the process.
+        let d1 = t.thread_exit("host-a", th1.tid, 0, 207).unwrap();
+        assert_eq!(d1.thread.clear_child_tid, Some(0x1000));
+        assert!(d1.process_exit.is_none());
+        assert_eq!(t.cgroup_snapshot("/user/mt").unwrap().pids_current, 2);
+
+        // exit_group marks group exiting, blocks new thread spawns, lists remaining sibling th2.
+        let eg = t
+            .exit_group("host-a", leader, Some(leader), 7, None)
+            .unwrap();
+        assert_eq!(eg.sibling_tids, vec![th2.tid]);
+        assert_eq!(
+            t.spawn_thread("host-a", leader, None, 0, 0, 0)
+                .unwrap_err()
+                .errno,
+            Errno::ESRCH
+        );
+
+        // Remaining threads exit -> last thread triggers ONE process exit with group status 7.
+        assert!(
+            t.thread_exit("host-a", th2.tid, 0, 208)
+                .unwrap()
+                .process_exit
+                .is_none()
+        );
+        let final_exit = t.thread_exit("host-a", leader, 0, 209).unwrap();
+        assert!(final_exit.thread.was_last_thread);
+        assert!(final_exit.process_exit.is_some());
+        assert_eq!(t.proc(leader).unwrap().state, ProcState::Zombie);
+        assert_eq!(t.proc(leader).unwrap().exit_status, Some(7));
     }
 }
