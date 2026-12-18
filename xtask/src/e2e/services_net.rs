@@ -1,7 +1,7 @@
 //! Services, Networking, Kubelet, Overlay TUN, Lifecycle/Policies, Archive/Sound,
 //! and WASI Runtime browser E2E suites (`cargo xtask e2e`).
 //!
-//! Covers genuinely browser-only and live-Wrangler E2E invariants ported from:
+//! Covers genuinely browser-only and live-Worker E2E invariants ported from:
 //! - `tests/kubelet-service.spec.js`, `tests/netd-service.spec.js`, `tests/overlay-tun.spec.js`
 //! - `tests/lifecycle.spec.js`, `tests/lifecycle-scope.spec.js`, `tests/policies.spec.js`,
 //!   `tests/byte-devices.spec.js`
@@ -2464,13 +2464,13 @@ fn svc_kubelet_overlay(ctx: &SuiteContext<'_>) -> Result<()> {
         "mutating overlay test hooks must not be exposed on window.os",
     )?;
 
-    if !ctx.is_wrangler {
+    if !ctx.is_worker {
         return no_exceptions(page);
     }
 
     let password = admin_password(ctx)?;
 
-    // 4. KB-08: Live Wrangler kubelet bootstrap enrollment, OCI WASI task exec, reload persistence.
+    // 4. KB-08: Live Worker kubelet bootstrap enrollment, OCI WASI task exec, reload persistence.
     {
         let mut admin = ctx.http_client()?;
         let origin = admin.origin();
@@ -3373,8 +3373,8 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
         no_exceptions(page)?;
     }
 
-    // 2. Orphaned setsid + reexec descendant live /api/fs credential revocation (live Wrangler).
-    if ctx.is_wrangler {
+    // 2. Orphaned setsid + reexec descendant live /api/fs credential revocation (live Worker).
+    if ctx.is_worker {
         ctx.ensure_root_bootstrapped()?;
         let password = admin_password(ctx)?;
         let orphan_ctx = ctx.browser.new_context()?;
@@ -3492,7 +3492,7 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
 
     // 3. `/login` root-only `Restart Machine` control (non-root & Cloud-root-only hidden;
     //    local root exposes `Restart Machine` and performs real Machine boot rollover).
-    if ctx.is_wrangler {
+    if ctx.is_worker {
         ctx.ensure_root_bootstrapped()?;
         let password = admin_password(ctx)?;
         let login_ctx = ctx.browser.new_context()?;
@@ -3799,9 +3799,9 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
         seat_res?;
     }
 
-    // 6. Wrangler `/api/file?path=/dev/{zero,full,random,urandom}` bounded Range +
+    // 6. Live Worker `/api/file?path=/dev/{zero,full,random,urandom}` bounded Range +
     //    `/api/pwrite` `/dev/full` ENOSPC.
-    if ctx.is_wrangler {
+    if ctx.is_worker {
         let mut client = ctx.http_client()?;
         // Unauthenticated requests to non-`/srv` `/api/file` paths must be denied (403).
         let unauth_zero = client.get(&file_url("/dev/zero"), &[])?;
@@ -3999,15 +3999,15 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
 // ===========================================================================
 
 fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
-    if !ctx.is_wrangler {
+    if !ctx.is_worker {
         return Ok(());
     }
     let url = ctx.base_url;
     let password = admin_password(ctx)?;
 
-    // Part A: Live Wrangler `/dev/archive` submit / idempotent retry / confinement / policy /
+    // Part A: Live Worker `/dev/archive` submit / idempotent retry / confinement / policy /
     // queue-cap (EAGAIN) + Terminal `zip`/`unzip`/`tar` roundtrip on `/mnt/cloud` + `Ctrl+C` cancel
-    // (skipping container-execution steps cleanly when Wrangler ran with `--enable-containers=false`).
+    // (skipping container-execution steps cleanly when `cf dev` ran with `--enable-containers=false`).
     {
         let mut root = ctx.http_client()?;
         let login = ctx.login_root(&mut root)?;
@@ -4097,7 +4097,7 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
                 );
                 policy_check?;
 
-                // Submit idempotent create job and detect whether containers are active in Wrangler.
+                // Submit idempotent create job and detect whether containers are active in `cf dev`.
                 let create_op = json!({
                     "operation": "create",
                     "format": "zip",
@@ -4235,7 +4235,7 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
                     format!("idempotent retry returned {retried_id}, expected {task_id}"),
                 )?;
 
-                // Check whether containers are enabled in this Wrangler instance.
+                // Check whether containers are enabled in this Worker dev instance.
                 let initial_poll = api_call(
                     &mut root,
                     json!({
@@ -4252,7 +4252,7 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
                         || s.contains("The executor could not be started")
                 };
                 if is_containers_unavailable(&initial_poll) {
-                    // Wrangler ran with `--enable-containers=false`: skip container-run steps cleanly.
+                    // `cf dev` ran with `--enable-containers=false`: skip container-run steps cleanly.
                     return Ok(());
                 }
 
@@ -4286,7 +4286,7 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
                     },
                 )?;
                 if !job_completed {
-                    // Wrangler ran with `--enable-containers=false`: skip container-run steps cleanly.
+                    // `cf dev` ran with `--enable-containers=false`: skip container-run steps cleanly.
                     return Ok(());
                 }
                 let _ = api_call(&mut root, json!({ "unlink": { "path": format!("{base}/result.zip") } }))?;
@@ -4998,7 +4998,7 @@ fn svc_wasi_runtime(ctx: &SuiteContext<'_>) -> Result<()> {
     }
 
     // 3. Cross-Worker `SCM_RIGHTS` attenuated CloudFs fd + sender `SIGKILL` revocation (U-10).
-    if ctx.is_wrangler {
+    if ctx.is_worker {
         ctx.ensure_root_bootstrapped()?;
         let password = admin_password(ctx)?;
         let mut root = ctx.http_client()?;

@@ -13,7 +13,7 @@
 //! 5. Wrong-key receiver (same KID, mismatched 32B base_key -> AES-256-GCM tag failure) AND
 //!    revoked receiver (stale epoch 0 key vs epoch 1 frames) drop all frames fail-closed
 //!    (`decryptFailures > 0`, `decryptedFrames === 0`).
-//! 6. When running against live Wrangler (`ctx.is_wrangler`), verifies `/api/events` denies
+//! 6. When running against a live Worker (`ctx.is_worker`), verifies `/api/events` denies
 //!    unauthorized/missing-stream `sframe_key_req` cleanly with `sframe_key_denied`.
 
 use super::common::{SuiteContext, no_exceptions};
@@ -54,10 +54,10 @@ fn audio_e2ee_sframe(ctx: &SuiteContext<'_>) -> Result<()> {
 
     page.navigate(&format!("{url}/"))?;
 
-    let is_wrangler = if ctx.is_wrangler { "true" } else { "false" };
+    let is_worker = if ctx.is_worker { "true" } else { "false" };
     let script = format!(
         r#"(async () => {{
-  const isWrangler = {is_wrangler};
+  const isWorker = {is_worker};
   if (typeof RTCRtpScriptTransform !== 'function') {{
     throw new Error('RTCRtpScriptTransform is unavailable in this Chromium build');
   }}
@@ -433,15 +433,15 @@ fn audio_e2ee_sframe(ctx: &SuiteContext<'_>) -> Result<()> {
     }});
     connRev.close();
 
-    // 5. Optional live Wrangler `/api/events` negative relay test.
-    let wranglerDenied = null;
-    if (isWrangler) {{
+    // 5. Optional live Worker `/api/events` negative relay test.
+    let workerDenied = null;
+    if (isWorker) {{
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-      wranglerDenied = await new Promise((resolve, reject) => {{
+      workerDenied = await new Promise((resolve, reject) => {{
         const ws = new WebSocket(`${{proto}}://${{location.host}}/api/events`);
         const timer = setTimeout(() => {{
           try {{ ws.close(); }} catch {{}}
-          reject(new Error('Timed out waiting for Wrangler sframe_key_denied'));
+          reject(new Error('Timed out waiting for Worker sframe_key_denied'));
         }}, 10_000);
         ws.onopen = () => {{
           ws.send(JSON.stringify({{
@@ -462,7 +462,7 @@ fn audio_e2ee_sframe(ctx: &SuiteContext<'_>) -> Result<()> {
         }};
         ws.onerror = () => {{
           clearTimeout(timer);
-          reject(new Error('Wrangler /api/events WebSocket error'));
+          reject(new Error('Worker /api/events WebSocket error'));
         }};
       }});
     }}
@@ -475,7 +475,7 @@ fn audio_e2ee_sframe(ctx: &SuiteContext<'_>) -> Result<()> {
       postEvictRetained: postEvictDec.retainedKeyCount,
       wrongKey: wrongKeyStats,
       revoked: revokedStats,
-      wranglerDenied,
+      workerDenied,
     }};
   }} finally {{
     for (const fn of cleanup) {{
@@ -527,10 +527,10 @@ fn audio_e2ee_sframe(ctx: &SuiteContext<'_>) -> Result<()> {
         format!("revoked epoch 0 receiver must drop all epoch 1 frames: {res}"),
     )?;
 
-    if ctx.is_wrangler {
+    if ctx.is_worker {
         ensure(
-            res["wranglerDenied"]["type"] == "sframe_key_denied",
-            format!("expected sframe_key_denied from Wrangler /api/events: {res}"),
+            res["workerDenied"]["type"] == "sframe_key_denied",
+            format!("expected sframe_key_denied from Worker /api/events: {res}"),
         )?;
     }
 

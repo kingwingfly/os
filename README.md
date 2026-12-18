@@ -11,15 +11,15 @@ A local-first POSIX operating system that boots offline in a browser tab (WebAss
 
 ## Quick Start
 
-Requires Rust (`wasm32-unknown-unknown`, `wasm32-wasip1`), `wasm-bindgen-cli`, `worker-build`, Node.js, and Cloudflare `wrangler` (plus Podman/Docker for optional local containers).
+Requires Rust (`wasm32-unknown-unknown`, `wasm32-wasip1`), `wasm-bindgen-cli`, `worker-build`, Node.js (`>=22.23`), and Cloudflare `cf` (plus Podman/Docker for optional local containers).
 
 ```bash
 npm install
 cargo xtask build            # compile WASI/WASM binaries, dash, client-kernel, and web assets into <TARGET_DIR>/os/dist
-cargo xtask dev              # auto-init local secrets & dev keys, build, sign /boot, and start Wrangler at http://127.0.0.1:8787
+cargo xtask dev              # auto-init local secrets & dev keys, build, sign /boot, and start cf dev at http://127.0.0.1:8787
 ```
 
-All build artifacts, Cloudflare Worker bundles (`<TARGET_DIR>/os/worker`), Wrangler config/state/logs (`<TARGET_DIR>/os/wrangler`), local dev secrets/keys (`<TARGET_DIR>/os/dev`), and WASI-SDK/`dash` caches (`<TARGET_DIR>/os/cache/shell`) live strictly under Cargo's configured `<TARGET_DIR>/os/` — keeping the repository and `$HOME/.cache` clean.
+All build artifacts, Cloudflare Worker bundles (`<TARGET_DIR>/os/worker`), `cf` workspace/state/logs (`<TARGET_DIR>/os/cf`), local dev secrets/keys (`<TARGET_DIR>/os/dev`), and WASI-SDK/`dash` caches (`<TARGET_DIR>/os/cache/shell`) live strictly under Cargo's configured `<TARGET_DIR>/os/` — keeping the repository and `$HOME/.cache` clean.
 
 Use `cargo xtask build --web-only` (or `npm run build:web`) for fast frontend-only rebuilds, `cargo xtask build --worker-only` to rebuild only the Worker, `cargo xtask clean` to remove `<TARGET_DIR>/os/`, `cargo xtask boot` + `cargo xtask sign` to assemble and dual-sign an offline release bundle, and `cargo xtask deploy` (or `npm run deploy`) for guided or `--offline-keys` Cloudflare deployment. To run the native Linux desktop directly over Wayland/X11 (`--mode desktop` or `--mode rootless`):
 

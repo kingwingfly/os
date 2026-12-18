@@ -38,6 +38,77 @@ const PORT: u16 = 8080;
 const BUDGET: f64 = 20_000.0;
 /// How many failed steps in a row end a job.
 const ATTEMPTS: u32 = 5;
+/// Reserved `JOBS` DO name coordinating global container concurrency under
+/// `scheduling_policy = "durable_object"` (replacing legacy `max_instances = 4`).
+pub(crate) const POOL_LEASE_DO_NAME: &str = "__pool_lease__";
+/// Maximum concurrent `JobRunnerV2` container instances globally.
+pub(crate) const MAX_CONCURRENT_JOBS: usize = 4;
+/// Container lease TTL in milliseconds (renewed on each active step, released on `close()`).
+const LEASE_TTL_MS: u64 = 180_000;
+
+/// Acquire or renew a job's slot in the bounded container pool (pure logic for unit testing).
+pub(crate) fn acquire_job_lease(
+    leases: &mut BTreeMap<String, u64>,
+    job: &str,
+    now_ms: u64,
+    ttl_ms: u64,
+    max_slots: usize,
+) -> bool {
+    leases.retain(|_, &mut exp| exp > now_ms);
+    if leases.contains_key(job) {
+        leases.insert(job.to_string(), now_ms.saturating_add(ttl_ms));
+        return true;
+    }
+    if leases.len() >= max_slots {
+        return false;
+    }
+    leases.insert(job.to_string(), now_ms.saturating_add(ttl_ms));
+    true
+}
+
+/// Release a job's slot in the bounded container pool (pruning any expired leases too).
+pub(crate) fn release_job_lease(leases: &mut BTreeMap<String, u64>, job: &str, now_ms: u64) {
+    leases.retain(|k, &mut exp| k != job && exp > now_ms);
+}
+
+/// Build the `/start` payload to hand off an in-flight legacy V1 `JobRunner` job to `JobRunnerV2`
+/// (`env.JOBS`) once the legacy DO class no longer attaches a container.
+fn build_legacy_handoff_payload(
+    job: &str,
+    token: &str,
+    authority_do: Option<&str>,
+    sysroot_id: Option<&str>,
+    claim_generation: Option<u64>,
+    internal_caller: Option<&str>,
+    internal_ro: bool,
+) -> Value {
+    let mut payload = json!({
+        "job": job,
+        "token": token,
+    });
+    if let Some(do_name) = authority_do.filter(|s| !s.is_empty() && *s != "filesystem") {
+        payload["authority_do"] = json!(do_name);
+        if let Some(sr) = sysroot_id {
+            payload["sysroot_id"] = json!(sr);
+        }
+        if let Some(cg) = claim_generation {
+            payload["claim_generation"] = json!(cg);
+        }
+        if let Some(raw_caller) = internal_caller {
+            let caller_value = if internal_ro
+                && let Ok(mut parsed) = serde_json::from_str::<Value>(raw_caller)
+                && let Some(obj) = parsed.as_object_mut()
+            {
+                obj.insert("read_only".to_string(), Value::Bool(true));
+                Value::String(parsed.to_string())
+            } else {
+                Value::String(raw_caller.to_string())
+            };
+            payload["internal_caller"] = caller_value;
+        }
+    }
+    payload
+}
 
 #[durable_object]
 pub struct JobRunner {
@@ -45,6 +116,28 @@ pub struct JobRunner {
     env: Env,
     /// The directories a step made or found, which it does not make again.
     made: RefCell<std::collections::BTreeSet<String>>,
+}
+
+/// Replacement Durable Object class for `scheduling_policy = "durable_object"` container
+/// scheduling (`JobRunner` is retained without a container for zero-downtime upgrades from
+/// legacy default-scheduled deployments).
+#[durable_object]
+pub struct JobRunnerV2 {
+    inner: JobRunner,
+}
+
+impl DurableObject for JobRunnerV2 {
+    fn new(state: State, env: Env) -> Self {
+        Self {
+            inner: <JobRunner as DurableObject>::new(state, env),
+        }
+    }
+    async fn fetch(&self, req: Request) -> Result<Response> {
+        <JobRunner as DurableObject>::fetch(&self.inner, req).await
+    }
+    async fn alarm(&self) -> Result<Response> {
+        self.inner.run_alarm(false).await
+    }
 }
 
 /// What a step leaves to do.
@@ -137,6 +230,9 @@ impl DurableObject for JobRunner {
             internal_caller: Option<Value>,
         }
         let url = req.url()?;
+        if url.path() == "/lease/acquire" || url.path() == "/lease/release" {
+            return self.handle_pool_lease(url.path(), req).await;
+        }
         let Ok(raw_body) = req.text().await else {
             return Response::error("Unknown runner request", 404);
         };
@@ -145,6 +241,9 @@ impl DurableObject for JobRunner {
         };
         if url.path() != "/start" || start.job.is_empty() {
             return Response::error("Unknown runner request", 404);
+        }
+        if start.job == POOL_LEASE_DO_NAME {
+            return Response::error("Reserved runner identifier", 403);
         }
         let is_spawn = start.token.is_some();
         let parsed_target = match validate_runner_authority_target(
@@ -212,10 +311,89 @@ impl DurableObject for JobRunner {
         Response::ok("started")
     }
     async fn alarm(&self) -> Result<Response> {
+        self.run_alarm(true).await
+    }
+}
+
+impl JobRunner {
+    async fn handoff_legacy_job(&self, job: &str) -> Result<()> {
+        let storage = self.state.storage();
+        let Some(token) = storage.get::<String>("token").await? else {
+            let _ = storage.delete_all().await;
+            return Ok(());
+        };
+        let _ = self.abort_upload().await;
+        let authority_do = storage.get::<String>("authority_do").await?;
+        let sysroot_id = storage.get::<String>("sysroot_id").await?;
+        let claim_generation = storage
+            .get::<String>("claim_generation")
+            .await?
+            .and_then(|s| s.parse::<u64>().ok());
+        let internal_caller = storage.get::<String>("internal_caller").await?;
+        let internal_ro = storage.get::<bool>("internal_ro").await?.unwrap_or(false);
+        let payload = build_legacy_handoff_payload(
+            job,
+            &token,
+            authority_do.as_deref(),
+            sysroot_id.as_deref(),
+            claim_generation,
+            internal_caller.as_deref(),
+            internal_ro,
+        );
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post);
+        init.with_body(Some(payload.to_string().into()));
+        let response = self
+            .env
+            .durable_object("JOBS")?
+            .id_from_name(job)?
+            .get_stub()?
+            .fetch_with_request(Request::new_with_init("https://runner/start", &init)?)
+            .await?;
+        if response.status_code() >= 400 {
+            return Err(Error::RustError(format!(
+                "legacy job handoff to JobRunnerV2 failed ({})",
+                response.status_code()
+            )));
+        }
+        let _ = storage.delete_all().await;
+        Ok(())
+    }
+
+    async fn run_alarm(&self, handoff_if_no_container: bool) -> Result<Response> {
         let storage = self.state.storage();
         let Some(job) = storage.get::<String>("job").await? else {
             return Response::ok("idle");
         };
+        if handoff_if_no_container && self.state.container().is_none() {
+            match self.handoff_legacy_job(&job).await {
+                Ok(()) => return Response::ok("migrated"),
+                Err(e) => {
+                    let failures = storage.get::<u32>("failures").await?.unwrap_or(0) + 1;
+                    console_error!(
+                        "legacy job {} handoff failed ({} of {}): {}",
+                        job,
+                        failures,
+                        ATTEMPTS,
+                        e
+                    );
+                    if failures >= ATTEMPTS {
+                        let _ = self
+                            .call(
+                                Method::Post,
+                                "/internal/job/finish",
+                                Some(json!({"state": "failed"})),
+                            )
+                            .await;
+                        self.close().await;
+                    } else {
+                        storage.put("failures", failures).await?;
+                        storage.set_alarm(i64::from(2000 * failures)).await?;
+                    }
+                    return Response::ok("");
+                }
+            }
+        }
         match self.work(&job).await {
             Ok(Step::More) => {
                 storage.put("failures", 0u32).await?;
@@ -272,9 +450,6 @@ impl DurableObject for JobRunner {
         }
         Response::ok("")
     }
-}
-
-impl JobRunner {
     /// The job's token, which its spawn handed over.
     async fn token(&self) -> Result<String> {
         self.state
@@ -404,10 +579,15 @@ impl JobRunner {
         Ok(value["state"].as_str().unwrap_or_default().to_string())
     }
     async fn close(&self) {
+        // Destroy the container BEFORE releasing the global pool lease so another job
+        // can never start a 5th concurrent container while this one is still shutting down.
         if let Some(container) = self.state.container()
             && container.running()
         {
             let _ = container.destroy(None).await;
+        }
+        if let Ok(Some(job)) = self.state.storage().get::<String>("job").await {
+            let _ = self.release_pool_lease(&job).await;
         }
         let _ = self.state.storage().delete_all().await;
     }
@@ -679,18 +859,114 @@ impl JobRunner {
             .await
     }
 
-    /// The container's server, started if need be.
-    async fn container(&self) -> Result<Fetcher> {
+    async fn handle_pool_lease(&self, path: &str, mut req: Request) -> Result<Response> {
+        #[derive(Deserialize)]
+        struct LeaseReq {
+            job: String,
+        }
+        let Ok(body) = req.text().await else {
+            return Response::error("Invalid lease request", 400);
+        };
+        let Ok(parsed) = serde_json::from_str::<LeaseReq>(&body) else {
+            return Response::error("Invalid lease request", 400);
+        };
+        if parsed.job.is_empty() || parsed.job == POOL_LEASE_DO_NAME {
+            return Response::error("Invalid lease job", 400);
+        }
+        let storage = self.state.storage();
+        let mut leases: BTreeMap<String, u64> = storage
+            .get::<String>("pool_leases")
+            .await?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let now_ms = Date::now().as_millis();
+        if path == "/lease/release" {
+            release_job_lease(&mut leases, &parsed.job, now_ms);
+            storage
+                .put("pool_leases", serde_json::to_string(&leases).unwrap_or_default())
+                .await?;
+            return Response::ok("released");
+        }
+        let granted = acquire_job_lease(
+            &mut leases,
+            &parsed.job,
+            now_ms,
+            LEASE_TTL_MS,
+            MAX_CONCURRENT_JOBS,
+        );
+        storage
+            .put("pool_leases", serde_json::to_string(&leases).unwrap_or_default())
+            .await?;
+        if granted {
+            Response::ok("acquired")
+        } else {
+            Response::error("Job container pool busy", 429)
+        }
+    }
+
+    async fn acquire_pool_lease(&self, job: &str) -> Result<bool> {
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post);
+        init.with_body(Some(json!({ "job": job }).to_string().into()));
+        let response = self
+            .env
+            .durable_object("JOBS")?
+            .id_from_name(POOL_LEASE_DO_NAME)?
+            .get_stub()?
+            .fetch_with_request(Request::new_with_init(
+                "https://runner/lease/acquire",
+                &init,
+            )?)
+            .await?;
+        match response.status_code() {
+            200 => Ok(true),
+            429 => Ok(false),
+            code => Err(Error::RustError(format!(
+                "Job container lease coordinator error ({code})"
+            ))),
+        }
+    }
+
+    async fn release_pool_lease(&self, job: &str) -> Result<()> {
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post);
+        init.with_body(Some(json!({ "job": job }).to_string().into()));
+        let _ = self
+            .env
+            .durable_object("JOBS")?
+            .id_from_name(POOL_LEASE_DO_NAME)?
+            .get_stub()?
+            .fetch_with_request(Request::new_with_init(
+                "https://runner/lease/release",
+                &init,
+            )?)
+            .await;
+        Ok(())
+    }
+
+    /// The container's server, started if need be (returns `Ok(None)` when the global
+    /// `MAX_CONCURRENT_JOBS` pool is currently saturated so the caller can wait cleanly).
+    async fn container(&self, job: &str) -> Result<Option<Fetcher>> {
         let container = self.state.container().ok_or_else(|| {
             Error::RustError(
                 "Containers are not available; see the README's archive section".into(),
             )
         })?;
+        let was_running = container.running();
+        if !self.acquire_pool_lease(job).await? {
+            if was_running {
+                let _ = container.destroy(None).await;
+            }
+            return Ok(None);
+        }
         // A container that cannot start says so only to its monitor: keep why, so as to stop
         // waiting for it at once.
         let ended = Rc::new(RefCell::new(None::<String>));
-        if !container.running() {
-            container.start(None)?;
+        if !was_running {
+            if let Err(err) = crate::start_managed_container(&container, "jobs", "basic", false) {
+                let _ = self.release_pool_lease(job).await;
+                return Err(err);
+            }
             if let Some(watched) = self.state.container() {
                 let ended = ended.clone();
                 wasm_bindgen_futures::spawn_local(async move {
@@ -705,6 +981,8 @@ impl JobRunner {
         let fetcher = container.get_tcp_port(PORT)?;
         for _ in 0..120 {
             if let Some(why) = ended.borrow_mut().take() {
+                let _ = container.destroy(None).await;
+                let _ = self.release_pool_lease(job).await;
                 return Err(Error::RustError(format!(
                     "The job container did not start: {why}"
                 )));
@@ -712,10 +990,12 @@ impl JobRunner {
             if let Ok(response) = fetcher.fetch("http://jobs/status", None).await
                 && response.status_code() == 200
             {
-                return Ok(fetcher);
+                return Ok(Some(fetcher));
             }
             Delay::from(Duration::from_millis(500)).await;
         }
+        let _ = container.destroy(None).await;
+        let _ = self.release_pool_lease(job).await;
         Err(Error::RustError("The job container did not start".into()))
     }
     async fn status(&self, fetcher: &Fetcher, job: &str) -> Result<Value> {
@@ -864,7 +1144,18 @@ impl JobRunner {
             )));
         }
         match job.state.as_str() {
-            "question" => return Ok(Step::Wait),
+            "question" => {
+                // Keep our pool lease alive while the container stays running across an
+                // overwrite prompt; if the lease was lost, destroy the idle container so
+                // total live containers can never exceed MAX_CONCURRENT_JOBS.
+                if let Some(container) = self.state.container()
+                    && container.running()
+                    && !self.acquire_pool_lease(id).await?
+                {
+                    let _ = container.destroy(None).await;
+                }
+                return Ok(Step::Wait);
+            }
             "cancelling" => {
                 self.abort_upload().await?;
                 self.ask(
@@ -951,7 +1242,9 @@ impl JobRunner {
         let Command::List { zip, verbose, .. } = &spec.command else {
             return Ok(Step::Done);
         };
-        let fetcher = self.container().await?;
+        let Some(fetcher) = self.container(&job.id).await? else {
+            return Ok(Step::Wait);
+        };
         let listing = self.prepare(&fetcher, &job.id, spec, false).await?;
         let mut lines = Lines::default();
         let members = listing["members"].as_array().cloned().unwrap_or_default();
@@ -1049,7 +1342,9 @@ impl JobRunner {
         let cmd = if *zip { "unzip" } else { "tar" };
         let id = job.id.as_str();
         let directory = spec.directory.clone().unwrap_or_else(|| "/".into());
-        let fetcher = self.container().await?;
+        let Some(fetcher) = self.container(id).await? else {
+            return Ok(Step::Wait);
+        };
         let sql = self.sql();
         sql.exec(
             "CREATE TABLE IF NOT EXISTS plan(idx INTEGER PRIMARY KEY, name TEXT NOT NULL, size INTEGER NOT NULL, mode INTEGER, kind TEXT NOT NULL, target TEXT NOT NULL, action TEXT NOT NULL, link TEXT, done INTEGER NOT NULL)",
@@ -1593,7 +1888,9 @@ impl JobRunner {
         let output = spec.output.clone().unwrap_or_default();
         let id = job.id.as_str();
         let storage = self.state.storage();
-        let fetcher = self.container().await?;
+        let Some(fetcher) = self.container(id).await? else {
+            return Ok(Step::Wait);
+        };
         let status = self.status(&fetcher, id).await?;
         let present: Vec<String> =
             serde_json::from_value(status["inputs"].clone()).unwrap_or_default();
@@ -1981,5 +2278,96 @@ mod target_tests {
             validate_runner_authority_target(Some("filesystem"), Some(sr), None, None, true)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn job_pool_lease_enforces_cap_renews_and_reclaims_expired() {
+        let mut leases = BTreeMap::new();
+        for i in 0..MAX_CONCURRENT_JOBS {
+            assert!(acquire_job_lease(
+                &mut leases,
+                &format!("job-{i}"),
+                1_000,
+                10_000,
+                MAX_CONCURRENT_JOBS
+            ));
+        }
+        // 5th distinct job is rejected while 4 live leases exist.
+        assert!(!acquire_job_lease(
+            &mut leases,
+            "job-overflow",
+            2_000,
+            10_000,
+            MAX_CONCURRENT_JOBS
+        ));
+        // Existing holder can renew its lease idempotently.
+        assert!(acquire_job_lease(
+            &mut leases,
+            "job-0",
+            2_000,
+            10_000,
+            MAX_CONCURRENT_JOBS
+        ));
+        // Explicit release opens a slot immediately.
+        release_job_lease(&mut leases, "job-1", 3_000);
+        assert!(acquire_job_lease(
+            &mut leases,
+            "job-overflow",
+            3_000,
+            10_000,
+            MAX_CONCURRENT_JOBS
+        ));
+        // Expired leases (job-2, job-3 expire at 11_000) are reclaimed at 11_500.
+        assert!(acquire_job_lease(
+            &mut leases,
+            "job-after-expiry",
+            11_500,
+            10_000,
+            MAX_CONCURRENT_JOBS
+        ));
+        assert!(!leases.contains_key("job-2"));
+        assert!(!leases.contains_key("job-3"));
+    }
+
+    #[test]
+    fn legacy_handoff_payload_validates_primary_and_secondary_with_ro_downgrade() {
+        let primary = build_legacy_handoff_payload("job-1", "tok-1", None, None, None, None, false);
+        assert_eq!(primary["job"], "job-1");
+        assert_eq!(primary["token"], "tok-1");
+        assert!(primary.get("authority_do").is_none());
+        let parsed_primary = validate_runner_authority_target(
+            primary["authority_do"].as_str(),
+            primary["sysroot_id"].as_str(),
+            primary["claim_generation"].as_u64(),
+            primary.get("internal_caller"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(parsed_primary.do_name, "filesystem");
+
+        let sr = "sr:acme:prod:arch";
+        let do_name = os_cloud_iam::tenancy::cloudfs_do_name(sr);
+        let caller = sample_caller(sr, &do_name, false).to_string();
+        let sec = build_legacy_handoff_payload(
+            "job-2",
+            "tok-2",
+            Some(&do_name),
+            Some(sr),
+            Some(4),
+            Some(&caller),
+            true,
+        );
+        let parsed_sec = validate_runner_authority_target(
+            sec["authority_do"].as_str(),
+            sec["sysroot_id"].as_str(),
+            sec["claim_generation"].as_u64(),
+            sec.get("internal_caller"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(parsed_sec.do_name, do_name);
+        let sec_info = parsed_sec.secondary.unwrap();
+        assert_eq!(sec_info.claim_generation, 4);
+        assert!(sec_info.read_only, "internal_ro downgrade must be preserved across handoff");
     }
 }

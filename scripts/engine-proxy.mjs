@@ -1,4 +1,4 @@
-// A Docker API socket in front of the engine Wrangler uses, for `npm run dev` and the conformance
+// A Docker API socket in front of the container engine used by `cf dev` and the conformance
 // harness. For Podman it drops the memory swappiness workerd asks for in every container it
 // creates: Docker ignores that on cgroup v2, but crun refuses it ("cannot set memory swappiness
 // with cgroupv2") wherever it applies cgroups, as in a systemd user session, so no container

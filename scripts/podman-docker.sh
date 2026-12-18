@@ -1,14 +1,16 @@
 #!/bin/sh
-# Docker's command line, as far as wrangler uses it, over Podman, for `wrangler dev` and
-# `wrangler deploy` (npm run dev and npm run deploy set it up), or by hand:
+# Docker's command line, as far as `cf` / `cf-wrangler` uses it, over Podman, for `cf dev` and
+# `cf deploy` (npm run dev and npm run deploy set it up), or by hand:
 #
-#   WRANGLER_DOCKER_BIN="$PWD/scripts/podman-docker.sh" npx wrangler deploy
+#   WRANGLER_DOCKER_BIN="$PWD/scripts/podman-docker.sh" npx cf deploy
 #
-# build: `podman build` lacks the buildx flags wrangler passes (--load, --provenance), and cannot
-#   read a Dockerfile from a piped standard input (`-f -`), so the Dockerfile goes through a
+# (`cf` and its `cf-wrangler` delegate still read `WRANGLER_DOCKER_BIN` for container builds/pushes.)
+#
+# build: `podman build` lacks the buildx flags passed by the container builder (--load, --provenance),
+#   and cannot read a Dockerfile from a piped standard input (`-f -`), so the Dockerfile goes through a
 #   temporary file.
 #
-# push, then `image inspect --format '{{ json .RepoDigests }}'`: wrangler deploys the image by the
+# push, then `image inspect --format '{{ json .RepoDigests }}'`: `cf deploy` deploys the image by the
 #   digest the registry gave it, which it reads from RepoDigests after the push. Docker lists there
 #   what registries have confirmed. Podman lists a digest of the local copy for every name the
 #   image has, and that changes when the layers are compressed for upload, so the registry holds
@@ -17,7 +19,7 @@
 #
 # Without a systemd user session, Podman must manage cgroups itself.
 
-# Docker's image format, which is what wrangler otherwise hands to the registry.
+# Docker's image format, which is what the container builder otherwise hands to the registry.
 export BUILDAH_FORMAT=docker
 
 podman() {
@@ -28,7 +30,7 @@ podman() {
   fi
 }
 
-# Where pushed digests are kept between wrangler's separate invocations of this script.
+# Where pushed digests are kept between separate invocations of this script.
 pushed="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/podman-docker-$(id -u)"
 
 # The file a pushed image reference's digest is recorded in.

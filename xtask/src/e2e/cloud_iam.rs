@@ -1,4 +1,4 @@
-//! Browser & live-Wrangler E2E suites for Cloud IAM, Multi-Tenant Sysroots,
+//! Browser & live-Worker E2E suites for Cloud IAM, Multi-Tenant Sysroots,
 //! ServiceAuth v2, CloudFS v2, and Instance/Process Security.
 
 use super::SuiteContext;
@@ -834,7 +834,7 @@ fn cloud_root_json() -> Value {
 // ---------------------------------------------------------------------------
 
 fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
-    if !ctx.is_wrangler {
+    if !ctx.is_worker {
         return Ok(());
     }
     let bootstrap_secret = ctx.bootstrap_secret()?;
@@ -1589,12 +1589,12 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
-    if !ctx.is_wrangler {
+    if !ctx.is_worker {
         return Ok(());
     }
     let root_pw = ctx.root_password()?;
 
-    // Phase A: Live Wrangler `/api/fs` + `/api/fs/data` v2 proof/instance fencing, 64-bit offsets, token rotation & revocation.
+    // Phase A: Live Worker `/api/fs` + `/api/fs/data` v2 proof/instance fencing, 64-bit offsets, token rotation & revocation.
     {
         let mut client = ctx.http_client()?;
         sys_call(&mut client, json!("getcreds"))?;
@@ -2172,7 +2172,7 @@ fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
-    if !ctx.is_wrangler {
+    if !ctx.is_worker {
         return Ok(());
     }
     let root_pw = ctx.root_password()?;
@@ -2697,7 +2697,7 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 fn cloud_track_b2_iam(ctx: &SuiteContext<'_>) -> Result<()> {
-    if !ctx.is_wrangler {
+    if !ctx.is_worker {
         return Ok(());
     }
     ctx.ensure_root_bootstrapped()?;
@@ -3083,7 +3083,7 @@ fn cloud_track_b2_iam(ctx: &SuiteContext<'_>) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
-    if !ctx.is_wrangler {
+    if !ctx.is_worker {
         return Ok(());
     }
     let root_pw = ctx.root_password()?;
@@ -4333,7 +4333,7 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Suite 6: volume-e2ee-wave-e (Live Wrangler StorageVolume DO + PackGateway)
+// Suite 6: volume-e2ee-wave-e (Live Worker StorageVolume DO + PackGateway)
 // ---------------------------------------------------------------------------
 
 struct LiveVolumeTransport {
@@ -4447,9 +4447,9 @@ fn build_signed_dek_wrap(
 }
 
 fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
-    if !ctx.is_wrangler {
+    if !ctx.is_worker {
         eprintln!(
-            "SKIP volume-e2ee-wave-e (requires live Wrangler --url, skipping under --dist)"
+            "SKIP volume-e2ee-wave-e (requires live Worker --url, skipping under --dist)"
         );
         return Ok(());
     }
@@ -5494,7 +5494,7 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 fn phase2_tenancy_and_claims(ctx: &SuiteContext<'_>) -> Result<()> {
-    if !ctx.is_wrangler {
+    if !ctx.is_worker {
         return Ok(());
     }
     let suffix = unique_suffix();
@@ -5505,7 +5505,7 @@ fn phase2_tenancy_and_claims(ctx: &SuiteContext<'_>) -> Result<()> {
     let dave_name = format!("p2d{suffix}");
     let quota_name = format!("p2q{suffix}");
 
-    // 1. Verify REGISTRATION_MODE=open default on dev Wrangler.
+    // 1. Verify REGISTRATION_MODE=open default on local dev Worker.
     let mut pub_cli = ctx.http_client()?;
     let st_resp = pub_cli.get("/api/cloud-auth/status", &[])?;
     ensure_eq(st_resp.status(), 200, "GET /api/cloud-auth/status")?;
@@ -6127,7 +6127,7 @@ fn flip_b64url_first_byte(b64: &str) -> Result<String> {
 }
 
 fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
-    if !ctx.is_wrangler {
+    if !ctx.is_worker {
         return Ok(());
     }
     let suffix = unique_suffix();

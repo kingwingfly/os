@@ -233,7 +233,7 @@ pub fn create(sql: &SqlStorage) -> Result<()> {
         };
         if version.first().map(|v| v.v.as_str()) != Some(SCHEMA_VERSION) {
             return Err(Error::RustError(
-                "This storage was made by an older version of the terminal, whose tables are not migrated; delete the local state (.wrangler/state) and start again".into(),
+                "This storage was made by an older version of the terminal, whose tables are not migrated; delete the local state (<TARGET_DIR>/os/cf/state) and start again".into(),
             ));
         }
     }

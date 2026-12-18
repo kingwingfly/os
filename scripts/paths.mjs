@@ -2,9 +2,9 @@
 // Strictly resolves `<TARGET_DIR>` from Cargo metadata (`~/.cargo/config.toml` or `CARGO_TARGET_DIR`),
 // enforcing the exact same repository and `$HOME/.cache` isolation invariants as `xtask/src/paths.rs`.
 import { execFileSync } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -47,6 +47,8 @@ export function validateIsolatedDefaultDir(candidate, { isOverride = false } = {
     ['dist'],
     ['crates', 'worker', 'build'],
     ['.wrangler'],
+    ['.cloudflare'],
+    ['.cf'],
     ['.dev.vars'],
     ['.local-password'],
   ]) {
@@ -98,12 +100,13 @@ export const defaultDistDir = () => (
     : validateIsolatedDefaultDir(join(osOutDir(), 'dist'))
 );
 export const workerOutDir = () => validateIsolatedDefaultDir(join(osOutDir(), 'worker'));
-export const wranglerDir = () => validateIsolatedDefaultDir(join(osOutDir(), 'wrangler'));
-export const wranglerConfigPath = () => join(wranglerDir(), 'wrangler.toml');
-export const wranglerStateDir = () => join(wranglerDir(), 'state');
-export const wranglerLogsDir = () => join(wranglerDir(), 'logs');
-export const wranglerConfigDir = () => join(wranglerDir(), 'config');
-export const wranglerCacheDir = () => join(wranglerDir(), 'cache');
+export const cfDir = () => validateIsolatedDefaultDir(join(osOutDir(), 'cf'));
+export const cfWorkspaceDir = () => join(cfDir(), 'workspace');
+export const cfDryRunDir = () => join(cfDir(), 'dry-run');
+export const cfStateDir = () => join(cfDir(), 'state');
+export const cfLogsDir = () => join(cfDir(), 'logs');
+export const cfConfigDir = () => join(cfDir(), 'config');
+export const cfCacheDir = () => join(cfDir(), 'cache');
 export const devDir = () => validateIsolatedDefaultDir(join(osOutDir(), 'dev'));
 export const shellCacheDir = () => (
   process.env.OS_BUILD_CACHE
@@ -112,3 +115,66 @@ export const shellCacheDir = () => (
 );
 export const testWasmDir = () => validateIsolatedDefaultDir(join(osOutDir(), 'test-wasm'));
 export const abiCheckDir = () => validateIsolatedDefaultDir(join(osOutDir(), 'abi-check'));
+
+function writeFileIfChanged(path, content) {
+  let existing = null;
+  try { existing = readFileSync(path, 'utf8'); } catch {}
+  if (existing !== content) writeFileSync(path, content, 'utf8');
+}
+
+/**
+ * Stage an isolated `cf@1.1.0` working directory outside the repository so `cf dev` / `cf build`
+ * never creates `<repo>/.wrangler/tmp` or `<repo>/.cloudflare/output`.
+ */
+export function prepareCfWorkspace(workspaceDir = cfWorkspaceDir()) {
+  const candidate = resolve(workspaceDir);
+  const resolved = resolveExistingPrefix(candidate);
+  const repo = resolveExistingPrefix(REPO_ROOT);
+  if (resolved === repo || isWithin(resolved, repo)) {
+    throw new Error(`Refusing CF workspace overlapping repository root: ${resolved}`);
+  }
+  const dir = validateIsolatedDefaultDir(candidate);
+  mkdirSync(dir, { recursive: true });
+  const repoPkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'));
+  const devDeps = repoPkg.devDependencies ?? {};
+  const workspacePkg = JSON.stringify({
+    name: 'os-cf-workspace',
+    private: true,
+    type: 'module',
+    devDependencies: {
+      cf: devDeps.cf,
+      wrangler: devDeps.wrangler,
+    },
+  }, null, 2) + '\n';
+  writeFileIfChanged(join(dir, 'package.json'), workspacePkg);
+
+  const repoNm = join(REPO_ROOT, 'node_modules');
+  const linkPath = join(dir, 'node_modules');
+  if (existsSync(repoNm)) {
+    let needLink = true;
+    try {
+      const st = lstatSync(linkPath);
+      if (st.isSymbolicLink()) {
+        if (readlinkSync(linkPath) === repoNm) needLink = false;
+        else unlinkSync(linkPath);
+      } else {
+        throw new Error(`Refusing to overwrite non-symlink ${linkPath}`);
+      }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    if (needLink) symlinkSync(repoNm, linkPath, 'dir');
+  }
+
+  const cfUrl = JSON.stringify(pathToFileURL(join(REPO_ROOT, 'cloudflare.config.ts')).href);
+  const wrUrl = JSON.stringify(pathToFileURL(join(REPO_ROOT, 'wrangler.config.ts')).href);
+  writeFileIfChanged(
+    join(dir, 'cloudflare.config.ts'),
+    `// Auto-generated isolated cf workspace wrapper (zero repo writes).\nexport { default } from ${cfUrl};\n`,
+  );
+  writeFileIfChanged(
+    join(dir, 'wrangler.config.ts'),
+    `// Auto-generated isolated cf workspace wrapper (zero repo writes).\nexport { default } from ${wrUrl};\n`,
+  );
+  return dir;
+}

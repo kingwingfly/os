@@ -2,6 +2,8 @@
 .git
 .worktrees
 .wrangler
+.cloudflare
+.cf
 .dev.vars
 .local-password
 .local-recovery-key

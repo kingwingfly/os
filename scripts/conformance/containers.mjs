@@ -25,6 +25,7 @@ export function contextEndpoint(output) {
   return typeof endpoint==='string'&&endpoint?endpoint:undefined;
 }
 // Without DOCKER_HOST, ask the engine's command line which endpoint is current.
+// `cf` and its `cf-wrangler` dev/build delegate read `WRANGLER_DOCKER_BIN` and `WRANGLER_DOCKER_HOST`.
 function discoverEndpoint(env,defaultSocket,cli) {
   const bin=env.WRANGLER_DOCKER_BIN||'docker';
   const attempt=args=>{try {return {output:cli(bin,args,{env,stdio:['ignore','pipe','pipe']})};}catch(error) {return {error};}};

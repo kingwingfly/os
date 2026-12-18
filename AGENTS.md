@@ -32,7 +32,7 @@ Read [docs/architecture/contract.md](docs/architecture/contract.md) before chang
 
 - Keep pure protocol/policy logic in lightweight Rust crates (`os-abi`, `os-core`, `os-gui-proto`, `os-net-policy`, `os-oci`, `os-cloud-iam`, `os-varlink`, `pqc-*`) rather than duplicating rules in JS.
 - Respect browser WASM isolation (`scripts/conformance/check-browser.mjs`): zero `aws-lc-sys`, native GUI (`os-native-gui`/`tao`/`wry`/`wgpu`/`softbuffer`), or TPM2 crates on `wasm32*`; zero native GUI crates in headless `os-native`; keep `ml-kem`, `pqc-auth`, `slh-dsa` signing, and `os-image/signing` out of `os-client-kernel` (they stay in lazy `<TARGET_DIR>/os/dist/pqc_*_bg.wasm`); keep every raw `*.wasm <= 25 MiB`.
-- Keep all build, Worker, Wrangler, local dev secret/key, shell cache, and test-WASM outputs strictly under `<TARGET_DIR>/os/{dist,worker,wrangler,dev,cache/shell,test-wasm,abi-check}` resolved via Cargo (`xtask/src/paths.rs` & `scripts/paths.mjs`); never write `<repo>/dist`, `<repo>/crates/worker/build`, `<repo>/.wrangler`, `<repo>/.dev.vars`, or `~/.cache/os/build`.
+- Keep all build, Worker, Cloudflare `cf`, local dev secret/key, shell cache, and test-WASM outputs strictly under `<TARGET_DIR>/os/{dist,worker,cf,dev,cache/shell,test-wasm,abi-check}` resolved via Cargo (`xtask/src/paths.rs` & `scripts/paths.mjs`); never write `<repo>/dist`, `<repo>/crates/worker/build`, `<repo>/.wrangler`, `<repo>/.cloudflare`, `<repo>/.cf`, `<repo>/.dev.vars`, or `~/.cache/os/build`.
 - Keep `Kind::RootTemplate` path rules synchronized between `crates/image/src/lib.rs` and `web/kernel/offline-installer.js`.
 - Never hand-edit `docs/compat/matrix.md` — regenerate it with `cargo xtask conformance --report`.
 - Do not weaken `deny_unknown_fields`, monotonic scope attenuation, `SO_PEERCRED`, or `LockedBootPolicy` immutability checks.
@@ -42,9 +42,9 @@ Read [docs/architecture/contract.md](docs/architecture/contract.md) before chang
 ```bash
 cargo xtask build                                # Full build (WASI/WASM, dash, client-kernel, web) -> <TARGET_DIR>/os/dist
 cargo xtask build --web-only                     # Fast web-only rebuild (requires intact full-build provenance)
-cargo xtask build --worker-only                  # Rebuild Cloudflare Worker -> <TARGET_DIR>/os/worker & generated wrangler.toml
-cargo xtask dev [--tunnel]                       # Local secrets, dev signing keys, smart build, signed /boot, Wrangler + Podman
-cargo xtask deploy [--key-dir DIR | --offline-keys] [--dry-run]  # Verified build, dual-PQC sign/pin, & wrangler deploy
+cargo xtask build --worker-only                  # Rebuild Cloudflare Worker -> <TARGET_DIR>/os/worker & isolated cf workspace
+cargo xtask dev [--tunnel]                       # Local secrets, dev signing keys, smart build, signed /boot, cf dev + Podman
+cargo xtask deploy [--key-dir DIR | --offline-keys] [--dry-run]  # Verified build, dual-PQC sign/pin, & cf deploy
 cargo xtask clean [--all]                        # Remove <TARGET_DIR>/os/ (or entire <TARGET_DIR> with --all)
 cargo xtask paths --json                         # Print resolved <TARGET_DIR>/os/* paths
 cargo xtask check --require-dist                 # ABI compile gate + browser WASM isolation/size + target-dir isolation tests
@@ -58,4 +58,4 @@ Assemble and dual-sign offline release bundles with `cargo xtask boot` and `carg
 
 ## Git Hygiene
 
-- Keep commits clean and focused; never commit `.dev.vars`, `.local-password`, `.local-recovery-key*`, `.wrangler/`, `dist/`, or scratch files.
+- Keep commits clean and focused; never commit `.dev.vars`, `.local-password`, `.local-recovery-key*`, `.wrangler/`, `.cloudflare/`, `.cf/`, `dist/`, or scratch files.

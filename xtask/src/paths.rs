@@ -142,6 +142,8 @@ pub fn validate_isolated_default_dir(
         repo.join("dist"),
         repo.join("crates/worker/build"),
         repo.join(".wrangler"),
+        repo.join(".cloudflare"),
+        repo.join(".cf"),
         repo.join(".dev.vars"),
         repo.join(".local-password"),
     ] {
@@ -208,6 +210,8 @@ pub fn validate_explicit_override_dir(
         repo.join("dist"),
         repo.join("crates/worker/build"),
         repo.join(".wrangler"),
+        repo.join(".cloudflare"),
+        repo.join(".cf"),
         repo.join(".dev.vars"),
         repo.join(".local-password"),
     ] {
@@ -240,7 +244,7 @@ fn validate_override(path: PathBuf) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Root of all OS build/worker/wrangler/dev/cache/test outputs: `<TARGET_DIR>/os`.
+/// Root of all OS build/worker/cf/dev/cache/test outputs: `<TARGET_DIR>/os`.
 pub fn os_root() -> Result<PathBuf> {
     validate_default(cargo_target_dir()?.join("os"))
 }
@@ -262,28 +266,32 @@ pub fn worker_dir() -> Result<PathBuf> {
     validate_default(os_root()?.join("worker"))
 }
 
-pub fn wrangler_dir() -> Result<PathBuf> {
-    validate_default(os_root()?.join("wrangler"))
+pub fn cf_dir() -> Result<PathBuf> {
+    validate_default(os_root()?.join("cf"))
 }
 
-pub fn wrangler_config_path() -> Result<PathBuf> {
-    Ok(wrangler_dir()?.join("wrangler.toml"))
+pub fn cf_workspace_dir() -> Result<PathBuf> {
+    Ok(cf_dir()?.join("workspace"))
 }
 
-pub fn wrangler_state_dir() -> Result<PathBuf> {
-    Ok(wrangler_dir()?.join("state"))
+pub fn cf_dry_run_dir() -> Result<PathBuf> {
+    Ok(cf_dir()?.join("dry-run"))
 }
 
-pub fn wrangler_logs_dir() -> Result<PathBuf> {
-    Ok(wrangler_dir()?.join("logs"))
+pub fn cf_state_dir() -> Result<PathBuf> {
+    Ok(cf_dir()?.join("state"))
 }
 
-pub fn wrangler_config_dir() -> Result<PathBuf> {
-    Ok(wrangler_dir()?.join("config"))
+pub fn cf_logs_dir() -> Result<PathBuf> {
+    Ok(cf_dir()?.join("logs"))
 }
 
-pub fn wrangler_cache_dir() -> Result<PathBuf> {
-    Ok(wrangler_dir()?.join("cache"))
+pub fn cf_config_dir() -> Result<PathBuf> {
+    Ok(cf_dir()?.join("config"))
+}
+
+pub fn cf_cache_dir() -> Result<PathBuf> {
+    Ok(cf_dir()?.join("cache"))
 }
 
 pub fn dev_dir() -> Result<PathBuf> {
@@ -324,10 +332,10 @@ pub fn print_paths(as_json: bool) -> Result<()> {
     let os = os_root()?;
     let dist = dist_dir()?;
     let worker = worker_dir()?;
-    let wrangler = wrangler_dir()?;
-    let wrangler_config = wrangler_config_path()?;
-    let wrangler_state = wrangler_state_dir()?;
-    let wrangler_logs = wrangler_logs_dir()?;
+    let cf = cf_dir()?;
+    let cf_workspace = cf_workspace_dir()?;
+    let cf_state = cf_state_dir()?;
+    let cf_logs = cf_logs_dir()?;
     let dev = dev_dir()?;
     let shell_cache = shell_cache_dir()?;
     let test_wasm = test_wasm_dir()?;
@@ -339,10 +347,10 @@ pub fn print_paths(as_json: bool) -> Result<()> {
             "os_root": os,
             "dist_dir": dist,
             "worker_dir": worker,
-            "wrangler_dir": wrangler,
-            "wrangler_config": wrangler_config,
-            "wrangler_state_dir": wrangler_state,
-            "wrangler_logs_dir": wrangler_logs,
+            "cf_dir": cf,
+            "cf_workspace_dir": cf_workspace,
+            "cf_state_dir": cf_state,
+            "cf_logs_dir": cf_logs,
             "dev_dir": dev,
             "shell_cache_dir": shell_cache,
             "test_wasm_dir": test_wasm,
@@ -354,10 +362,10 @@ pub fn print_paths(as_json: bool) -> Result<()> {
         println!("os_root={}", os.display());
         println!("dist_dir={}", dist.display());
         println!("worker_dir={}", worker.display());
-        println!("wrangler_dir={}", wrangler.display());
-        println!("wrangler_config={}", wrangler_config.display());
-        println!("wrangler_state_dir={}", wrangler_state.display());
-        println!("wrangler_logs_dir={}", wrangler_logs.display());
+        println!("cf_dir={}", cf.display());
+        println!("cf_workspace_dir={}", cf_workspace.display());
+        println!("cf_state_dir={}", cf_state.display());
+        println!("cf_logs_dir={}", cf_logs.display());
         println!("dev_dir={}", dev.display());
         println!("shell_cache_dir={}", shell_cache.display());
         println!("test_wasm_dir={}", test_wasm.display());
@@ -412,6 +420,14 @@ mod tests {
         );
         assert!(
             validate_isolated_default_dir(&repo.join(".wrangler"), repo, Some(home), true)
+                .is_err()
+        );
+        assert!(
+            validate_isolated_default_dir(&repo.join(".cloudflare"), repo, Some(home), true)
+                .is_err()
+        );
+        assert!(
+            validate_isolated_default_dir(&repo.join(".cf"), repo, Some(home), true)
                 .is_err()
         );
         assert!(

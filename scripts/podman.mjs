@@ -3,7 +3,7 @@
 // none borrows another session's, so no session can lose its engine when another exits.
 //
 // The service runs under a small shell "lifeline" in a process group of its own. Terminal
-// signals (Ctrl-C, a closed terminal) therefore never reach it directly, so Wrangler can still
+// signals (Ctrl-C, a closed terminal) therefore never reach it directly, so `cf dev` can still
 // remove its containers while it shuts down. The lifeline reads its standard input, a pipe held
 // by the owner, and stops the service when that pipe closes: when the owner dies in any way,
 // SIGKILL included. It sends SIGTERM, then SIGKILL after five seconds, so the service cannot
@@ -16,9 +16,11 @@ import { fileURLToPath } from 'node:url';
 import { start, stop, startTime } from './process.mjs';
 const scripts=dirname(fileURLToPath(import.meta.url));
 export const has=command=>spawnSync('sh',['-c',`command -v ${command}`],{stdio:'ignore'}).status===0;
+// `cf` and its `cf-wrangler` dev/build delegate still read `WRANGLER_DOCKER_HOST` and
+// `WRANGLER_DOCKER_BIN` for container engine discovery and image builds.
 export const needsPodman=env=>!env.WRANGLER_DOCKER_HOST&&!env.DOCKER_HOST&&!has('docker')&&has('podman');
 
-// Podman resolves only qualified image names, so Wrangler's egress sidecar needs its registry.
+// Podman resolves only qualified image names, so Miniflare's egress sidecar needs its registry.
 // With strict, a missing Miniflare source or declaration is an error; otherwise (development)
 // only the override is skipped and containers stay available.
 export function egressImage(env,{strict=false,readMiniflare=()=>readFileSync(join(scripts,'../node_modules/miniflare/dist/src/index.js'),'utf8')}={}) {
@@ -29,8 +31,8 @@ export function egressImage(env,{strict=false,readMiniflare=()=>readFileSync(joi
     return image.split('/')[0].includes('.')?image:'docker.io/'+image;
   } catch(error) {if(strict)throw error;return undefined;}
 }
-// Point Wrangler at a Docker API socket backed by Podman.
-export function configureWrangler(env,{host,egress}) {
+// Point `cf` / `cf-wrangler` at a Docker API socket backed by Podman.
+export function configureContainerEngine(env,{host,egress}) {
   env.WRANGLER_DOCKER_BIN=join(scripts,'podman-docker.sh');
   env.WRANGLER_DOCKER_HOST='unix://'+host;
   if(egress)env.MINIFLARE_CONTAINER_EGRESS_IMAGE=egress;

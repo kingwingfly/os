@@ -132,7 +132,7 @@ fn run_suite(
         base_url: &options.url,
         dist_dir,
         repo_root,
-        is_wrangler: options.dist.is_none(),
+        is_worker: options.dist.is_none(),
     };
     let outcome = (suite.run)(&ctx).and_then(|()| {
         let setup_errors = page.setup_errors();

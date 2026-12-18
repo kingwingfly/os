@@ -1,7 +1,7 @@
 //! Browser-native HostFS, Mounts UI, Mount/Export Service, WebRTC Shared Mounts,
 //! Local WASM Execution, and Cloud Sync E2E suites.
 //!
-//! Covers genuinely browser-only & live-Wrangler behaviors ported from:
+//! Covers genuinely browser-only & live-Worker behaviors ported from:
 //! - `tests/hostfs.spec.js`
 //! - `tests/mount-manager.spec.js`
 //! - `tests/mount-service.spec.js`
@@ -2618,7 +2618,7 @@ fn relay_worker_request(page: &Page<'_>, path: &str, body: Value, extra_headers:
 }
 
 fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
-    if !ctx.is_wrangler {
+    if !ctx.is_worker {
         return Ok(());
     }
 
@@ -3850,8 +3850,8 @@ fn local_exec_sync(ctx: &SuiteContext<'_>) -> Result<()> {
         no_exceptions(&tamper_page)?;
     }
 
-    // 4. Live Cloud sync & conflict checks (sync.spec.js) when running against Wrangler.
-    if !ctx.is_wrangler {
+    // 4. Live Cloud sync & conflict checks (sync.spec.js) when running against a live Worker.
+    if !ctx.is_worker {
         return no_exceptions(page);
     }
 

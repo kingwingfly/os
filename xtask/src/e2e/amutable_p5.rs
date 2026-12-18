@@ -536,9 +536,9 @@ fn phase5_amutable_resilience_and_updates(ctx: &SuiteContext<'_>) -> Result<()> 
         ExecOpts::default(),
     )?;
 
-    // When running against live Wrangler Worker, authenticate as root first and verify
+    // When running against a live Cloudflare Worker, authenticate as root first and verify
     // GET /api/cloud/catalog?scope=official_public exposes a valid `"feed"` envelope.
-    if ctx.is_wrangler {
+    if ctx.is_worker {
         ctx.ensure_root_bootstrapped()?;
         let mut client = ctx.http_client()?;
         let login = ctx.login_root(&mut client)?;

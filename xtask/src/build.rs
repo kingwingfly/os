@@ -142,7 +142,7 @@ pub struct BuildOptions {
     pub web_only: bool,
     pub worker: bool,
     pub worker_only: bool,
-    pub no_wrangler_config: bool,
+    pub no_cf_workspace: bool,
     pub jobs: Option<usize>,
 }
 
@@ -1171,7 +1171,7 @@ pub fn run(opts: BuildOptions) -> Result<()> {
         None => paths::dist_dir()?,
     };
     if opts.worker_only {
-        worker::build_worker(opts.jobs, Some(resolved_out), !opts.no_wrangler_config)?;
+        worker::build_worker(opts.jobs, !opts.no_cf_workspace)?;
         return Ok(());
     }
 
@@ -1275,7 +1275,7 @@ pub fn run(opts: BuildOptions) -> Result<()> {
     package::replace(&out.join(RECORD), &serde_json::to_vec(&record)?)?;
 
     if opts.worker {
-        worker::build_worker(opts.jobs, Some(out.clone()), !opts.no_wrangler_config)?;
+        worker::build_worker(opts.jobs, !opts.no_cf_workspace)?;
     }
     println!(
         "OS built ({}): {}",

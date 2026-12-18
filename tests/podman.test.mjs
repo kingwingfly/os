@@ -6,7 +6,7 @@ import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promis
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { start, stop, startTime } from '../scripts/process.mjs';
-import { startPodman, egressImage, configureWrangler, sessionDirectory } from '../scripts/podman.mjs';
+import { startPodman, egressImage, configureContainerEngine, sessionDirectory } from '../scripts/podman.mjs';
 import { exists, waitFor, fakePodman, eventLines, podmanPid } from './helpers.mjs';
 const podmanModule=new URL('../scripts/podman.mjs',import.meta.url).href;
 const miniflare=()=>'DEFAULT_CONTAINER_EGRESS_INTERCEPTOR_IMAGE = "cloudflare/sidecar:tag"';
@@ -29,11 +29,11 @@ test('egress image: an explicit setting wins; Miniflare names it otherwise; stri
   }
 });
 
-test('Wrangler is pointed at the socket, with the shim and the egress image',()=>{
-  const env={};configureWrangler(env,{host:'/run/proxy.sock',egress:'docker.io/cloudflare/sidecar:tag'});
+test('container engine is pointed at the socket, with the shim and the egress image',()=>{
+  const env={};configureContainerEngine(env,{host:'/run/proxy.sock',egress:'docker.io/cloudflare/sidecar:tag'});
   assert.equal(env.WRANGLER_DOCKER_HOST,'unix:///run/proxy.sock');assert.match(env.WRANGLER_DOCKER_BIN,/scripts\/podman-docker\.sh$/);
   assert.equal(env.MINIFLARE_CONTAINER_EGRESS_IMAGE,'docker.io/cloudflare/sidecar:tag');
-  const plain={};configureWrangler(plain,{host:'/run/proxy.sock'});assert(!Object.hasOwn(plain,'MINIFLARE_CONTAINER_EGRESS_IMAGE'));
+  const plain={};configureContainerEngine(plain,{host:'/run/proxy.sock'});assert(!Object.hasOwn(plain,'MINIFLARE_CONTAINER_EGRESS_IMAGE'));
 });
 
 test('the service runs in its own process group, leaves the environment alone, and close stops it',async()=>{

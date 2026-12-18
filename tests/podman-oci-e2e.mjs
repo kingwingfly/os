@@ -1,4 +1,4 @@
-// OCI-08 host E2E: isolated local `wrangler dev --local` on port 18880 + disposable host `podman`
+// OCI-08 host E2E: isolated local `cf dev --mode oci-e2e` on port 18880 + disposable host `podman`
 // (`--root`/`--runroot`, zero host pollution, offline `FROM scratch` 2-layer build/login/push/rmi/pull
 // + `cargo xtask oci push-tar` pulled and verified by host `podman`).
 // Build the Worker via `cargo xtask build --worker-only` first.
@@ -8,7 +8,7 @@ import {randomUUID} from 'node:crypto';
 import {existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
-import {workerOutDir} from '../scripts/paths.mjs';
+import {prepareCfWorkspace, workerOutDir} from '../scripts/paths.mjs';
 
 const REPO = resolve('.');
 const PORT = Number(process.env.OCI_E2E_PORT || 18880);
@@ -36,7 +36,7 @@ async function waitForRegistry(url, timeoutMs = 45_000) {
         return;
       }
     } catch {
-      // retry until wrangler dev binds port
+      // retry until cf dev binds port
     }
     await new Promise(r => setTimeout(r, 300));
   }
@@ -73,84 +73,56 @@ async function main() {
   const podRun = join(work, 'podman-run');
   const podTmp = join(work, 'podman-tmp');
   const authFile = join(work, 'auth.json');
-  const persistDir = join(work, 'wrangler-persist');
+  const persistDir = join(work, 'cf-persist');
   const assetsDir = join(work, 'assets');
+  const envFile = join(work, '.dev.vars');
   mkdirSync(podRoot, {recursive: true});
   mkdirSync(podRun, {recursive: true});
   mkdirSync(podTmp, {recursive: true});
   mkdirSync(persistDir, {recursive: true});
   mkdirSync(assetsDir, {recursive: true});
   writeFileSync(join(assetsDir, 'index.html'), '<!doctype html><title>oci-e2e</title>');
-
-  const wranglerCfg = join(work, 'wrangler.toml');
   writeFileSync(
-    wranglerCfg,
-    `name = "os-oci-e2e"
-main = ${JSON.stringify(join(workerDir, 'entry.js'))}
-compatibility_date = "2026-10-24"
-
-[assets]
-directory = ${JSON.stringify(assetsDir)}
-binding = "ASSETS"
-run_worker_first = ["/v2", "/v2/*", "/api/*"]
-
-[[r2_buckets]]
-binding = "FILES"
-bucket_name = "os-files-e2e"
-
-[[durable_objects.bindings]]
-name = "AUTHORITY"
-class_name = "OsAuthority"
-
-[[durable_objects.bindings]]
-name = "MACHINE"
-class_name = "Machine"
-
-[[durable_objects.bindings]]
-name = "STORAGE"
-class_name = "StorageVolume"
-
-[[durable_objects.bindings]]
-name = "MOUNTS"
-class_name = "MountRelay"
-
-[[migrations]]
-tag = "v1"
-new_sqlite_classes = ["OsAuthority", "Machine", "StorageVolume", "MountRelay"]
-`,
+    envFile,
+    `ADMIN_PASSWORD=${ADMIN_PASSWORD}\nSESSION_SECRET=${SESSION_SECRET}\nFAKE_SALT_SECRET=${randomUUID()}\nVOLUME_QUOTA_BYTES=${32 * 1024 * 1024}\n`,
+    {mode: 0o600},
   );
 
-  const wranglerBin = existsSync(join(REPO, 'node_modules/.bin/wrangler'))
-    ? join(REPO, 'node_modules/.bin/wrangler')
-    : 'wrangler';
+  const cfBin = existsSync(join(REPO, 'node_modules/.bin/cf'))
+    ? join(REPO, 'node_modules/.bin/cf')
+    : 'cf';
+  const cfWorkspace = prepareCfWorkspace(join(work, 'cf-workspace'));
 
-  const wranglerLogs = [];
+  const cfLogs = [];
   const child = spawn(
-    wranglerBin,
+    cfBin,
     [
       'dev',
+      '--mode', 'oci-e2e',
+      '--',
       '--local',
       '--ip', '127.0.0.1',
       '--port', String(PORT),
-      '--config', wranglerCfg,
       '--persist-to', persistDir,
-      '--var', `ADMIN_PASSWORD:${ADMIN_PASSWORD}`,
-      '--var', `SESSION_SECRET:${SESSION_SECRET}`,
-      '--var', `VOLUME_QUOTA_BYTES:${32 * 1024 * 1024}`,
+      '--env-file', envFile,
     ],
     {
-      cwd: REPO,
+      cwd: cfWorkspace,
       env: {
         ...process.env,
-        WRANGLER_SEND_METRICS: 'false',
+        CF_SEND_TELEMETRY: 'false',
+        DO_NOT_TRACK: '1',
+        OS_OCI_E2E_ASSETS_DIR: assetsDir,
+        OS_CF_WORKER_ENTRY: join(workerDir, 'entry.js'),
+        WRANGLER_LOG_PATH: join(work, 'cf-logs'),
         XDG_CONFIG_HOME: join(work, 'xdg'),
-        WRANGLER_LOG_PATH: join(work, 'wrangler.log'),
+        XDG_CACHE_HOME: join(work, 'xdg-cache'),
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   );
-  child.stdout.on('data', d => wranglerLogs.push(d.toString()));
-  child.stderr.on('data', d => wranglerLogs.push(d.toString()));
+  child.stdout.on('data', d => cfLogs.push(d.toString()));
+  child.stderr.on('data', d => cfLogs.push(d.toString()));
 
   const podEnv = {
     ...process.env,
@@ -253,7 +225,7 @@ new_sqlite_classes = ["OsAuthority", "Machine", "StorageVolume", "MountRelay"]
 
     console.log('OCI-08 host podman E2E passed: scratch 2-layer push/pull + cowfs-exported image pull verified.');
   } catch (err) {
-    console.error('Wrangler logs:\n' + wranglerLogs.join(''));
+    console.error('cf dev logs:\n' + cfLogs.join(''));
     throw err;
   } finally {
     child.kill('SIGTERM');

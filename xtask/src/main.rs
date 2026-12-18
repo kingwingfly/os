@@ -35,7 +35,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[command(
     name = "cargo xtask",
     about = "Unified build, dev, deploy, packaging, signing, and verification CLI for OS",
-    long_about = "Unified build, dev, deploy, packaging, signing, and verification CLI for OS.\nAll build/worker/wrangler/dev/cache outputs resolve under `<TARGET_DIR>/os/`."
+    long_about = "Unified build, dev, deploy, packaging, signing, and verification CLI for OS.\nAll build/worker/cf/dev/cache outputs resolve under `<TARGET_DIR>/os/`."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -46,9 +46,9 @@ struct Cli {
 enum Commands {
     /// Build OS WASI/WASM binaries, dash shell, web bundles, and optionally the Cloudflare Worker
     Build(BuildCmd),
-    /// One-command local dev runtime (secrets, dev signing keys, build, Wrangler + Podman)
+    /// One-command local dev runtime (secrets, dev signing keys, build, cf dev + Podman)
     Dev(DevCmd),
-    /// Guided or strict offline-key deployment to Cloudflare Workers
+    /// Guided or strict offline-key deployment to Cloudflare Workers (`cf deploy`)
     Deploy(DeployCmd),
     /// Remove `<TARGET_DIR>/os/` build outputs (or full Cargo target directory with `--all`)
     Clean(CleanCmd),
@@ -111,9 +111,9 @@ struct BuildCmd {
     /// Build ONLY the Cloudflare Worker into `<TARGET_DIR>/os/worker/`
     #[arg(long)]
     worker_only: bool,
-    /// Skip regenerating `<TARGET_DIR>/os/wrangler/wrangler.toml` (used by Wrangler custom `[build]`)
-    #[arg(long)]
-    no_wrangler_config: bool,
+    /// Skip staging `<TARGET_DIR>/os/cf/workspace/` (used by `wrangler.config.ts` custom build)
+    #[arg(long, alias = "no-wrangler-config")]
+    no_cf_workspace: bool,
     /// Parallel Cargo job cap forwarded to inner `cargo build` invocations
     #[arg(short = 'j', long)]
     jobs: Option<usize>,
@@ -133,10 +133,10 @@ struct DevCmd {
     /// Expose local dev server via an existing named `cloudflared` tunnel
     #[arg(long)]
     tunnel_name: Option<String>,
-    /// Skip building assets and Worker before starting Wrangler
+    /// Skip building assets and Worker before starting `cf dev`
     #[arg(long)]
     no_build: bool,
-    /// Run a fast `--web-only` rebuild before starting Wrangler
+    /// Run a fast `--web-only` rebuild before starting `cf dev`
     #[arg(long)]
     web_only: bool,
     /// Clean `<TARGET_DIR>/os/dist` before rebuilding
@@ -158,9 +158,9 @@ struct DevCmd {
 
 #[derive(Args)]
 struct DeployCmd {
-    /// Wrangler environment name
-    #[arg(long)]
-    env: Option<String>,
+    /// Cloudflare config evaluation mode (`cf deploy --mode <MODE>`)
+    #[arg(long, alias = "env")]
+    mode: Option<String>,
     /// Override Cloudflare Worker name
     #[arg(long)]
     name: Option<String>,
@@ -191,15 +191,18 @@ struct DeployCmd {
     /// Optional content branding/assets JSON file
     #[arg(long)]
     content: Option<PathBuf>,
-    /// Build, sign, verify, and run `wrangler deploy --dry-run` without mutating Cloudflare
+    /// Build, sign, verify, and run `cf deploy --dry-run` without mutating Cloudflare
     #[arg(long)]
     dry_run: bool,
     /// Parallel Cargo job cap forwarded to inner builds
     #[arg(short = 'j', long)]
     jobs: Option<usize>,
-    /// Extra arguments passed directly to `wrangler deploy`
+    /// Override container engine CLI binary (`WRANGLER_DOCKER_BIN`) for container builds/pushes
+    #[arg(long)]
+    docker_bin: Option<PathBuf>,
+    /// Extra arguments passed directly to `cf deploy`
     #[arg(last = true)]
-    wrangler_args: Vec<String>,
+    cf_args: Vec<String>,
 }
 
 #[derive(Args)]
@@ -534,7 +537,7 @@ fn run() -> Result<()> {
             web_only: cmd.web_only,
             worker: cmd.worker,
             worker_only: cmd.worker_only,
-            no_wrangler_config: cmd.no_wrangler_config,
+            no_cf_workspace: cmd.no_cf_workspace,
             jobs: cmd.jobs,
         }),
         Commands::Dev(cmd) => dev::run(dev::DevOptions {
@@ -551,7 +554,7 @@ fn run() -> Result<()> {
             containers: cmd.containers,
         }),
         Commands::Deploy(cmd) => deploy::run(deploy::DeployOptions {
-            env: cmd.env,
+            mode: cmd.mode,
             name: cmd.name,
             key_dir: cmd.key_dir,
             offline_keys: cmd.offline_keys,
@@ -564,7 +567,8 @@ fn run() -> Result<()> {
             content: cmd.content,
             dry_run: cmd.dry_run,
             jobs: cmd.jobs,
-            wrangler_args: cmd.wrangler_args,
+            docker_bin: cmd.docker_bin,
+            cf_args: cmd.cf_args,
         }),
         Commands::Clean(cmd) => run_clean(cmd),
         Commands::Paths(cmd) => paths::print_paths(cmd.json),
