@@ -18,6 +18,7 @@ pub mod oci_client;
 pub mod oci_snapshot;
 pub mod oci_tar;
 pub mod orphan;
+pub mod partition;
 pub mod raw_lba;
 pub mod reencrypt;
 pub mod remote;
@@ -67,7 +68,8 @@ pub use cowtree::{
     NODE_HKDF_SALT, NODE_MAX_BYTES, OuterEnvelopeMeta, PACK_BLOCK_AAD_DOMAIN, PACK_HKDF_INFO,
     PACK_HKDF_SALT, PACK_MAGIC, PACK_MAX_BYTES, PACK_VERSION, PackBuilder, PackEncryptionCtx,
     PackReader, PackWriter, RAW_BLOCK_INO, ROOT_FEATURE_ACCOUNTING, ROOT_FEATURE_RAW_BLOCK,
-    RawVolumeMeta, VolumeCryptoContext, VolumeDek, derive_keyring_key, derive_node_key,
+    ROOT_FEATURE_SUBVOL_CATALOG, RawVolumeMeta, SUBVOL_FIRST_ID, SUBVOL_FLAG_READ_ONLY,
+    SUBVOL_TOP_LEVEL_ID, SubvolCatalog, SubvolCatalogEntry, VolumeCryptoContext, VolumeDek, derive_keyring_key, derive_node_key,
     derive_pack_key, digest_from_hex, digest_to_hex, encode_encrypted_pack, envelope_aad,
     generate_lineage_id, generate_pack_salt, inspect_outer_envelope,
     inspect_outer_envelope_verified, is_encrypted_envelope, is_valid_key_id_hex, keyring_aad,
@@ -93,11 +95,17 @@ pub use gpt::{
     GPT_BLOCK_ALIGN_LBAS, GPT_ENTRY_ARRAY_LBAS, GPT_ENTRY_COUNT, GPT_ENTRY_SIZE,
     GPT_FIRST_USABLE_LBA, GPT_HEADER_SIZE, GPT_MIN_DISK_LBAS, GPT_NAME_MAX_UTF16_UNITS,
     GPT_REVISION_1_0, GPT_SECTOR_SIZE, GPT_SIGNATURE, GPT_TYPE_ESP, GPT_TYPE_HOME,
-    GPT_TYPE_LINUX_GENERIC, GPT_TYPE_ROOT, GPT_TYPE_ROOT_ARM64, GPT_TYPE_SWAP, GPT_TYPE_USR,
-    GPT_TYPE_USR_ARM64, GPT_TYPE_VAR, GptDisk, GptGuid, GptPartition, GptPartitionSpec,
-    GptPlanAction, GptPlanEntry, SliceBlockBacking, crc32_ieee,
+    GPT_TYPE_LINUX_GENERIC, GPT_TYPE_LUKS, GPT_TYPE_OS_ESP, GPT_TYPE_ROOT, GPT_TYPE_ROOT_ARM64,
+    GPT_TYPE_SWAP, GPT_TYPE_USR, GPT_TYPE_USR_ARM64, GPT_TYPE_VAR, GptDiagnostic, GptDisk, GptGuid,
+    GptPartition, GptPartitionSpec, GptPlanAction, GptPlanEntry, SliceBlockBacking, crc32_ieee,
 };
 pub use ioctl::{CowFsVolumeDevice, cowfs_ioctl_mounted};
+pub use partition::{
+    MemRawBlockDevice, PartitionBlockDevice, PartitionableBlockDevice, VolumeDeviceBlockBacking,
+    apply_mount_subvol_options, diagnose_gpt_async, dm_geometry, open_cowfs_on_block_device,
+    open_gpt_async, probe_block_device, probe_dm_device, probe_header_bytes, read_raw_exact,
+    resolve_mount_subvol_name, write_gpt_async, write_raw_aligned,
+};
 pub use oci_client::{
     BearerChallenge, OciClient, OciHttpReply, OciTransport, attach_pqc_signature,
     mirror_oci_artifact, parse_www_authenticate, verify_pqc_referrers,

@@ -429,9 +429,12 @@ impl Manual for Cryptsetup {
     const SEE: &'static [&'static str] = &["mount", "findmnt", "bootctl"];
 }
 
-/// generate /etc/fstab entries from active mounts under a target directory
+/// generate /etc/fstab or /etc/crypttab entries from active mounts under a target directory
 #[derive(Parser, Debug)]
-#[command(name = "genfstab", override_usage = "genfstab [-U] TARGET_DIR")]
+#[command(
+    name = "genfstab",
+    override_usage = "genfstab [-U|-L] [--crypttab] [-f MOUNTINFO] TARGET_DIR"
+)]
 pub struct Genfstab {
     #[arg(
         value_name = "ARGS",
@@ -442,11 +445,128 @@ pub struct Genfstab {
 }
 impl Manual for Genfstab {
     const SECTION: Section = Section::Files;
-    const NEEDS: &'static str = "Public read access to /proc/self/mountinfo.";
+    const NEEDS: &'static str = "Public read access to /proc/self/mountinfo and /sys/block.";
     const EXAMPLES: &'static [(&'static str, &'static str)] = &[
-        ("genfstab -U /mnt/alt >> /mnt/alt/etc/fstab", "generate fstab entries for /mnt/alt"),
+        ("genfstab -U /mnt >> /mnt/etc/fstab", "generate UUID-based fstab entries for /mnt"),
+        ("genfstab -U --crypttab /mnt >> /mnt/etc/crypttab", "generate LUKS crypttab entries for active dm-crypt devices under /mnt"),
     ];
-    const SEE: &'static [&'static str] = &["sysrootctl", "findmnt", "mount"];
+    const SEE: &'static [&'static str] = &["lsblk", "findmnt", "mount", "cryptsetup"];
+}
+
+/// list block devices, GPT partitions, and dm-crypt mappings
+#[derive(Parser, Debug)]
+#[command(
+    name = "lsblk",
+    override_usage = "lsblk [-f] [-J] [-p] [-l] [-n] [-r] [-b] [-o COLS] [DEVICE...]"
+)]
+pub struct Lsblk {
+    #[arg(
+        value_name = "ARGS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    pub args: Vec<String>,
+}
+impl Manual for Lsblk {
+    const SECTION: Section = Section::Files;
+    const NEEDS: &'static str = "Read access to /sys/block, /proc/self/mountinfo, and block devices.";
+    const EXAMPLES: &'static [(&'static str, &'static str)] = &[
+        ("lsblk -f", "list disks, GPT partitions, filesystems, UUIDs, and mountpoints"),
+        ("lsblk -J", "emit block device hierarchy as JSON"),
+    ];
+    const SEE: &'static [&'static str] = &["fdisk", "cfdisk", "findmnt", "cryptsetup"];
+}
+
+/// manipulate GPT disk partition tables interactively or via scripts
+#[derive(Parser, Debug)]
+#[command(
+    name = "fdisk",
+    override_usage = "fdisk -l [DEVICE...]\n       fdisk DEVICE"
+)]
+pub struct Fdisk {
+    #[arg(
+        value_name = "ARGS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    pub args: Vec<String>,
+}
+impl Manual for Fdisk {
+    const SECTION: Section = Section::Files;
+    const NEEDS: &'static str = "Read access for -l; root (sudo) to write GPT tables on /dev/vdN.";
+    const EXAMPLES: &'static [(&'static str, &'static str)] = &[
+        ("fdisk -l /dev/vd0", "inspect GPT partitions on /dev/vd0"),
+        ("sudo fdisk /dev/vd0", "edit GPT partition table interactively"),
+    ];
+    const SEE: &'static [&'static str] = &["cfdisk", "lsblk", "mkfs.fat", "cryptsetup"];
+}
+
+/// interactive TUI GPT partition table manager
+#[derive(Parser, Debug)]
+#[command(name = "cfdisk", override_usage = "cfdisk [DEVICE]")]
+pub struct Cfdisk {
+    #[arg(
+        value_name = "ARGS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    pub args: Vec<String>,
+}
+impl Manual for Cfdisk {
+    const SECTION: Section = Section::Files;
+    const NEEDS: &'static str = "Interactive terminal; root (sudo) to write GPT tables on /dev/vdN.";
+    const EXAMPLES: &'static [(&'static str, &'static str)] = &[
+        ("sudo cfdisk /dev/vd0", "launch interactive TUI partition manager on /dev/vd0"),
+    ];
+    const SEE: &'static [&'static str] = &["fdisk", "lsblk", "mkfs.fat"];
+}
+
+/// format a FAT32 EFI System Partition or disk image
+#[derive(Parser, Debug)]
+#[command(
+    name = "mkfs.fat",
+    override_usage = "mkfs.fat [-F 32] [-n LABEL] [-i VOLID] [-s SPC] [-v] TARGET"
+)]
+pub struct MkfsFat {
+    #[arg(
+        value_name = "ARGS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    pub args: Vec<String>,
+}
+impl Manual for MkfsFat {
+    const SECTION: Section = Section::Files;
+    const NEEDS: &'static str = "Root (sudo) for /dev/vdNpM block partitions; write access for images.";
+    const EXAMPLES: &'static [(&'static str, &'static str)] = &[
+        ("sudo mkfs.fat -F 32 -n EFI /dev/vd0p1", "format partition 1 as a FAT32 EFI System Partition"),
+    ];
+    const SEE: &'static [&'static str] = &["fdisk", "cfdisk", "lsblk"];
+}
+
+/// manage os-cowfs subvolumes and snapshots with btrfs-compatible commands
+#[derive(Parser, Debug)]
+#[command(
+    name = "btrfs",
+    override_usage = "btrfs subvolume create|list|delete|snapshot|set-default|get-default|show ...\n       btrfs filesystem show|df [PATH]"
+)]
+pub struct Btrfs {
+    #[arg(
+        value_name = "ARGS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    pub args: Vec<String>,
+}
+impl Manual for Btrfs {
+    const SECTION: Section = Section::Files;
+    const NEEDS: &'static str = "Read access for list/get-default/show; root (sudo) for mutations.";
+    const EXAMPLES: &'static [(&'static str, &'static str)] = &[
+        ("sudo btrfs subvolume create /mnt/@home", "create the @home subvolume"),
+        ("sudo btrfs subvolume snapshot -r /mnt/@ /mnt/@snap-1", "take a read-only O(1) snapshot"),
+        ("sudo btrfs subvolume set-default @ /mnt", "persist default subvolume for mount"),
+    ];
+    const SEE: &'static [&'static str] = &["cowfs", "mount", "genfstab"];
 }
 
 /// cleanly shut down services, unmount filesystems, and reboot the system

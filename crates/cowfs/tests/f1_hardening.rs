@@ -2071,6 +2071,7 @@ fn f1_26_f1_27_cowtree_invariants_and_fsck_extent_bounds() {
         parent_root: None,
         allocated_bytes: 0,
         inode_count: 1,
+        subvol_catalog: None,
     };
     let (br_dig, br_bytes) = bad_root.encode().unwrap();
     let oob_head = VolumeHead {

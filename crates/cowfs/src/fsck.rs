@@ -2171,6 +2171,7 @@ mod tests {
                 parent_root: None,
                 allocated_bytes: 0,
                 inode_count: 3,
+                subvol_catalog: None,
             };
             let (root_digest, root_bytes) = root_obj.encode().unwrap();
             new_nodes.push((root_digest, root_bytes));
@@ -2502,6 +2503,7 @@ mod tests {
                 parent_root: None,
                 allocated_bytes: 0,
                 inode_count: 1,
+                subvol_catalog: None,
             }
             .encode()
             .unwrap();
@@ -2600,6 +2602,7 @@ mod tests {
                 parent_root: None,
                 allocated_bytes: 0,
                 inode_count: 1,
+                subvol_catalog: None,
             };
             let (pr_dig, pr_bytes) =
                 EncryptedRootEnvelope::seal_root(&r_obj, lineage, 2, &dek2).unwrap();
@@ -2829,6 +2832,7 @@ mod tests {
                         parent_root: None,
                         allocated_bytes: 4096,
                         inode_count: 2,
+                        subvol_catalog: None,
                     };
                     let (rd, rb) = EncryptedRootEnvelope::seal_root(&r, lineage, 1, dek).unwrap();
                     hs.stage_objects(&[(ld, lb), (rd, rb)], &[], &[], now)
@@ -3287,6 +3291,7 @@ mod tests {
                         parent_root: None,
                         allocated_bytes: 8192,
                         inode_count: 3,
+                        subvol_catalog: None,
                     };
                     let (rd, rb) = crypto.encode_root_with_levels(&root, &levels).unwrap();
                     hs.stage_objects(&[(ld, lb), (rd, rb)], &[], &[], now)

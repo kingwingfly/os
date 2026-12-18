@@ -2680,11 +2680,15 @@ fn encode_inner_root(
     let include_accounting = (root.features & ROOT_FEATURE_ACCOUNTING) != 0
         || root.allocated_bytes != 0
         || root.inode_count != 0;
-    let features = if include_accounting {
-        root.features | ROOT_FEATURE_ACCOUNTING
-    } else {
-        root.features
-    };
+    let include_catalog = (root.features & crate::node::ROOT_FEATURE_SUBVOL_CATALOG) != 0
+        || root.subvol_catalog.is_some();
+    let mut features = root.features;
+    if include_accounting {
+        features |= ROOT_FEATURE_ACCOUNTING;
+    }
+    if include_catalog {
+        features |= crate::node::ROOT_FEATURE_SUBVOL_CATALOG;
+    }
 
     let mut pt = Zeroizing::new(Vec::with_capacity(256));
     pt.extend_from_slice(&root.format_version.to_be_bytes());
@@ -2721,6 +2725,11 @@ fn encode_inner_root(
         pt.extend_from_slice(&root.allocated_bytes.to_be_bytes());
         pt.extend_from_slice(&root.inode_count.to_be_bytes());
     }
+    if include_catalog {
+        let default_cat = crate::node::SubvolCatalog::default();
+        let cat = root.subvol_catalog.as_ref().unwrap_or(&default_cat);
+        crate::node::encode_subvol_catalog(&mut pt, cat)?;
+    }
     Ok((outer_edges, pt))
 }
 
@@ -2738,7 +2747,12 @@ fn decode_inner_root(
         return Err(Errno::EPROTONOSUPPORT);
     }
     let features = read_u64(pt, &mut cursor)?;
-    if features & !(ROOT_FEATURE_ACCOUNTING | ROOT_FEATURE_RAW_BLOCK) != 0 {
+    if features
+        & !(ROOT_FEATURE_ACCOUNTING
+            | ROOT_FEATURE_RAW_BLOCK
+            | crate::node::ROOT_FEATURE_SUBVOL_CATALOG)
+        != 0
+    {
         return Err(Errno::EPROTONOSUPPORT);
     }
     let uuid_len = read_u16(pt, &mut cursor)? as usize;
@@ -2794,6 +2808,11 @@ fn decode_inner_root(
     } else {
         (0, 0)
     };
+    let subvol_catalog = if (features & crate::node::ROOT_FEATURE_SUBVOL_CATALOG) != 0 {
+        Some(crate::node::decode_subvol_catalog(pt, &mut cursor, &subvols)?)
+    } else {
+        None
+    };
     if cursor != pt.len() {
         return Err(Errno::EIO);
     }
@@ -2812,6 +2831,7 @@ fn decode_inner_root(
             parent_root,
             allocated_bytes,
             inode_count,
+            subvol_catalog,
         },
         levels,
     ))
@@ -3103,6 +3123,7 @@ mod tests {
             parent_root: Some(parent_root),
             allocated_bytes: 512 * 1024,
             inode_count: 17,
+            subvol_catalog: None,
         };
         let (rd, rbytes) = EncryptedRootEnvelope::seal_root(&root, lineage, epoch, &dek).unwrap();
         assert_eq!(
@@ -3645,6 +3666,7 @@ mod tests {
             parent_root: None,
             allocated_bytes: 0,
             inode_count: 1,
+            subvol_catalog: None,
         };
         let levels = BTreeMap::new();
 

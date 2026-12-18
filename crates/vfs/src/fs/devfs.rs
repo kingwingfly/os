@@ -256,6 +256,128 @@ impl<D: DeviceBackend> DevTmpFs<D> {
             .expect("sync memfs mknod")
     }
 
+    /// Ensure `/dev/<name>` (`vdN` or `vdNpM`) exists with exact `rdev` and `mode`, replacing any
+    /// stale node belonging to an earlier generation of the same slot.
+    pub fn ensure_vblk_node(&self, name: &str, rdev: &str, mode: u16) -> Result<()> {
+        if crate::vblk::parse_vblk_name(name).is_none() {
+            return Err(Errno::EINVAL);
+        }
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+        let root = self.inner.root();
+        match now_or_never(self.inner.lookup(&root_cred, &root, name)).expect("sync memfs lookup") {
+            Ok(existing) => {
+                if existing.metadata.file_type == FileType::CharDevice
+                    && existing.metadata.rdev.as_deref() == Some(rdev)
+                {
+                    now_or_never(self.inner.setattr(
+                        &root_cred,
+                        &existing.handle,
+                        &SetAttr {
+                            uid: Some(0),
+                            gid: Some(0),
+                            mode: Some(mode & 0o777),
+                            ..SetAttr::default()
+                        },
+                    ))
+                    .expect("sync memfs setattr")?;
+                    return Ok(());
+                }
+                if existing.metadata.file_type == FileType::Dir {
+                    return Err(Errno::EEXIST);
+                }
+                now_or_never(self.inner.unlink(&root_cred, &root, name))
+                    .expect("sync memfs unlink")?;
+            }
+            Err(Errno::ENOENT) => {}
+            Err(e) => return Err(e),
+        }
+        now_or_never(self.inner.mknod(&root_cred, &root, name, mode & 0o777, rdev))
+            .expect("sync memfs mknod")?;
+        Ok(())
+    }
+
+    /// Remove `/dev/<name>` (`vdN` or `vdNpM`) from `devtmpfs`; ignores `ENOENT`.
+    pub fn remove_vblk_node(&self, name: &str) -> Result<()> {
+        if crate::vblk::parse_vblk_name(name).is_none() {
+            return Err(Errno::EINVAL);
+        }
+        let root_cred = Cred::root();
+        let root = self.inner.root();
+        match now_or_never(self.inner.unlink(&root_cred, &root, name)).expect("sync memfs unlink") {
+            Ok(()) | Err(Errno::ENOENT) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn ensure_subdir(&self, parent: &Handle, name: &str) -> Result<Handle> {
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+        match now_or_never(self.inner.lookup(&root_cred, parent, name)).expect("sync memfs lookup") {
+            Ok(entry) => {
+                if entry.metadata.file_type != FileType::Dir {
+                    return Err(Errno::ENOTDIR);
+                }
+                Ok(entry.handle)
+            }
+            Err(Errno::ENOENT) => {
+                let entry = now_or_never(self.inner.mkdir(&root_cred, parent, name, 0o755))
+                    .expect("sync memfs mkdir")?;
+                Ok(entry.handle)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn sync_symlink_dir(
+        &self,
+        dir: &Handle,
+        desired: &BTreeMap<String, Option<String>>,
+    ) -> Result<()> {
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+        let entries = now_or_never(self.inner.read_dir(&root_cred, dir))
+            .expect("sync memfs read_dir")?;
+        let existing: Vec<String> = entries
+            .into_iter()
+            .filter(|ent| ent.name != "." && ent.name != "..")
+            .map(|ent| ent.name)
+            .collect();
+        for name in existing {
+            let _ = now_or_never(self.inner.unlink(&root_cred, dir, &name))
+                .expect("sync memfs unlink");
+        }
+        for (key, target_opt) in desired {
+            let Some(dev_name) = target_opt else {
+                continue;
+            };
+            if key.is_empty() || key.contains(['/', '\0']) || key == "." || key == ".." {
+                continue;
+            }
+            let target = format!("../../{dev_name}");
+            now_or_never(self.inner.symlink(&root_cred, dir, key, &target))
+                .expect("sync memfs symlink")?;
+        }
+        Ok(())
+    }
+
+    /// Synchronize `/dev/disk/by-{uuid,partuuid,label,partlabel}` symlinks from the authoritative
+    /// [`crate::vblk::DiskSymlinks`] snapshot, omitting ambiguous duplicates.
+    pub fn sync_disk_symlinks(&self, links: &crate::vblk::DiskSymlinks) -> Result<()> {
+        let root = self.inner.root();
+        let disk_dir = self.ensure_subdir(&root, "disk")?;
+        for (sub, map) in [
+            ("by-uuid", &links.by_uuid),
+            ("by-partuuid", &links.by_partuuid),
+            ("by-label", &links.by_label),
+            ("by-partlabel", &links.by_partlabel),
+        ] {
+            let sub_handle = self.ensure_subdir(&disk_dir, sub)?;
+            self.sync_symlink_dir(&sub_handle, map)?;
+        }
+        Ok(())
+    }
+
     /// Register `/dev/loop-control` (`0660`, rdev `loop:control`, contract §2.16, #79).
     pub fn register_loop_control(&self) -> Result<Entry> {
         let mut root_cred = Cred::root();
@@ -603,6 +725,20 @@ impl<D: DeviceBackend> DevTmpFs<D> {
 
     pub fn remote_credential_scope(&self, driver: &str) -> Option<String> {
         self.attached_remotes.borrow().get(driver).cloned()
+    }
+}
+
+impl<D: DeviceBackend> crate::vblk::VblkNodeSync for DevTmpFs<D> {
+    fn ensure_vblk_node(&self, name: &str, rdev: &str, mode: u16) -> Result<()> {
+        DevTmpFs::ensure_vblk_node(self, name, rdev, mode)
+    }
+
+    fn remove_vblk_node(&self, name: &str) -> Result<()> {
+        DevTmpFs::remove_vblk_node(self, name)
+    }
+
+    fn sync_disk_symlinks(&self, links: &crate::vblk::DiskSymlinks) -> Result<()> {
+        DevTmpFs::sync_disk_symlinks(self, links)
     }
 }
 

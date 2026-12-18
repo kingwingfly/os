@@ -11,17 +11,19 @@ use abi::fs::{
     LockKind, LockRange, Metadata, NodeId, OpenOptions, OpenRef, RenameFlags, SetAttr, StatFs,
     Stop, Timespec, Walked, WriteAt, Written, XattrFlags, check_component,
 };
-use abi::volume::CowfsInfoResp;
+use abi::volume::{CowfsInfoResp, CowfsSubvolEntry};
 use cowtree::store::CommitOutcome;
 use cowtree::{
     Arena, ArenaConfig, ArenaStats, BLOCK_SIZE, COWFS_FORMAT_VERSION, CommitRequest, CowTree,
     Digest, ENVELOPE_ROOT_NODE_LEVEL, EnvelopeKind, ForkRequest, HeadStore, INLINE_MAX_BYTES,
     KIND_DIR_INDEX, KIND_DIR_ITEM, KIND_EXTENT_DATA, KIND_INODE_ITEM, KIND_INODE_REF,
     KIND_XATTR_ITEM, Node, PACK_FLAG_ENC_AES256GCM, PackBuilder, PackMeta, PackStore, PackWriter,
-    ROOT_FEATURE_ACCOUNTING, ROOT_FEATURE_RAW_BLOCK, RoPinGuard, RootObject, SnapshotRecord,
-    TreeKey, TreeOverlay, VolumeCryptoContext, VolumeEncryptionMeta, VolumeHead, VolumeId,
-    WriterLease, WriterMode, digest_to_hex, inspect_outer_envelope,
-    inspect_outer_envelope_verified, is_encrypted_envelope, sha384, verify_block_digest,
+    ROOT_FEATURE_ACCOUNTING, ROOT_FEATURE_RAW_BLOCK, ROOT_FEATURE_SUBVOL_CATALOG, RoPinGuard,
+    RootObject, SUBVOL_FIRST_ID, SUBVOL_FLAG_READ_ONLY, SUBVOL_TOP_LEVEL_ID, SnapshotRecord,
+    SubvolCatalog, SubvolCatalogEntry, TreeKey, TreeOverlay, VolumeCryptoContext,
+    VolumeEncryptionMeta, VolumeHead, VolumeId, WriterLease, WriterMode, digest_to_hex,
+    inspect_outer_envelope, inspect_outer_envelope_verified, is_encrypted_envelope, sha384,
+    verify_block_digest,
 };
 use os_core::acl::Entries;
 use os_core::inode;
@@ -123,6 +125,10 @@ pub enum CowFsOpenMode {
 #[derive(Clone)]
 pub struct CowFsConfig {
     pub subvol: String,
+    /// `true` when the caller explicitly requested `subvol=<name>` (overriding persisted default).
+    pub subvol_explicit: bool,
+    /// Optional numeric subvolume ID (`subvolid=5` for top-level admin view, or `>= 256`).
+    pub subvolid: Option<u64>,
     pub capabilities: FsCapabilities,
     pub arena: ArenaConfig,
     pub clock: CowFsClock,
@@ -149,6 +155,8 @@ impl CowFsConfig {
     pub fn local_native(clock: CowFsClock) -> Self {
         Self {
             subvol: DEFAULT_SUBVOL.to_string(),
+            subvol_explicit: false,
+            subvolid: None,
             capabilities: profiles::COWFS_LOCAL_NATIVE,
             arena: ArenaConfig::platform_default(),
             clock,
@@ -169,6 +177,8 @@ impl CowFsConfig {
     pub fn local_browser(clock: CowFsClock) -> Self {
         Self {
             subvol: DEFAULT_SUBVOL.to_string(),
+            subvol_explicit: false,
+            subvolid: None,
             capabilities: profiles::COWFS_LOCAL_BROWSER,
             arena: ArenaConfig::fixed_32mib(),
             clock,
@@ -186,6 +196,12 @@ impl CowFsConfig {
 
     pub fn with_subvol(mut self, subvol: impl Into<String>) -> Self {
         self.subvol = subvol.into();
+        self.subvol_explicit = true;
+        self
+    }
+
+    pub fn with_subvolid(mut self, id: u64) -> Self {
+        self.subvolid = Some(id);
         self
     }
 
@@ -1054,6 +1070,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             parent_root: None,
             allocated_bytes: 0,
             inode_count: 1,
+            subvol_catalog: None,
         };
         let mut subvol_levels = BTreeMap::new();
         subvol_levels.insert(DEFAULT_SUBVOL.to_string(), leaf.level());
@@ -1280,6 +1297,62 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         Ok((allocated_bytes, inode_count.max(1)))
     }
 
+    /// Recompute exact deduplicated `(allocated_bytes, inode_count)` across all remaining
+    /// subvolumes after deleting a snapshot or snapshot source that may have diverged.
+    async fn scan_remaining_subvols_accounting(
+        tree: &CowTree<'_, H>,
+        subvols: &BTreeMap<String, Digest>,
+    ) -> Result<(u64, u64)> {
+        let mut seen_roots: HashSet<Digest> = HashSet::new();
+        let mut seen_extents: HashSet<(Digest, u32, u32)> = HashSet::new();
+        let mut seen_inodes: HashSet<(u64, Digest)> = HashSet::new();
+        let mut allocated_bytes = 0u64;
+        let mut inode_count = 0u64;
+        for &subvol_root in subvols.values() {
+            if !seen_roots.insert(subvol_root) {
+                continue;
+            }
+            let mut start = TreeKey::new(0, 0, Vec::new());
+            let end = TreeKey::new(u64::MAX, u8::MAX, Vec::new());
+            loop {
+                let batch = tree.scan_range(&subvol_root, &start, &end, 512).await?;
+                if batch.is_empty() {
+                    break;
+                }
+                let last = batch.last().unwrap().0.clone();
+                let full = batch.len() == 512;
+                for (k, raw) in batch {
+                    if k.kind == KIND_INODE_ITEM {
+                        InodeItem::decode(&raw)?;
+                        let item_digest = cowtree::sha384(&raw);
+                        if seen_inodes.insert((k.ino, item_digest)) {
+                            inode_count = inode_count.checked_add(1).ok_or(Errno::EIO)?;
+                        }
+                    } else if k.kind == KIND_EXTENT_DATA
+                        && let ExtentDataValue::Extent {
+                            digest,
+                            block_offset,
+                            len,
+                        } = ExtentDataValue::decode(&raw)?
+                    {
+                        if seen_extents.insert((digest, block_offset, len)) {
+                            allocated_bytes = allocated_bytes
+                                .checked_add(u64::from(len))
+                                .ok_or(Errno::EIO)?;
+                        }
+                    }
+                }
+                if !full {
+                    break;
+                }
+                let mut next_tail = last.tail;
+                next_tail.push(0);
+                start = TreeKey::new(last.ino, last.kind, next_tail);
+            }
+        }
+        Ok((allocated_bytes, inode_count.max(1)))
+    }
+
     /// Open a `cowfs` volume in read-write, read-only, or pinned-snapshot mode.
     pub async fn open(
         head_store: Rc<H>,
@@ -1402,10 +1475,32 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             Self::release_open_handles(&*head_store, lease, ro_pin).await;
             return Err(Errno::EINVAL);
         }
-        let Some(&subvol_root) = root_obj.subvols.get(&config.subvol) else {
+        // Resolve effective subvolume: explicit `subvol=` overrides persisted default;
+        // `subvolid=5` maps to top-level admin root (`@`); `subvolid>=256` resolves by catalog ID;
+        // omitted `subvol=` resolves the volume's persisted default subvolume.
+        let resolved_subvol = if config.subvol_explicit {
+            config.subvol.clone()
+        } else if let Some(svid) = config.subvolid {
+            if svid == SUBVOL_TOP_LEVEL_ID {
+                DEFAULT_SUBVOL.to_string()
+            } else {
+                match Self::resolve_subvol_name_by_id(&root_obj, svid) {
+                    Some(name) => name,
+                    None => {
+                        Self::release_open_handles(&*head_store, lease, ro_pin).await;
+                        return Err(Errno::ENOENT);
+                    }
+                }
+            }
+        } else {
+            Self::resolve_default_subvol_from_root(&root_obj).0
+        };
+        let Some(&subvol_root) = root_obj.subvols.get(&resolved_subvol) else {
             Self::release_open_handles(&*head_store, lease, ro_pin).await;
             return Err(Errno::ENOENT);
         };
+        let read_only = read_only || Self::is_subvol_ro_in_root(&root_obj, &resolved_subvol);
+        let config_subvol = resolved_subvol;
 
         let arena = RefCell::new(Arena::new(config.arena));
         let tree = CowTree::with_crypto(&*head_store, &arena, config.crypto.as_ref());
@@ -1429,9 +1524,9 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         };
 
         let mut subvol_root_generations = BTreeMap::new();
-        subvol_root_generations.insert(config.subvol.clone(), root_inode.generation);
+        subvol_root_generations.insert(config_subvol.clone(), root_inode.generation);
         for (sv_name, sv_root) in &root_obj.subvols {
-            if sv_name == &config.subvol {
+            if sv_name == &config_subvol {
                 continue;
             }
             if let Ok(Some(raw)) = tree.get(sv_root, &TreeKey::inode_item(ROOT_INO)).await
@@ -1467,7 +1562,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         let fs = Self {
             fs_id,
             volume_id: actual_volume,
-            subvol: config.subvol,
+            subvol: config_subvol,
             read_only,
             pinned_snapshot,
             capabilities,
@@ -1626,6 +1721,145 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         }
     }
 
+    /// Synthesize or normalize the persistent [`SubvolCatalog`] for a [`RootObject`].
+    pub(crate) fn normalized_subvol_catalog(ro: &RootObject) -> SubvolCatalog {
+        let mut cat = ro.subvol_catalog.clone().unwrap_or_default();
+        // Remove stale entries not present in `ro.subvols`.
+        cat.entries.retain(|k, _| ro.subvols.contains_key(k));
+        let mut max_id = cat
+            .entries
+            .values()
+            .map(|e| e.id)
+            .max()
+            .unwrap_or(SUBVOL_FIRST_ID.saturating_sub(1));
+        if cat.next_subvol_id <= max_id {
+            cat.next_subvol_id = max_id.saturating_add(1).max(SUBVOL_FIRST_ID);
+        }
+        if cat.next_subvol_id < SUBVOL_FIRST_ID {
+            cat.next_subvol_id = SUBVOL_FIRST_ID;
+        }
+        // Assign `"@"` first so it stably receives `SUBVOL_FIRST_ID` (256).
+        if ro.subvols.contains_key(DEFAULT_SUBVOL) && !cat.entries.contains_key(DEFAULT_SUBVOL) {
+            let id = if !cat.entries.values().any(|e| e.id == SUBVOL_FIRST_ID) {
+                SUBVOL_FIRST_ID
+            } else {
+                let id = cat.next_subvol_id;
+                cat.next_subvol_id = cat.next_subvol_id.saturating_add(1);
+                id
+            };
+            max_id = max_id.max(id);
+            if cat.next_subvol_id <= max_id {
+                cat.next_subvol_id = max_id.saturating_add(1);
+            }
+            cat.entries.insert(
+                DEFAULT_SUBVOL.to_string(),
+                SubvolCatalogEntry {
+                    id,
+                    parent_id: SUBVOL_TOP_LEVEL_ID,
+                    created_gen: 1,
+                    flags: 0,
+                    snapshot_of: None,
+                },
+            );
+        }
+        for name in ro.subvols.keys() {
+            if !cat.entries.contains_key(name) {
+                let id = cat.next_subvol_id.max(SUBVOL_FIRST_ID);
+                cat.next_subvol_id = id.saturating_add(1);
+                cat.entries.insert(
+                    name.clone(),
+                    SubvolCatalogEntry {
+                        id,
+                        parent_id: SUBVOL_TOP_LEVEL_ID,
+                        created_gen: ro.generation.max(1),
+                        flags: 0,
+                        snapshot_of: None,
+                    },
+                );
+            }
+        }
+        if cat.default_subvol_id == 0
+            || !cat
+                .entries
+                .values()
+                .any(|e| e.id == cat.default_subvol_id)
+        {
+            cat.default_subvol_id = cat
+                .entries
+                .get(DEFAULT_SUBVOL)
+                .map(|e| e.id)
+                .or_else(|| cat.entries.values().next().map(|e| e.id))
+                .unwrap_or(0);
+        }
+        cat
+    }
+
+    /// Resolve the persisted default subvolume `(name, id)` from a [`RootObject`].
+    pub fn resolve_default_subvol_from_root(ro: &RootObject) -> (String, u64) {
+        let cat = Self::normalized_subvol_catalog(ro);
+        if cat.default_subvol_id != 0
+            && let Some((name, entry)) = cat
+                .entries
+                .iter()
+                .find(|(_, e)| e.id == cat.default_subvol_id)
+        {
+            return (name.clone(), entry.id);
+        }
+        if let Some(entry) = cat.entries.get(DEFAULT_SUBVOL) {
+            return (DEFAULT_SUBVOL.to_string(), entry.id);
+        }
+        cat.entries
+            .into_iter()
+            .next()
+            .map(|(n, e)| (n, e.id))
+            .unwrap_or_else(|| (DEFAULT_SUBVOL.to_string(), SUBVOL_FIRST_ID))
+    }
+
+    /// Resolve a subvolume name by its numeric btrfs-compatible subvolume ID.
+    pub fn resolve_subvol_name_by_id(ro: &RootObject, id: u64) -> Option<String> {
+        if id == SUBVOL_TOP_LEVEL_ID {
+            return Some(DEFAULT_SUBVOL.to_string());
+        }
+        let cat = Self::normalized_subvol_catalog(ro);
+        cat.entries
+            .into_iter()
+            .find(|(_, e)| e.id == id)
+            .map(|(n, _)| n)
+    }
+
+    /// Returns `true` if `name` is marked read-only (`SUBVOL_FLAG_READ_ONLY`) in `ro`.
+    pub fn is_subvol_ro_in_root(ro: &RootObject, name: &str) -> bool {
+        ro.subvol_catalog
+            .as_ref()
+            .and_then(|c| c.entries.get(name))
+            .is_some_and(SubvolCatalogEntry::is_read_only)
+    }
+
+    /// Build rich `CowfsSubvolEntry` list directly from a [`RootObject`].
+    pub fn subvol_entries_from_root(ro: &RootObject) -> (Vec<CowfsSubvolEntry>, String, u64) {
+        let cat = Self::normalized_subvol_catalog(ro);
+        let (def_name, def_id) = Self::resolve_default_subvol_from_root(ro);
+        let entries = ro
+            .subvols
+            .iter()
+            .map(|(name, digest)| {
+                let meta = cat.entries.get(name);
+                let id = meta.map(|m| m.id).unwrap_or(SUBVOL_FIRST_ID);
+                CowfsSubvolEntry {
+                    name: name.clone(),
+                    root: digest_to_hex(digest),
+                    id,
+                    parent_id: meta.map(|m| m.parent_id).unwrap_or(SUBVOL_TOP_LEVEL_ID),
+                    generation: meta.map(|m| m.created_gen).unwrap_or(1),
+                    read_only: meta.is_some_and(SubvolCatalogEntry::is_read_only),
+                    snapshot_of: meta.and_then(|m| m.snapshot_of.clone()),
+                    is_default: id == def_id && name == &def_name,
+                }
+            })
+            .collect();
+        (entries, def_name, def_id)
+    }
+
     /// Returns `true` if `name` (e.g., `"@"`, `"@home"`) exists in this volume's `RootObject`.
     pub fn has_subvol(&self, name: &str) -> bool {
         self.state.borrow().root_obj.subvols.contains_key(name)
@@ -1642,9 +1876,30 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             .collect()
     }
 
+    /// Enumerate all subvolumes with btrfs-compatible IDs, generations, RO flags, snapshot
+    /// lineage, and default marker.
+    pub fn list_subvols_detailed(&self) -> (Vec<CowfsSubvolEntry>, String, u64) {
+        Self::subvol_entries_from_root(&self.state.borrow().root_obj)
+    }
+
+    /// Return the persisted default subvolume `(name, id)`.
+    pub fn default_subvol(&self) -> (String, u64) {
+        Self::resolve_default_subvol_from_root(&self.state.borrow().root_obj)
+    }
+
+    /// Resolve a subvolume name by numeric ID (`5` = top-level `@`, or `>= 256`).
+    pub fn resolve_subvol_id(&self, id: u64) -> Option<String> {
+        Self::resolve_subvol_name_by_id(&self.state.borrow().root_obj, id)
+    }
+
+    /// Returns `true` if `name` is marked read-only in this volume's subvolume catalog.
+    pub fn is_subvol_read_only(&self, name: &str) -> bool {
+        Self::is_subvol_ro_in_root(&self.state.borrow().root_obj, name)
+    }
+
     /// Delete subvolume `name` atomically from this open RW volume.
-    /// Strictly refuses deleting the default root subvolume (`"@"`), this mount's active subvolume,
-    /// or any subvolume with active open handles (`Errno::EBUSY`).
+    /// Strictly refuses deleting `"@"`, the active persisted default subvolume, this mount's
+    /// active subvolume, or any subvolume with active open handles (`Errno::EBUSY`).
     pub async fn delete_subvol(&self, name: &str) -> Result<()> {
         if name.is_empty() || name.contains(['/', '\0']) {
             return Err(Errno::EINVAL);
@@ -1666,6 +1921,10 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             if !st.root_obj.subvols.contains_key(name) {
                 return Err(Errno::ENOENT);
             }
+            let (def_name, _) = Self::resolve_default_subvol_from_root(&st.root_obj);
+            if name == def_name {
+                return Err(Errno::EBUSY);
+            }
             if st.opens.values().any(|o| o.subvol == name)
                 || st.active_subvol_views.get(name).copied().unwrap_or(0) > 0
             {
@@ -1677,40 +1936,235 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         self.check_rw()?;
 
         let _views = self.view_change.lock().await;
-        let (head_snap, mut next_root_obj, removed_root) = {
+        let (head_snap, mut next_root_obj, removed_root, shared_root, removed_had_lineage) = {
             let st = self.state.borrow();
             if st.opens.values().any(|o| o.subvol == name)
                 || st.active_subvol_views.get(name).copied().unwrap_or(0) > 0
             {
                 return Err(Errno::EBUSY);
             }
+            let (def_name, _) = Self::resolve_default_subvol_from_root(&st.root_obj);
+            if name == def_name {
+                return Err(Errno::EBUSY);
+            }
             let Some(&rem_root) = st.root_obj.subvols.get(name) else {
                 return Err(Errno::ENOENT);
             };
             let mut ro = st.root_obj.clone();
+            let mut cat = Self::normalized_subvol_catalog(&ro);
+            let removed_had_lineage = cat
+                .entries
+                .get(name)
+                .is_some_and(|e| e.snapshot_of.is_some())
+                || cat
+                    .entries
+                    .values()
+                    .any(|e| e.snapshot_of.as_deref() == Some(name));
             ro.subvols.remove(name);
+            cat.entries.remove(name);
+            let shared = ro.subvols.values().any(|&d| d == rem_root);
+            if ro.subvol_catalog.is_some() || (ro.features & ROOT_FEATURE_SUBVOL_CATALOG) != 0 {
+                ro.features |= ROOT_FEATURE_SUBVOL_CATALOG;
+                ro.subvol_catalog = Some(cat);
+            }
             ro.features |= ROOT_FEATURE_ACCOUNTING;
             ro.allocated_bytes = st.allocated_bytes;
             ro.inode_count = st.inode_count;
-            (st.head.clone(), ro, rem_root)
+            (st.head.clone(), ro, rem_root, shared, removed_had_lineage)
         };
 
-        let tree = self.cow_tree();
-        let (freed_bytes, freed_inodes) =
-            Self::scan_subvol_accounting(&tree, &removed_root).await?;
-        next_root_obj.allocated_bytes = next_root_obj
-            .allocated_bytes
-            .checked_sub(freed_bytes)
-            .ok_or(Errno::EIO)?;
-        next_root_obj.inode_count = next_root_obj
-            .inode_count
-            .checked_sub(freed_inodes)
-            .ok_or(Errno::EIO)?;
+        if removed_had_lineage {
+            // Snapshot deletion after divergence cannot blindly subtract the snapshot's entire
+            // tree because unchanged extents are still referenced by the source or sibling
+            // snapshots. Recompute exact deduplicated accounting across remaining subvolumes.
+            let tree = self.cow_tree();
+            let (total_bytes, total_inodes) =
+                Self::scan_remaining_subvols_accounting(&tree, &next_root_obj.subvols).await?;
+            next_root_obj.allocated_bytes = total_bytes;
+            next_root_obj.inode_count = total_inodes.max(1);
+        } else if !shared_root {
+            let tree = self.cow_tree();
+            let (freed_bytes, freed_inodes) =
+                Self::scan_subvol_accounting(&tree, &removed_root).await?;
+            next_root_obj.allocated_bytes = next_root_obj
+                .allocated_bytes
+                .saturating_sub(freed_bytes);
+            next_root_obj.inode_count = next_root_obj
+                .inode_count
+                .saturating_sub(freed_inodes)
+                .max(1);
+        }
         let _gc = self.head_store.acquire_gc_lock(false).await?;
         let mut generations = self.state.borrow().subvol_root_generations.clone();
         generations.remove(name);
         self.publish_tree_change(&head_snap, next_root_obj, vec![], generations)
             .await
+    }
+
+    /// Create an O(1) Copy-on-Write subvolume snapshot `dest` from existing subvolume `source`
+    /// inside this open RW volume (optionally read-only when `read_only == true`).
+    pub async fn snapshot_subvol(
+        &self,
+        source: &str,
+        dest: &str,
+        read_only: bool,
+    ) -> Result<CowfsSubvolEntry> {
+        if source.is_empty()
+            || source.contains(['/', '\0'])
+            || dest.is_empty()
+            || dest.contains(['/', '\0'])
+        {
+            return Err(Errno::EINVAL);
+        }
+        let _op = self.op_lock.lock().await;
+        if self.state.borrow().pending_view.is_some() {
+            self.commit_tx_group_with_lock_mode(true).await?;
+        }
+        self.check_rw()?;
+        {
+            let st = self.state.borrow();
+            if !st.root_obj.subvols.contains_key(source) {
+                return Err(Errno::ENOENT);
+            }
+            if st.root_obj.subvols.contains_key(dest) {
+                return Err(Errno::EEXIST);
+            }
+        }
+        self.commit_tx_group_with_lock_mode(true).await?;
+        let _commit = self.commit_lock.lock().await;
+        self.check_rw()?;
+
+        let (head_snap, next_root_obj, generations, entry) = {
+            let st = self.state.borrow();
+            let Some(&src_root) = st.root_obj.subvols.get(source) else {
+                return Err(Errno::ENOENT);
+            };
+            if st.root_obj.subvols.contains_key(dest) {
+                return Err(Errno::EEXIST);
+            }
+            let mut ro = st.root_obj.clone();
+            let mut cat = Self::normalized_subvol_catalog(&ro);
+            let parent_id = cat
+                .entries
+                .get(source)
+                .map(|e| e.id)
+                .unwrap_or(SUBVOL_TOP_LEVEL_ID);
+            let id = cat.next_subvol_id.max(SUBVOL_FIRST_ID);
+            cat.next_subvol_id = id.saturating_add(1);
+            let created_gen = ro.generation.saturating_add(1);
+            let flags = if read_only { SUBVOL_FLAG_READ_ONLY } else { 0 };
+            ro.subvols.insert(dest.to_string(), src_root);
+            cat.entries.insert(
+                dest.to_string(),
+                SubvolCatalogEntry {
+                    id,
+                    parent_id,
+                    created_gen,
+                    flags,
+                    snapshot_of: Some(source.to_string()),
+                },
+            );
+            ro.features |= ROOT_FEATURE_ACCOUNTING | ROOT_FEATURE_SUBVOL_CATALOG;
+            ro.allocated_bytes = st.allocated_bytes;
+            ro.inode_count = st.inode_count;
+            ro.subvol_catalog = Some(cat);
+
+            let mut generations = st.subvol_root_generations.clone();
+            let src_gen = generations.get(source).copied().unwrap_or(ro.generation);
+            generations.insert(dest.to_string(), src_gen);
+
+            let entry = CowfsSubvolEntry {
+                name: dest.to_string(),
+                root: digest_to_hex(&src_root),
+                id,
+                parent_id,
+                generation: created_gen,
+                read_only,
+                snapshot_of: Some(source.to_string()),
+                is_default: false,
+            };
+            (st.head.clone(), ro, generations, entry)
+        };
+
+        let _gc = self.head_store.acquire_gc_lock(false).await?;
+        self.publish_tree_change(&head_snap, next_root_obj, vec![], generations)
+            .await?;
+        Ok(entry)
+    }
+
+    /// Persist the default subvolume (by `name` and/or numeric `id`) into `RootObject`.
+    /// Passing `id = Some(5)` (`SUBVOL_TOP_LEVEL_ID`) resets the default back to `"@"`.
+    pub async fn set_default_subvol(
+        &self,
+        name: Option<&str>,
+        id: Option<u64>,
+    ) -> Result<(String, u64)> {
+        if name.is_none() && id.is_none() {
+            return Err(Errno::EINVAL);
+        }
+        let _op = self.op_lock.lock().await;
+        if self.state.borrow().pending_view.is_some() {
+            self.commit_tx_group_with_lock_mode(true).await?;
+        }
+        self.check_rw()?;
+        self.commit_tx_group_with_lock_mode(true).await?;
+        let _commit = self.commit_lock.lock().await;
+        self.check_rw()?;
+
+        let (head_snap, next_root_obj, generations, target_name, target_id) = {
+            let st = self.state.borrow();
+            let mut ro = st.root_obj.clone();
+            let mut cat = Self::normalized_subvol_catalog(&ro);
+            let (resolved_name, resolved_id) = match (name, id) {
+                (Some(n), Some(i)) => {
+                    let want_name = if i == SUBVOL_TOP_LEVEL_ID {
+                        DEFAULT_SUBVOL
+                    } else {
+                        n
+                    };
+                    let entry = cat.entries.get(want_name).ok_or(Errno::ENOENT)?;
+                    if i != SUBVOL_TOP_LEVEL_ID && entry.id != i {
+                        return Err(Errno::EINVAL);
+                    }
+                    (want_name.to_string(), entry.id)
+                }
+                (Some(n), None) => {
+                    let entry = cat.entries.get(n).ok_or(Errno::ENOENT)?;
+                    (n.to_string(), entry.id)
+                }
+                (None, Some(i)) => {
+                    if i == SUBVOL_TOP_LEVEL_ID {
+                        let entry = cat.entries.get(DEFAULT_SUBVOL).ok_or(Errno::ENOENT)?;
+                        (DEFAULT_SUBVOL.to_string(), entry.id)
+                    } else {
+                        let (n, entry) = cat
+                            .entries
+                            .iter()
+                            .find(|(_, e)| e.id == i)
+                            .ok_or(Errno::ENOENT)?;
+                        (n.clone(), entry.id)
+                    }
+                }
+                (None, None) => return Err(Errno::EINVAL),
+            };
+            cat.default_subvol_id = resolved_id;
+            ro.features |= ROOT_FEATURE_ACCOUNTING | ROOT_FEATURE_SUBVOL_CATALOG;
+            ro.allocated_bytes = st.allocated_bytes;
+            ro.inode_count = st.inode_count;
+            ro.subvol_catalog = Some(cat);
+            (
+                st.head.clone(),
+                ro,
+                st.subvol_root_generations.clone(),
+                resolved_name,
+                resolved_id,
+            )
+        };
+
+        let _gc = self.head_store.acquire_gc_lock(false).await?;
+        self.publish_tree_change(&head_snap, next_root_obj, vec![], generations)
+            .await?;
+        Ok((target_name, target_id))
     }
 
     /// Caller owns the operation lock, commit lock and a shared GC guard.
@@ -2426,6 +2880,23 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         };
 
         next_root_obj.subvols.insert(name.to_string(), leaf_digest);
+        let mut cat = Self::normalized_subvol_catalog(&next_root_obj);
+        if !cat.entries.contains_key(name) {
+            let id = cat.next_subvol_id.max(SUBVOL_FIRST_ID);
+            cat.next_subvol_id = id.saturating_add(1);
+            cat.entries.insert(
+                name.to_string(),
+                SubvolCatalogEntry {
+                    id,
+                    parent_id: SUBVOL_TOP_LEVEL_ID,
+                    created_gen: next_root_obj.generation.saturating_add(1),
+                    flags: 0,
+                    snapshot_of: None,
+                },
+            );
+        }
+        next_root_obj.features |= ROOT_FEATURE_SUBVOL_CATALOG;
+        next_root_obj.subvol_catalog = Some(cat);
         let mut generations = self.state.borrow().subvol_root_generations.clone();
         generations.insert(name.to_owned(), root_gen);
         let _gc = self.head_store.acquire_gc_lock(false).await?;
@@ -4165,6 +4636,14 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         self.head_store.check_writer_deadline()
     }
 
+    fn check_subvol_rw(&self, subvol: &str) -> Result<()> {
+        self.check_rw()?;
+        if self.is_subvol_read_only(subvol) {
+            return Err(Errno::EROFS);
+        }
+        Ok(())
+    }
+
     fn should_update_atime(item: &InodeItem, is_dir: bool, now: Timespec) -> bool {
         let atime = (item.atime.sec, item.atime.nsec);
         let mtime = (item.mtime.sec, item.mtime.nsec);
@@ -5348,7 +5827,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             return Ok(access);
         }
         if access.writes() || options.is_truncate() {
-            self.check_rw()?;
+            self.check_subvol_rw(subvol)?;
         }
         let mut mask = access.mask();
         if options.is_truncate() {
@@ -5537,7 +6016,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> BoxFuture<'a, Metadata> {
         Box::pin(async move {
             let _op = self.op_lock.lock().await;
-            self.check_rw()?;
+            self.check_subvol_rw(ctx.subvol)?;
             let (ino, mut item) = self.check_handle(ctx, handle).await?;
             if *attr == SetAttr::default() {
                 return Ok(item.to_metadata());
@@ -5734,7 +6213,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> BoxFuture<'a, (Entry, OpenRef)> {
         Box::pin(async move {
             let _op = self.op_lock.lock().await;
-            self.check_rw()?;
+            self.check_subvol_rw(ctx.subvol)?;
             let access = options.access()?;
             if matches!(access, Access::Exec | Access::Path) {
                 return Err(Errno::EINVAL);
@@ -5796,7 +6275,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> BoxFuture<'a, Entry> {
         Box::pin(async move {
             let _op = self.op_lock.lock().await;
-            self.check_rw()?;
+            self.check_subvol_rw(ctx.subvol)?;
             let (dir_ino, mut dir_item) = self.check_handle(ctx, dir).await?;
             check_component(name)?;
             let parent_perm = self
@@ -5830,7 +6309,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> BoxFuture<'a, Entry> {
         Box::pin(async move {
             let _op = self.op_lock.lock().await;
-            self.check_rw()?;
+            self.check_subvol_rw(ctx.subvol)?;
             if !rdev.is_empty() && cred.identity.id != 0 {
                 return Err(Errno::EPERM);
             }
@@ -5868,7 +6347,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> BoxFuture<'a, Entry> {
         Box::pin(async move {
             let _op = self.op_lock.lock().await;
-            self.check_rw()?;
+            self.check_subvol_rw(ctx.subvol)?;
             let (dir_ino, mut dir_item) = self.check_handle(ctx, dir).await?;
             check_component(name)?;
             let parent_perm = self
@@ -5907,7 +6386,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> BoxFuture<'a, Entry> {
         Box::pin(async move {
             let _op = self.op_lock.lock().await;
-            self.check_rw()?;
+            self.check_subvol_rw(ctx.subvol)?;
             inode::check_link_target(target)?;
             let (dir_ino, mut dir_item) = self.check_handle(ctx, dir).await?;
             check_component(name)?;
@@ -5940,7 +6419,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> BoxFuture<'a, Entry> {
         Box::pin(async move {
             let _op = self.op_lock.lock().await;
-            self.check_rw()?;
+            self.check_subvol_rw(ctx.subvol)?;
             let (target_ino, mut target_item) = self.check_handle(ctx, target).await?;
             let (dir_ino, mut dir_item) = self.check_handle(ctx, dir).await?;
             check_component(name)?;
@@ -6050,7 +6529,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let _op = self.op_lock.lock().await;
-            self.check_rw()?;
+            self.check_subvol_rw(ctx.subvol)?;
             let who = &cred.identity;
             let (from_dir_ino, mut from_dir_item) = self.check_handle(ctx, from_dir).await?;
             let (to_dir_ino, mut to_dir_item) = self.check_handle(ctx, to_dir).await?;
@@ -6261,7 +6740,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let _op = self.op_lock.lock().await;
-            self.check_rw()?;
+            self.check_subvol_rw(ctx.subvol)?;
             let space = xattr::space(name)?;
             let (ino, mut item) = self.check_handle(ctx, handle).await?;
             let mut perm = self.load_perm_node(ctx.subvol, ino, &item).await?;
@@ -6333,7 +6812,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let _op = self.op_lock.lock().await;
-            self.check_rw()?;
+            self.check_subvol_rw(ctx.subvol)?;
             let space = xattr::space(name)?;
             let (ino, mut item) = self.check_handle(ctx, handle).await?;
             let mut perm = self.load_perm_node(ctx.subvol, ino, &item).await?;
@@ -6482,7 +6961,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> BoxFuture<'a, Written> {
         Box::pin(async move {
             let _op = self.op_lock.lock().await;
-            self.check_rw()?;
+            self.check_subvol_rw(ctx.subvol)?;
             let (ino, generation, access, writer) = self.open_record_clone(ctx, open)?;
             if !access.writes() {
                 return Err(Errno::EBADF);
@@ -6558,7 +7037,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             if access == Access::Path {
                 return Err(Errno::EBADF);
             }
-            self.check_rw()?;
+            self.check_subvol_rw(ctx.subvol)?;
             let mut item = self
                 .load_inode(ctx.subvol, ino)
                 .await?
@@ -6721,7 +7200,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             return Err(Errno::EXDEV);
         }
         let _op = self.op_lock.lock().await;
-        self.check_rw()?;
+        self.check_subvol_rw(ctx.subvol)?;
         let (ino, generation, access, writer) = self.open_record_clone(ctx, open)?;
         if !access.writes() {
             return Err(Errno::EBADF);
@@ -6954,7 +7433,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 return Err(Errno::EXDEV);
             }
             let _op = self.op_lock.lock().await;
-            self.check_rw()?;
+            self.check_subvol_rw(ctx.subvol)?;
             let (src_ino, src_gen, src_acc, _) = self.open_record_clone(ctx, src_open)?;
             let (dst_ino, dst_gen, dst_acc, writer) = self.open_record_clone(ctx, dst_open)?;
             if !src_acc.reads() || !dst_acc.writes() {
@@ -7387,7 +7866,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         expected: Option<NodeId>,
     ) -> Result<()> {
         let _op = self.op_lock.lock().await;
-        self.check_rw()?;
+        self.check_subvol_rw(ctx.subvol)?;
         let (dir_ino, mut dir_item) = self.check_handle(ctx, dir).await?;
         check_component(name)?;
         let dir_perm = self
@@ -9983,5 +10462,182 @@ mod tests {
         .unwrap();
         assert_eq!(block_on(rw_fs.repart_uuid()), Err(Errno::EIO));
         block_on(rw_fs.close_clean()).unwrap();
+    }
+
+    #[test]
+    fn btrfs_subvol_catalog_snapshots_ro_default_and_reopen() {
+        use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
+        use cowtree::{SUBVOL_FIRST_ID, SUBVOL_TOP_LEVEL_ID};
+
+        let hs = Rc::new(MemoryHeadStore::new());
+        let ps = Rc::new(MemoryPackStore::new());
+        let vol = VolumeId("vol-btrfs-subvol".into());
+        let now = Timespec { sec: 1_700_000_000, nsec: 0 };
+        block_on(CowFs::format_volume(&*hs, &*ps, vol.clone(), 0, 0, 0o755, now)).unwrap();
+
+        let fs = Rc::new(
+            block_on(CowFs::open(
+                hs.clone(),
+                ps.clone(),
+                vol.clone(),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::local_browser(Rc::new(move || now)),
+            ))
+            .unwrap(),
+        );
+
+        // Initial default is `@` (id 256; `subvolid=5` maps to top-level `@`).
+        assert_eq!(fs.default_subvol(), ("@".to_string(), SUBVOL_FIRST_ID));
+
+        // Create @home and @var; verify monotonic subvolume IDs.
+        block_on(fs.create_subvol("@home", 0o755)).unwrap();
+        block_on(fs.create_subvol("@var", 0o755)).unwrap();
+        let (initial_entries, _, _) = fs.list_subvols_detailed();
+        let home_id = initial_entries.iter().find(|e| e.name == "@home").unwrap().id;
+        let var_id = initial_entries.iter().find(|e| e.name == "@var").unwrap().id;
+        assert_eq!(home_id, SUBVOL_FIRST_ID + 1);
+        assert_eq!(var_id, SUBVOL_FIRST_ID + 2);
+        assert_eq!(fs.resolve_subvol_id(home_id).as_deref(), Some("@home"));
+        assert_eq!(fs.resolve_subvol_id(SUBVOL_TOP_LEVEL_ID).as_deref(), Some("@"));
+
+        // Write a file inside `@` before taking a read-only snapshot.
+        let cred = Cred::root();
+        let mut wopts = OpenOptions::new();
+        wopts.write(true).read(true).create(true);
+        let mut ropts = OpenOptions::new();
+        ropts.read(true);
+        let mut rwopts = OpenOptions::new();
+        rwopts.read(true).write(true);
+
+        let root_h = fs.root();
+        let (_, fh) = block_on(fs.create(&cred, &root_h, "marker.txt", 0o644, &wopts)).unwrap();
+        block_on(fs.write_at(&fh, b"hello-v1", WriteAt::Offset(0))).unwrap();
+
+        // Take a read-only snapshot `@snap-ro` and a writable snapshot `@snap-rw`.
+        let ro_entry = block_on(fs.snapshot_subvol("@", "@snap-ro", true)).unwrap();
+        assert!(ro_entry.read_only);
+        assert_eq!(ro_entry.snapshot_of.as_deref(), Some("@"));
+        assert_eq!(ro_entry.id, SUBVOL_FIRST_ID + 3);
+
+        let rw_entry = block_on(fs.snapshot_subvol("@", "@snap-rw", false)).unwrap();
+        assert!(!rw_entry.read_only);
+        assert_eq!(rw_entry.snapshot_of.as_deref(), Some("@"));
+        assert_eq!(rw_entry.id, SUBVOL_FIRST_ID + 4);
+
+        // Mutate `@` after snapshot — snapshots must stay isolated on v1.
+        block_on(fs.write_at(&fh, b"hello-v2", WriteAt::Offset(0))).unwrap();
+        block_on(fs.release(&fh)).unwrap();
+
+        let ro_view = fs.open_subvol_view("@snap-ro").unwrap();
+        let ro_file = block_on(ro_view.lookup(&cred, &ro_view.root(), "marker.txt")).unwrap();
+        let ro_open = block_on(ro_view.open(&cred, &ro_file.handle, &ropts)).unwrap();
+        let mut buf = [0u8; 8];
+        let n = block_on(ro_view.read_at(&ro_open, &mut buf, 0)).unwrap();
+        assert_eq!(&buf[..n], b"hello-v1");
+        block_on(ro_view.release(&ro_open)).unwrap();
+
+        // Opening for write or mutating a read-only snapshot view MUST fail with EROFS.
+        assert_eq!(
+            block_on(ro_view.open(&cred, &ro_file.handle, &rwopts)),
+            Err(Errno::EROFS)
+        );
+        assert_eq!(
+            block_on(ro_view.mkdir(&cred, &ro_view.root(), "blocked", 0o755)),
+            Err(Errno::EROFS)
+        );
+        drop(ro_view);
+
+        // Writable snapshot view accepts writes without affecting `@` or `@snap-ro`.
+        let rw_view = fs.open_subvol_view("@snap-rw").unwrap();
+        let rw_file = block_on(rw_view.lookup(&cred, &rw_view.root(), "marker.txt")).unwrap();
+        let rw_open = block_on(rw_view.open(&cred, &rw_file.handle, &rwopts)).unwrap();
+        block_on(rw_view.write_at(&rw_open, b"hello-rw", WriteAt::Offset(0))).unwrap();
+        block_on(rw_view.release(&rw_open)).unwrap();
+        drop(rw_view);
+
+        // Set default subvolume to `@home` and persist.
+        block_on(fs.set_default_subvol(Some("@home"), None)).unwrap();
+        assert_eq!(fs.default_subvol(), ("@home".to_string(), home_id));
+
+        // Cannot delete `@` or the active default `@home`.
+        assert_eq!(block_on(fs.delete_subvol("@")), Err(Errno::EBUSY));
+        assert_eq!(block_on(fs.delete_subvol("@home")), Err(Errno::EBUSY));
+
+        // Write a file inside `@home` so we can verify default open sees it.
+        let home_view = fs.open_subvol_view("@home").unwrap();
+        let (_, hf) =
+            block_on(home_view.create(&cred, &home_view.root(), "home.txt", 0o644, &wopts))
+                .unwrap();
+        block_on(home_view.write_at(&hf, b"in-home", WriteAt::Offset(0))).unwrap();
+        block_on(home_view.release(&hf)).unwrap();
+        drop(home_view);
+
+        // Delete `@snap-ro` cleanly even though its root digest may be shared.
+        block_on(fs.delete_subvol("@snap-ro")).unwrap();
+        assert!(!fs.has_subvol("@snap-ro"));
+
+        block_on(fs.close_clean()).unwrap();
+
+        // Reopen WITHOUT explicit subvol= -> must automatically open persisted default (`@home`).
+        let reopened_default = block_on(CowFs::open(
+            hs.clone(),
+            ps.clone(),
+            vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_browser(Rc::new(move || now)),
+        ))
+        .unwrap();
+        assert_eq!(reopened_default.subvol(), "@home");
+        assert_eq!(reopened_default.default_subvol(), ("@home".to_string(), home_id));
+        let h_lookup =
+            block_on(reopened_default.lookup(&cred, &reopened_default.root(), "home.txt")).unwrap();
+        let h_open = block_on(reopened_default.open(&cred, &h_lookup.handle, &ropts)).unwrap();
+        let mut hbuf = [0u8; 7];
+        let hn = block_on(reopened_default.read_at(&h_open, &mut hbuf, 0)).unwrap();
+        assert_eq!(&hbuf[..hn], b"in-home");
+        block_on(reopened_default.release(&h_open)).unwrap();
+        let (entries, def_name, def_id) = reopened_default.list_subvols_detailed();
+        assert_eq!((def_name.as_str(), def_id), ("@home", home_id));
+        assert!(entries.iter().any(|e| e.name == "@home" && e.is_default && e.id == home_id));
+        assert!(entries.iter().any(|e| e.name == "@var" && e.id == var_id));
+        assert!(entries.iter().any(|e| e.name == "@snap-rw" && e.snapshot_of.as_deref() == Some("@")));
+        block_on(reopened_default.close_clean()).unwrap();
+
+        // Reopen with explicit `subvolid=5` -> must open top-level `@` despite `@home` being default.
+        let reopened_top = block_on(CowFs::open(
+            hs.clone(),
+            ps.clone(),
+            vol.clone(),
+            CowFsOpenMode::ReadOnly,
+            CowFsConfig::local_browser(Rc::new(move || now)).with_subvolid(SUBVOL_TOP_LEVEL_ID),
+        ))
+        .unwrap();
+        assert_eq!(reopened_top.subvol(), "@");
+        let top_file =
+            block_on(reopened_top.lookup(&cred, &reopened_top.root(), "marker.txt")).unwrap();
+        let top_open = block_on(reopened_top.open(&cred, &top_file.handle, &ropts)).unwrap();
+        let mut tbuf = [0u8; 8];
+        let tn = block_on(reopened_top.read_at(&top_open, &mut tbuf, 0)).unwrap();
+        assert_eq!(&tbuf[..tn], b"hello-v2");
+        block_on(reopened_top.release(&top_open)).unwrap();
+        drop(reopened_top);
+
+        // Reopen with explicit `subvolid=<snap-rw id>` -> must open `@snap-rw`.
+        let reopened_by_id = block_on(CowFs::open(
+            hs,
+            ps,
+            vol,
+            CowFsOpenMode::ReadOnly,
+            CowFsConfig::local_browser(Rc::new(move || now)).with_subvolid(rw_entry.id),
+        ))
+        .unwrap();
+        assert_eq!(reopened_by_id.subvol(), "@snap-rw");
+        let s_file =
+            block_on(reopened_by_id.lookup(&cred, &reopened_by_id.root(), "marker.txt")).unwrap();
+        let s_open = block_on(reopened_by_id.open(&cred, &s_file.handle, &ropts)).unwrap();
+        let mut sbuf = [0u8; 8];
+        let sn = block_on(reopened_by_id.read_at(&s_open, &mut sbuf, 0)).unwrap();
+        assert_eq!(&sbuf[..sn], b"hello-rw");
+        block_on(reopened_by_id.release(&s_open)).unwrap();
     }
 }

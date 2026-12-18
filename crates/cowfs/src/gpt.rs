@@ -95,6 +95,15 @@ pub const GPT_TYPE_SWAP: GptGuid = GptGuid([
 pub const GPT_TYPE_LINUX_GENERIC: GptGuid = GptGuid([
     0x0f, 0xc6, 0x3d, 0xaf, 0x84, 0x83, 0x47, 0x72, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4,
 ]);
+/// Linux LUKS Partition: `ca7d7ccb-63ed-4c53-861c-1742536059cc`.
+pub const GPT_TYPE_LUKS: GptGuid = GptGuid([
+    0xca, 0x7d, 0x7c, 0xcb, 0x63, 0xed, 0x4c, 0x53, 0x86, 0x1c, 0x17, 0x42, 0x53, 0x60, 0x59, 0xcc,
+]);
+/// OS CowFS Boot/ESP Partition (`os-esp-boot-v1`, distinct from standard FAT32 UEFI ESP):
+/// `2f58e2a4-8c3b-4d7f-a9c1-6e8b3a5f2d10`.
+pub const GPT_TYPE_OS_ESP: GptGuid = GptGuid([
+    0x2f, 0x58, 0xe2, 0xa4, 0x8c, 0x3b, 0x4d, 0x7f, 0xa9, 0xc1, 0x6e, 0x8b, 0x3a, 0x5f, 0x2d, 0x10,
+]);
 
 /// Compute IEEE 802.3 CRC-32 (used by UEFI GPT headers and partition arrays).
 pub fn crc32_ieee(data: &[u8]) -> u32 {
@@ -212,10 +221,11 @@ impl GptGuid {
         )
     }
 
-    /// Map a Discoverable Partitions Specification (DPS) short name to its Type GUID.
+    /// Map a Discoverable Partitions Specification (DPS) or Arch fdisk short name to its Type GUID.
     pub fn for_dps_name(name: &str) -> Option<Self> {
-        match name {
-            "esp" => Some(GPT_TYPE_ESP),
+        match name.to_ascii_lowercase().as_str() {
+            "esp" | "efi" | "uefi" => Some(GPT_TYPE_ESP),
+            "os-esp" | "cowfs-esp" => Some(GPT_TYPE_OS_ESP),
             "root" | "root-x86-64" => Some(GPT_TYPE_ROOT),
             "root-arm64" => Some(GPT_TYPE_ROOT_ARM64),
             "usr" | "usr-x86-64" => Some(GPT_TYPE_USR),
@@ -223,7 +233,8 @@ impl GptGuid {
             "var" => Some(GPT_TYPE_VAR),
             "home" => Some(GPT_TYPE_HOME),
             "swap" => Some(GPT_TYPE_SWAP),
-            "linux-generic" => Some(GPT_TYPE_LINUX_GENERIC),
+            "linux" | "linux-generic" | "filesystem" => Some(GPT_TYPE_LINUX_GENERIC),
+            "luks" | "crypto_luks" | "crypt" => Some(GPT_TYPE_LUKS),
             _ => None,
         }
     }
@@ -232,6 +243,7 @@ impl GptGuid {
     pub const fn dps_name(&self) -> Option<&'static str> {
         match self.0 {
             x if bytes_eq16(x, GPT_TYPE_ESP.0) => Some("esp"),
+            x if bytes_eq16(x, GPT_TYPE_OS_ESP.0) => Some("os-esp"),
             x if bytes_eq16(x, GPT_TYPE_ROOT.0) || bytes_eq16(x, GPT_TYPE_ROOT_ARM64.0) => {
                 Some("root")
             }
@@ -242,7 +254,26 @@ impl GptGuid {
             x if bytes_eq16(x, GPT_TYPE_HOME.0) => Some("home"),
             x if bytes_eq16(x, GPT_TYPE_SWAP.0) => Some("swap"),
             x if bytes_eq16(x, GPT_TYPE_LINUX_GENERIC.0) => Some("linux-generic"),
+            x if bytes_eq16(x, GPT_TYPE_LUKS.0) => Some("luks"),
             _ => None,
+        }
+    }
+
+    /// Human-readable partition type name matching Linux `fdisk`/`cfdisk` tables.
+    pub const fn display_type_name(&self) -> &'static str {
+        match self.0 {
+            x if bytes_eq16(x, GPT_TYPE_ESP.0) => "EFI System",
+            x if bytes_eq16(x, GPT_TYPE_OS_ESP.0) => "OS CowFS ESP",
+            x if bytes_eq16(x, GPT_TYPE_ROOT.0) => "Linux root (x86-64)",
+            x if bytes_eq16(x, GPT_TYPE_ROOT_ARM64.0) => "Linux root (ARM-64)",
+            x if bytes_eq16(x, GPT_TYPE_USR.0) => "Linux /usr (x86-64)",
+            x if bytes_eq16(x, GPT_TYPE_USR_ARM64.0) => "Linux /usr (ARM-64)",
+            x if bytes_eq16(x, GPT_TYPE_VAR.0) => "Linux /var",
+            x if bytes_eq16(x, GPT_TYPE_HOME.0) => "Linux home",
+            x if bytes_eq16(x, GPT_TYPE_SWAP.0) => "Linux swap",
+            x if bytes_eq16(x, GPT_TYPE_LINUX_GENERIC.0) => "Linux filesystem",
+            x if bytes_eq16(x, GPT_TYPE_LUKS.0) => "Linux LUKS",
+            _ => "Unknown",
         }
     }
 
@@ -425,17 +456,34 @@ pub struct GptPlanEntry {
 }
 
 #[derive(Clone, Debug)]
-struct RawGptHeader {
-    header_size: u32,
-    my_lba: u64,
-    alternate_lba: u64,
-    first_usable_lba: u64,
-    last_usable_lba: u64,
-    disk_guid: GptGuid,
-    partition_entry_lba: u64,
-    num_entries: u32,
-    entry_size: u32,
-    array_crc32: u32,
+pub(crate) struct RawGptHeader {
+    pub(crate) header_size: u32,
+    pub(crate) my_lba: u64,
+    pub(crate) alternate_lba: u64,
+    pub(crate) first_usable_lba: u64,
+    pub(crate) last_usable_lba: u64,
+    pub(crate) disk_guid: GptGuid,
+    pub(crate) partition_entry_lba: u64,
+    pub(crate) num_entries: u32,
+    pub(crate) entry_size: u32,
+    pub(crate) array_crc32: u32,
+}
+
+/// Diagnostic outcome when inspecting Primary and Backup GPT headers on a disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GptDiagnostic {
+    /// Both Primary and Backup GPT headers and arrays are valid and match.
+    Clean(GptDisk),
+    /// Disk has no GPT header (empty/uninitialized).
+    NoGpt,
+    /// Primary GPT is corrupt while Backup GPT is valid (requires explicit recovery).
+    PrimaryCorruptBackupValid(GptDisk),
+    /// Backup GPT is corrupt while Primary GPT is valid (requires explicit recovery).
+    BackupCorruptPrimaryValid(GptDisk),
+    /// Both Primary and Backup GPTs have valid CRCs but disagree (fail closed; require explicit repair).
+    Contradictory { primary: GptDisk, backup: GptDisk },
+    /// Disk metadata is unreadable or malformed.
+    Corrupt(String),
 }
 
 /// Pure-Rust UEFI GPT partition table representation supporting creation, verified parsing,
@@ -634,9 +682,25 @@ impl GptDisk {
         Ok(disk)
     }
 
-    /// Write Protective MBR (LBA 0), Primary GPT Header (LBA 1) + Array (LBAs 2..=33), and Backup
-    /// Array + Backup Header at `total_lbas - 1` (relocating Backup GPT if the disk grew).
+    /// Crash-safe GPT commit:
+    /// 1. Write Protective MBR (LBA 0)
+    /// 2. Write **Backup** Partition Entry Array + **Backup** GPT Header -> durability barrier
+    /// 3. Write **Primary** Partition Entry Array (LBAs 2..=33) + **Primary** GPT Header (LBA 1) -> durability barrier
+    /// 4. Clear stale relocated backup header if the disk grew -> durability barrier
+    ///
+    /// A power loss during step 2 leaves the prior Primary GPT intact; a power loss during step 3
+    /// leaves the already-synced Backup GPT intact for explicit recovery.
     pub fn write_to<W: Write + Seek>(&self, writer: &mut W) -> Result<()> {
+        self.write_to_durable(writer, |w| w.flush())
+    }
+
+    /// Crash-safe GPT commit with an explicit durability barrier (e.g., `File::sync_all`)
+    /// invoked between the Backup GPT commit and the Primary GPT commit.
+    pub fn write_to_durable<W: Write + Seek>(
+        &self,
+        writer: &mut W,
+        mut sync_barrier: impl FnMut(&mut W) -> std::io::Result<()>,
+    ) -> Result<()> {
         self.validate()?;
 
         let last_lba = self.total_lbas - 1;
@@ -650,20 +714,7 @@ impl GptDisk {
         let array = self.encode_partition_array()?;
         let array_crc = crc32_ieee(&array);
 
-        // 3. Primary Header (LBA 1) + Primary Array (LBAs 2..=33).
-        let primary_hdr = encode_gpt_header(
-            1,
-            last_lba,
-            self.first_usable_lba,
-            self.last_usable_lba,
-            self.disk_guid,
-            2,
-            array_crc,
-        );
-        write_lba_exact(writer, 1, &primary_hdr)?;
-        write_exact_at(writer, 2 * GPT_SECTOR_SIZE, &array)?;
-
-        // 4. Backup Array + Backup Header at end of disk.
+        // 3. Backup Array + Backup Header at end of disk, followed by a real durability barrier.
         write_exact_at(writer, backup_array_lba * GPT_SECTOR_SIZE, &array)?;
         let backup_hdr = encode_gpt_header(
             last_lba,
@@ -675,6 +726,23 @@ impl GptDisk {
             array_crc,
         );
         write_lba_exact(writer, last_lba, &backup_hdr)?;
+        writer.flush().map_err(|_| Errno::EIO)?;
+        sync_barrier(writer).map_err(|_| Errno::EIO)?;
+
+        // 4. Primary Array (LBAs 2..=33) + Primary Header (LBA 1), followed by durability barrier.
+        write_exact_at(writer, 2 * GPT_SECTOR_SIZE, &array)?;
+        let primary_hdr = encode_gpt_header(
+            1,
+            last_lba,
+            self.first_usable_lba,
+            self.last_usable_lba,
+            self.disk_guid,
+            2,
+            array_crc,
+        );
+        write_lba_exact(writer, 1, &primary_hdr)?;
+        writer.flush().map_err(|_| Errno::EIO)?;
+        sync_barrier(writer).map_err(|_| Errno::EIO)?;
 
         // 5. If Backup GPT was relocated after disk growth, clear the stale old backup header
         //    sector ONLY if no active partition now spans that LBA.
@@ -688,10 +756,127 @@ impl GptDisk {
         {
             let zero_sector = [0u8; GPT_SECTOR_SIZE as usize];
             write_lba_exact(writer, old_lba, &zero_sector)?;
+            writer.flush().map_err(|_| Errno::EIO)?;
+            sync_barrier(writer).map_err(|_| Errno::EIO)?;
         }
 
-        writer.flush().map_err(|_| Errno::EIO)?;
         Ok(())
+    }
+
+    /// Inspect both Primary and Backup GPT copies independently without mutating the disk,
+    /// distinguishing clean, absent, single-copy-corrupt, and contradictory tables.
+    pub fn diagnose<R: Read + Seek>(reader: &mut R) -> GptDiagnostic {
+        let Ok(disk_bytes) = reader.seek(SeekFrom::End(0)) else {
+            return GptDiagnostic::Corrupt("failed to seek disk end".into());
+        };
+        if !disk_bytes.is_multiple_of(GPT_SECTOR_SIZE) {
+            return GptDiagnostic::Corrupt("disk size is not a multiple of 512 bytes".into());
+        }
+        let disk_lbas = disk_bytes / GPT_SECTOR_SIZE;
+        if disk_lbas < GPT_MIN_DISK_LBAS {
+            return GptDiagnostic::NoGpt;
+        }
+        let disk_last_lba = disk_lbas - 1;
+        let mut mbr = [0u8; GPT_SECTOR_SIZE as usize];
+        if read_lba_exact(reader, 0, &mut mbr).is_err() {
+            return GptDiagnostic::Corrupt("failed to read LBA 0".into());
+        }
+        let mut primary_sec = [0u8; GPT_SECTOR_SIZE as usize];
+        let mut backup_sec = [0u8; GPT_SECTOR_SIZE as usize];
+        if read_lba_exact(reader, 1, &mut primary_sec).is_err()
+            || read_lba_exact(reader, disk_last_lba, &mut backup_sec).is_err()
+        {
+            return GptDiagnostic::Corrupt("failed to read GPT header sectors".into());
+        }
+        if primary_sec[0..8] != GPT_SIGNATURE && backup_sec[0..8] != GPT_SIGNATURE {
+            return GptDiagnostic::NoGpt;
+        }
+        if let Ok(clean) = Self::open(reader) {
+            return GptDiagnostic::Clean(clean);
+        }
+
+        let decode_side = |hdr_sec: &[u8; GPT_SECTOR_SIZE as usize], expected_my_lba: u64, reader: &mut R| -> Option<GptDisk> {
+            let hdr = decode_gpt_header(hdr_sec).ok()?;
+            // Strict upper bounds before allocating `num_entries * entry_size` to prevent DoS/OOM.
+            const MAX_DIAGNOSE_ENTRY_SIZE: u32 = 512;
+            const MAX_DIAGNOSE_ARRAY_BYTES: u64 = 128 * 1024;
+            if hdr.my_lba != expected_my_lba
+                || hdr.disk_guid.is_zero()
+                || hdr.num_entries == 0
+                || hdr.num_entries > GPT_ENTRY_COUNT
+                || hdr.entry_size < GPT_ENTRY_SIZE
+                || hdr.entry_size > MAX_DIAGNOSE_ENTRY_SIZE
+                || !hdr.entry_size.is_multiple_of(8)
+            {
+                return None;
+            }
+            let array_bytes = u64::from(hdr.num_entries).checked_mul(u64::from(hdr.entry_size))?;
+            if array_bytes > MAX_DIAGNOSE_ARRAY_BYTES {
+                return None;
+            }
+            let array_offset = hdr.partition_entry_lba.checked_mul(GPT_SECTOR_SIZE)?;
+            let array_end = array_offset.checked_add(array_bytes)?;
+            if hdr.partition_entry_lba < 2 || array_end > disk_bytes {
+                return None;
+            }
+            let array_len = usize::try_from(array_bytes).ok()?;
+            let mut arr = vec![0u8; array_len];
+            read_exact_at(reader, array_offset, &mut arr).ok()?;
+            if crc32_ieee(&arr) != hdr.array_crc32 {
+                return None;
+            }
+            let partitions = decode_partition_entries(&hdr, &arr).ok()?;
+            let disk = GptDisk {
+                disk_guid: hdr.disk_guid,
+                total_lbas: disk_lbas,
+                first_usable_lba: hdr.first_usable_lba,
+                last_usable_lba: hdr.last_usable_lba,
+                partitions,
+                stale_backup_lba: None,
+            };
+            disk.validate().ok()?;
+            Some(disk)
+        };
+
+        let p_disk = decode_side(&primary_sec, 1, reader);
+        let b_disk = decode_side(&backup_sec, disk_last_lba, reader);
+        match (p_disk, b_disk) {
+            (Some(primary), Some(backup)) => {
+                if validate_protective_mbr(&mbr).is_err() {
+                    GptDiagnostic::Corrupt("invalid protective MBR".into())
+                } else {
+                    GptDiagnostic::Contradictory { primary, backup }
+                }
+            }
+            (Some(primary), None) => GptDiagnostic::BackupCorruptPrimaryValid(primary),
+            (None, Some(backup)) => GptDiagnostic::PrimaryCorruptBackupValid(backup),
+            (None, None) => GptDiagnostic::Corrupt("both Primary and Backup GPT headers are invalid".into()),
+        }
+    }
+
+    /// Construct a validated [`GptDisk`] directly from pre-parsed fields (used by async reader).
+    pub(crate) fn from_verified_parts(
+        disk_guid: GptGuid,
+        total_lbas: u64,
+        first_usable_lba: u64,
+        last_usable_lba: u64,
+        partitions: Vec<GptPartition>,
+        stale_backup_lba: Option<u64>,
+    ) -> Result<Self> {
+        let disk = Self {
+            disk_guid,
+            total_lbas,
+            first_usable_lba,
+            last_usable_lba,
+            partitions,
+            stale_backup_lba,
+        };
+        disk.validate()?;
+        Ok(disk)
+    }
+
+    pub(crate) fn stale_backup_lba(&self) -> Option<u64> {
+        self.stale_backup_lba
     }
 
     /// Disk GUID recorded in both Primary and Backup GPT headers.
@@ -735,6 +920,139 @@ impl GptDisk {
         self.partitions
             .iter()
             .filter(move |p| p.type_guid == target)
+    }
+
+    /// Look up a partition by its 0-based slot index (`0..128`).
+    pub fn find_by_slot(&self, slot_index: u32) -> Option<&GptPartition> {
+        self.partitions.iter().find(|p| p.index == slot_index)
+    }
+
+    /// Return the lowest unused 0-based partition slot index (`0..128`).
+    pub fn next_free_slot(&self) -> Option<u32> {
+        let used: HashSet<u32> = self.partitions.iter().map(|p| p.index).collect();
+        (0..GPT_ENTRY_COUNT).find(|i| !used.contains(i))
+    }
+
+    /// Add one partition at an explicit 0-based slot `index` (`0..128`) and LBA range
+    /// `[first_lba, last_lba]`, rejecting occupied slots, duplicate GUIDs, invalid names, or overlaps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_partition_at_slot(
+        &mut self,
+        index: u32,
+        type_guid: GptGuid,
+        unique_guid: GptGuid,
+        first_lba: u64,
+        last_lba: u64,
+        attributes: u64,
+        name: impl Into<String>,
+    ) -> Result<&GptPartition> {
+        let name = name.into();
+        if index >= GPT_ENTRY_COUNT
+            || type_guid.is_zero()
+            || unique_guid.is_zero()
+            || first_lba > last_lba
+            || first_lba < self.first_usable_lba
+            || last_lba > self.last_usable_lba
+        {
+            return Err(Errno::EINVAL);
+        }
+        validate_utf16le_name(&name)?;
+        if self.partitions.iter().any(|p| p.index == index)
+            || self.partitions.iter().any(|p| p.unique_guid == unique_guid)
+        {
+            return Err(Errno::EEXIST);
+        }
+        if self
+            .partitions
+            .iter()
+            .any(|p| first_lba <= p.last_lba && last_lba >= p.first_lba)
+        {
+            return Err(Errno::EINVAL);
+        }
+        self.partitions.push(GptPartition {
+            index,
+            type_guid,
+            unique_guid,
+            first_lba,
+            last_lba,
+            attributes,
+            name,
+        });
+        self.partitions.sort_by_key(|p| p.index);
+        self.partitions
+            .iter()
+            .find(|p| p.index == index)
+            .ok_or(Errno::EIO)
+    }
+
+    /// Delete the partition at 0-based slot `slot_index` (preserving other slot numbers/holes).
+    pub fn delete_partition(&mut self, slot_index: u32) -> Result<GptPartition> {
+        let pos = self
+            .partitions
+            .iter()
+            .position(|p| p.index == slot_index)
+            .ok_or(Errno::ENOENT)?;
+        Ok(self.partitions.remove(pos))
+    }
+
+    /// Change the Type GUID of the partition at 0-based slot `slot_index`.
+    pub fn set_partition_type(&mut self, slot_index: u32, type_guid: GptGuid) -> Result<()> {
+        if type_guid.is_zero() {
+            return Err(Errno::EINVAL);
+        }
+        let part = self
+            .partitions
+            .iter_mut()
+            .find(|p| p.index == slot_index)
+            .ok_or(Errno::ENOENT)?;
+        part.type_guid = type_guid;
+        Ok(())
+    }
+
+    /// Change the UTF-16LE partition name of the partition at 0-based slot `slot_index`.
+    pub fn set_partition_name(&mut self, slot_index: u32, name: impl Into<String>) -> Result<()> {
+        let name = name.into();
+        validate_utf16le_name(&name)?;
+        let part = self
+            .partitions
+            .iter_mut()
+            .find(|p| p.index == slot_index)
+            .ok_or(Errno::ENOENT)?;
+        part.name = name;
+        Ok(())
+    }
+
+    /// Update the GPT attribute flags of the partition at 0-based slot `slot_index`.
+    pub fn set_partition_attributes(&mut self, slot_index: u32, attributes: u64) -> Result<()> {
+        let part = self
+            .partitions
+            .iter_mut()
+            .find(|p| p.index == slot_index)
+            .ok_or(Errno::ENOENT)?;
+        part.attributes = attributes;
+        Ok(())
+    }
+
+    /// Compute sorted inclusive free-space LBA regions `(first_lba, last_lba)` within usable LBAs.
+    pub fn free_regions(&self) -> Vec<(u64, u64)> {
+        let mut ranges: Vec<(u64, u64)> = self
+            .partitions
+            .iter()
+            .map(|p| (p.first_lba, p.last_lba))
+            .collect();
+        ranges.sort_unstable_by_key(|&(start, _)| start);
+        let mut regions = Vec::new();
+        let mut cursor = self.first_usable_lba;
+        for (start, end) in ranges {
+            if start > cursor {
+                regions.push((cursor, start - 1));
+            }
+            cursor = cursor.max(end.saturating_add(1));
+        }
+        if cursor <= self.last_usable_lba {
+            regions.push((cursor, self.last_usable_lba));
+        }
+        regions
     }
 
     /// Look up a partition by its unique partition GUID.
@@ -1094,7 +1412,7 @@ impl GptDisk {
         Ok(results)
     }
 
-    fn encode_partition_array(&self) -> Result<Vec<u8>> {
+    pub(crate) fn encode_partition_array(&self) -> Result<Vec<u8>> {
         let mut array = vec![0u8; (GPT_ENTRY_COUNT * GPT_ENTRY_SIZE) as usize];
         for p in &self.partitions {
             if p.index >= GPT_ENTRY_COUNT {
@@ -1683,7 +2001,46 @@ impl<T: Read + Write + Seek> BlockBacking for SliceBlockBacking<T> {
     }
 }
 
-fn encode_protective_mbr(total_lbas: u64) -> [u8; GPT_SECTOR_SIZE as usize] {
+pub(crate) fn decode_partition_entries(
+    hdr: &RawGptHeader,
+    array: &[u8],
+) -> Result<Vec<GptPartition>> {
+    let mut partitions = Vec::new();
+    let entry_size = hdr.entry_size as usize;
+    for idx in 0..hdr.num_entries {
+        let off = (idx as usize) * entry_size;
+        let raw = &array[off..off + entry_size];
+        let type_guid = GptGuid::from_efi_bytes(raw[0..16].try_into().map_err(|_| Errno::EIO)?);
+        if type_guid.is_zero() {
+            continue;
+        }
+        let unique_guid =
+            GptGuid::from_efi_bytes(raw[16..32].try_into().map_err(|_| Errno::EIO)?);
+        let first_lba = u64::from_le_bytes(raw[32..40].try_into().map_err(|_| Errno::EIO)?);
+        let last_lba = u64::from_le_bytes(raw[40..48].try_into().map_err(|_| Errno::EIO)?);
+        let attributes = u64::from_le_bytes(raw[48..56].try_into().map_err(|_| Errno::EIO)?);
+        let name = decode_utf16le_name(&raw[56..128])?;
+        if unique_guid.is_zero()
+            || first_lba > last_lba
+            || first_lba < hdr.first_usable_lba
+            || last_lba > hdr.last_usable_lba
+        {
+            return Err(Errno::EIO);
+        }
+        partitions.push(GptPartition {
+            index: idx,
+            type_guid,
+            unique_guid,
+            first_lba,
+            last_lba,
+            attributes,
+            name,
+        });
+    }
+    Ok(partitions)
+}
+
+pub(crate) fn encode_protective_mbr(total_lbas: u64) -> [u8; GPT_SECTOR_SIZE as usize] {
     let mut mbr = [0u8; GPT_SECTOR_SIZE as usize];
     let size_lba = total_lbas.saturating_sub(1).min(u64::from(u32::MAX)) as u32;
     let p0 = &mut mbr[446..462];
@@ -1698,7 +2055,7 @@ fn encode_protective_mbr(total_lbas: u64) -> [u8; GPT_SECTOR_SIZE as usize] {
     mbr
 }
 
-fn validate_protective_mbr(mbr: &[u8; GPT_SECTOR_SIZE as usize]) -> Result<()> {
+pub(crate) fn validate_protective_mbr(mbr: &[u8; GPT_SECTOR_SIZE as usize]) -> Result<()> {
     if mbr[510] != 0x55 || mbr[511] != 0xAA {
         return Err(Errno::EIO);
     }
@@ -1725,7 +2082,7 @@ fn validate_protective_mbr(mbr: &[u8; GPT_SECTOR_SIZE as usize]) -> Result<()> {
     Ok(())
 }
 
-fn encode_gpt_header(
+pub(crate) fn encode_gpt_header(
     my_lba: u64,
     alternate_lba: u64,
     first_usable_lba: u64,
@@ -1755,7 +2112,7 @@ fn encode_gpt_header(
     hdr
 }
 
-fn decode_gpt_header(sec: &[u8; GPT_SECTOR_SIZE as usize]) -> Result<RawGptHeader> {
+pub(crate) fn decode_gpt_header(sec: &[u8; GPT_SECTOR_SIZE as usize]) -> Result<RawGptHeader> {
     if sec[0..8] != GPT_SIGNATURE {
         return Err(Errno::EIO);
     }

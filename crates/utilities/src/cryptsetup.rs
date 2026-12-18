@@ -13,6 +13,7 @@ use abi::boot::{
     CRYPTTAB_PATH, CRYPTTAB_STATUS_PATH, CryptMappingStatus, DEV_MAPPER_CONTROL, DEV_MAPPER_DIR,
     LUKS2_MAX_KEYFILE_BYTES, parse_crypttab_strict, valid_mapper_name,
 };
+use abi::contract::cowfs_ioctl;
 use abi::contract::dm_ioctl::{self, DmCreateRequest, DmRemoveRequest, DmStatusRequest};
 use abi::tpm_ctl::{LUKS2_TPM2_TOKEN_TYPE, Luks2Tpm2Token, TpmUnsealReq};
 use base64::Engine;
@@ -589,6 +590,60 @@ fn try_unseal_tpm2_token(device: &str, backend: &mut dyn CryptBackend) -> Tpm2To
     }
 }
 
+/// Resolve `UUID=`, `PARTUUID=`, `LABEL=`, or `PARTLABEL=` device specs via `/dev/disk/by-*`
+/// symlinks so `cryptsetup open UUID=... cryptroot` works seamlessly on GPT partition slices.
+fn resolve_device_spec(raw: &str) -> Result<String, String> {
+    let link_dir_and_key = if let Some(v) = raw.strip_prefix("UUID=") {
+        Some(("/dev/disk/by-uuid", v))
+    } else if let Some(v) = raw.strip_prefix("PARTUUID=") {
+        Some(("/dev/disk/by-partuuid", v))
+    } else if let Some(v) = raw.strip_prefix("LABEL=") {
+        Some(("/dev/disk/by-label", v))
+    } else if let Some(v) = raw.strip_prefix("PARTLABEL=") {
+        Some(("/dev/disk/by-partlabel", v))
+    } else {
+        None
+    };
+    let Some((dir, key)) = link_dir_and_key else {
+        return Ok(raw.to_string());
+    };
+    if key.is_empty() || key.contains(['/', '\0']) || key == "." || key == ".." {
+        return Err(format!("cryptsetup: invalid device selector '{raw}'"));
+    }
+    let link = Path::new(dir).join(key);
+    let resolved = fs::canonicalize(&link)
+        .map_err(|e| format!("cryptsetup: cannot resolve {raw} ({}): {e}", link.display()))?;
+    Ok(resolved.to_string_lossy().into_owned())
+}
+
+fn query_block_device_size(path: &str) -> Option<u64> {
+    let fd = open_fd(path, abi::O_RDONLY | abi::O_NOFOLLOW, 0).ok()?;
+    let guard = AbiFdGuard(fd);
+    let val = call_one(abi::Call::Ioctl {
+        fd: guard.0.into(),
+        request: cowfs_ioctl::BLK_GET_GEOMETRY,
+        arg: serde_json::Value::Null,
+    })
+    .ok()?;
+    val["size_bytes"].as_u64()
+}
+
+fn refresh_block_probe(path: &str) {
+    if !path.starts_with("/dev/") {
+        return;
+    }
+    if let Ok(fd) = open_fd(path, abi::O_RDONLY | abi::O_NOFOLLOW, 0) {
+        let _ = os_posix::batch(&[
+            abi::Call::Ioctl {
+                fd: fd.into(),
+                request: cowfs_ioctl::BLK_PROBE,
+                arg: serde_json::Value::Null,
+            },
+            abi::Call::Close { fd: fd.into() },
+        ]);
+    }
+}
+
 fn open_single_device(
     backend: &mut dyn CryptBackend,
     device: &str,
@@ -606,10 +661,15 @@ fn open_single_device(
         .write(!readonly)
         .open(device)
         .map_err(|e| (format!("cryptsetup: cannot open {device}: {e}"), 1))?;
-    let backing_size = file
+    let mut backing_size = file
         .metadata()
         .map_err(|e| (format!("cryptsetup: stat {device}: {e}"), 1))?
         .len();
+    if backing_size == 0 && device.starts_with("/dev/") {
+        if let Some(sz) = query_block_device_size(device) {
+            backing_size = sz;
+        }
+    }
     let unlocked = open_from_reader(&mut file, secret, &KdfLimits::default())
         .map_err(|e| (format!("cryptsetup: {e}"), 1))?;
     let data_size = compute_data_size(&unlocked, backing_size).map_err(|e| (e, 1))?;
@@ -983,13 +1043,18 @@ pub(crate) fn run_with_backend(
             if let Err(e) = require_root(backend, "luksFormat") {
                 return (String::new(), vec![e], 1);
             }
-            let Some(device) = parsed.pos.get(1) else {
+            let Some(device_raw) = parsed.pos.get(1) else {
                 return (
                     String::new(),
                     vec!["cryptsetup: luksFormat requires DEVICE".into()],
                     2,
                 );
             };
+            let device_resolved = match resolve_device_spec(device_raw) {
+                Ok(p) => p,
+                Err(e) => return (String::new(), vec![e], 1),
+            };
+            let device = device_resolved.as_str();
             let secret = match read_secret(
                 backend,
                 device,
@@ -1035,6 +1100,18 @@ pub(crate) fn run_with_backend(
             }
 
             let dev_path = Path::new(device);
+            if parsed.size.is_some()
+                && (device.starts_with("/dev/")
+                    || fs::metadata(dev_path).is_ok_and(|m| !m.is_file()))
+            {
+                return (
+                    String::new(),
+                    vec![format!(
+                        "cryptsetup: --size cannot be used on block/device node {device} (EINVAL)"
+                    )],
+                    1,
+                );
+            }
             let (mut file, created_new) = match parsed.size {
                 Some(_) => {
                     let create_res = match create_new_private_image(dev_path) {
@@ -1123,16 +1200,24 @@ pub(crate) fn run_with_backend(
 
             let target_size = match parsed.size {
                 Some(sz) => sz,
-                None => match file.metadata() {
-                    Ok(meta) => meta.len(),
-                    Err(e) => {
-                        return (
-                            String::new(),
-                            vec![format!("cryptsetup: stat {device}: {e}")],
-                            1,
-                        );
+                None => {
+                    let mut len = match file.metadata() {
+                        Ok(meta) => meta.len(),
+                        Err(e) => {
+                            return (
+                                String::new(),
+                                vec![format!("cryptsetup: stat {device}: {e}")],
+                                1,
+                            );
+                        }
+                    };
+                    if len == 0 && device.starts_with("/dev/") {
+                        if let Some(sz) = query_block_device_size(device) {
+                            len = sz;
+                        }
                     }
-                },
+                    len
+                }
             };
 
             if target_size == 0 {
@@ -1194,6 +1279,7 @@ pub(crate) fn run_with_backend(
                 );
             }
             drop(file);
+            refresh_block_probe(device);
             (
                 format!(
                     "Formatted LUKS2 container {device} (UUID={}, cipher={}, key-size={}, sector-size={})\n",
@@ -1211,13 +1297,18 @@ pub(crate) fn run_with_backend(
             if let Err(e) = require_root(backend, "open") {
                 return (String::new(), vec![e], 1);
             }
-            let (Some(device), Some(name)) = (parsed.pos.get(1), parsed.pos.get(2)) else {
+            let (Some(device_raw), Some(name)) = (parsed.pos.get(1), parsed.pos.get(2)) else {
                 return (
                     String::new(),
                     vec!["cryptsetup: open requires DEVICE and NAME".into()],
                     2,
                 );
             };
+            let device_resolved = match resolve_device_spec(device_raw) {
+                Ok(p) => p,
+                Err(e) => return (String::new(), vec![e], 1),
+            };
+            let device = device_resolved.as_str();
             let secret = if parsed.key_file.is_none() {
                 let mut unsealed: Option<Zeroizing<Vec<u8>>> = None;
                 let mut token_err: Option<String> = None;
@@ -1325,13 +1416,18 @@ pub(crate) fn run_with_backend(
         }
 
         "luksDump" => {
-            let Some(device) = parsed.pos.get(1) else {
+            let Some(device_raw) = parsed.pos.get(1) else {
                 return (
                     String::new(),
                     vec!["cryptsetup: luksDump requires DEVICE".into()],
                     2,
                 );
             };
+            let device_resolved = match resolve_device_spec(device_raw) {
+                Ok(p) => p,
+                Err(e) => return (String::new(), vec![e], 1),
+            };
+            let device = device_resolved.as_str();
             let mut file = match fs::File::open(device) {
                 Ok(f) => f,
                 Err(e) => {
@@ -1437,13 +1533,18 @@ pub(crate) fn run_with_backend(
         }
 
         "isLuks" => {
-            let Some(device) = parsed.pos.get(1) else {
+            let Some(device_raw) = parsed.pos.get(1) else {
                 return (
                     String::new(),
                     vec!["cryptsetup: isLuks requires DEVICE".into()],
                     2,
                 );
             };
+            let device_resolved = match resolve_device_spec(device_raw) {
+                Ok(p) => p,
+                Err(e) => return (String::new(), vec![e], 1),
+            };
+            let device = device_resolved.as_str();
             match fs::File::open(device) {
                 Ok(mut f) => match is_luks2(&mut f) {
                     Ok(true) => (String::new(), Vec::new(), 0),
@@ -2776,6 +2877,37 @@ okvol {dev_str} {key_str} luks,readonly
         assert!(errs_14[0].contains("pre-unlock PCR policy violation"));
         assert_eq!(backend.tpm2_unseal_calls, calls_before);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn luksformat_rejects_size_flag_on_block_device_node() {
+        let base = std::env::temp_dir().join(format!(
+            "os-cryptsetup-blk-size-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&base);
+        let key = base.join("k.key");
+        fs::write(&key, b"super-secret-passphrase").unwrap();
+
+        let mut backend = MockCryptBackend::new(0);
+        let (_, errs, code) = run_with_backend(
+            &s(&[
+                "luksFormat",
+                "/dev/vd0p2",
+                "--size",
+                "16M",
+                "--key-file",
+                &key.to_string_lossy(),
+                "-q",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code, 1);
+        assert!(
+            errs[0].contains("EINVAL") && errs[0].contains("--size"),
+            "errs={errs:?}"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

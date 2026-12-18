@@ -70,7 +70,7 @@ impl SysFsProvider for MockSysProvider {
         vec![
             SysBlockDevice {
                 name: "vd0".into(),
-                dev_major: 253,
+                dev_major: 254,
                 dev_minor: 0,
                 read_only: false,
                 sectors: 16384,
@@ -78,6 +78,16 @@ impl SysFsProvider for MockSysProvider {
                 physical_block_size: 4096,
                 removable: false,
                 backing_file: None,
+                partitions: vec![os_vfs::sysfs::SysBlockPartition {
+                    name: "vd0p1".into(),
+                    partition: 1,
+                    start_lba: 2048,
+                    sectors: 8192,
+                    dev_major: 254,
+                    dev_minor: 1,
+                    read_only: false,
+                }],
+                slaves: Vec::new(),
             },
             SysBlockDevice {
                 name: "loop0".into(),
@@ -89,6 +99,8 @@ impl SysFsProvider for MockSysProvider {
                 physical_block_size: 512,
                 removable: false,
                 backing_file: Some("/tmp/disk.img".into()),
+                partitions: Vec::new(),
+                slaves: Vec::new(),
             },
         ]
     }
@@ -325,19 +337,39 @@ fn sysfs_proc_securityfs_debugfs_ramfs_and_mqueue_match_linux() {
     let sf = run(vfs.statfs(1, StartAnchor::Root, "/sys")).unwrap();
     assert_eq!(sf.f_type, fs_magic::SYSFS_MAGIC);
     assert_eq!(sf.fstype, "sysfs");
-    assert_eq!(read_text(&vfs, 1, "/sys/block/vd0/dev").unwrap(), "253:0\n");
+    assert_eq!(read_text(&vfs, 1, "/sys/block/vd0/dev").unwrap(), "254:0\n");
     assert_eq!(read_text(&vfs, 1, "/sys/block/vd0/size").unwrap(), "16384\n");
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/block/vd0/vd0p1/dev").unwrap(),
+        "254:1\n"
+    );
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/block/vd0/vd0p1/start").unwrap(),
+        "2048\n"
+    );
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/block/vd0/vd0p1/size").unwrap(),
+        "8192\n"
+    );
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/block/vd0/vd0p1/partition").unwrap(),
+        "1\n"
+    );
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/class/block/vd0p1/dev").unwrap(),
+        "254:1\n"
+    );
     assert_eq!(
         read_text(&vfs, 1, "/sys/block/loop0/loop/backing_file").unwrap(),
         "/tmp/disk.img\n"
     );
     assert_eq!(
         read_text(&vfs, 1, "/sys/class/block/vd0/dev").unwrap(),
-        "253:0\n"
+        "254:0\n"
     );
     assert_eq!(
         read_text(&vfs, 1, "/sys/bus/virtio/devices/vd0/dev").unwrap(),
-        "253:0\n"
+        "254:0\n"
     );
     assert_eq!(
         read_text(&vfs, 1, "/sys/class/misc/tun/dev").unwrap(),

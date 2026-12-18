@@ -1731,6 +1731,7 @@ fn archive_pack_malicious_oscowa2_and_cowpack_limits() {
             parent_root: None,
             allocated_bytes: 0,
             inode_count: 1,
+            subvol_catalog: None,
         };
         let (_, mut root_raw) = root_obj.encode().unwrap();
         // Patch format_version at bytes [8..12] right after 8-byte COWFS_ROOT_MAGIC.

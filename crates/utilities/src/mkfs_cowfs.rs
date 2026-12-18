@@ -15,10 +15,8 @@ use abi::volume::{CowfsInfoResp, CowfsMkfsReq, VolumeRole};
 use std::io;
 
 const USAGE: &str = "Usage: mkfs.cowfs [-f|--force] [-L|--label LABEL] [--role esp|root|usr|var|home] [--json] TARGET\n\n\
-Format a managed os-cowfs volume device (/dev/vdN, volume:<uuid> or remote:volume:<uuid>).\n\
+Format an os-cowfs volume device (/dev/vdN, /dev/vdNpM, /dev/mapper/<name>, volume:<uuid>, or remote:volume:<uuid>).\n\
 Requires root (uid 0). Refuses directories, files, symlinks, and non-block trees (ENOTBLK).\n";
-
-const MAX_VBLK_SCAN: u32 = 16;
 
 pub(crate) trait MkfsBackend {
     fn uid(&self) -> io::Result<u32>;
@@ -61,7 +59,9 @@ impl OsMkfsBackend<'_> {
             .into_result()
             .map_err(|e| match e.errno {
                 Errno::ELOOP => errno_io(Errno::ENOTBLK, "symlink target"),
-                Errno::ENOENT if !path.starts_with("/dev/vd") => {
+                Errno::ENOENT
+                    if !path.starts_with("/dev/vd") && !path.starts_with("/dev/mapper/") =>
+                {
                     errno_io(Errno::ENOTBLK, "not a volume device")
                 }
                 errno => errno_io(errno, e.detail.as_deref().unwrap_or("")),
@@ -121,7 +121,37 @@ impl OsMkfsBackend<'_> {
     }
 
     fn find_any_vblk(&self) -> Option<u32> {
-        (0..MAX_VBLK_SCAN).find_map(|i| self.open_device(&format!("/dev/vd{i}"), false).ok())
+        if let Ok(fd) = self.open_device("/dev/vd0", false) {
+            return Some(fd);
+        }
+        let mut names = Vec::new();
+        if let Ok(reply) = (self.batch)(&[abi::Call::Getdents {
+            path: "/dev".into(),
+            cookie: 0,
+            count: None,
+        }]) && let Some(res) = reply.results.into_iter().next()
+            && let Ok(val) = res.into_result()
+            && let Ok(entries) = serde_json::from_value::<Vec<abi::Dirent>>(val)
+        {
+            for entry in entries {
+                if entry
+                    .name
+                    .strip_prefix("vd")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+                {
+                    names.push(entry.name);
+                }
+            }
+            names.sort();
+        }
+        if names.is_empty() {
+            for i in 1..16 {
+                names.push(format!("vd{i}"));
+            }
+        }
+        names
+            .into_iter()
+            .find_map(|name| self.open_device(&format!("/dev/{name}"), false).ok())
     }
 }
 

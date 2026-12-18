@@ -3080,10 +3080,29 @@ async fn boot_oci_actor(
                         RawBlockVolume::open(hs, ps, VolumeId(volume_id.clone()), open_mode, cfg)
                             .await?,
                     );
-                    let dev = Rc::new(RawBlockVolumeDevice::new(Rc::clone(&raw_vol)));
-                    vblk.attach_named(dev_name, dev as Rc<dyn VolumeDevice>)?;
+                    let raw_dev: Rc<dyn VolumeDevice> =
+                        Rc::new(RawBlockVolumeDevice::new(Rc::clone(&raw_vol)));
+                    vblk.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn vfs::vblk::VblkNodeSync>);
+                    let part_dev = if vfs::vblk::is_whole_disk_name(dev_name) {
+                        Some(Rc::new(os_cowfs::PartitionableBlockDevice::new(
+                            Rc::clone(&raw_dev),
+                            Rc::clone(&vblk),
+                            dev_name,
+                            Rc::new(now_timespec),
+                        )?))
+                    } else {
+                        None
+                    };
+                    let attached: Rc<dyn VolumeDevice> = match &part_dev {
+                        Some(pd) => Rc::clone(pd) as Rc<dyn VolumeDevice>,
+                        None => raw_dev,
+                    };
+                    vblk.attach_named(dev_name, attached)?;
                     let mode = if *readonly { 0o444 } else { 0o660 };
                     vblk.register_node(&dev_fs, dev_name, mode)?;
+                    if let Some(pd) = &part_dev {
+                        let _ = pd.blk_reread_partitions(dev_name).await;
+                    }
                     if spec.uid != 0 || spec.gid != 0 {
                         let dev_root = dev_fs.root();
                         if let Ok(ent) = dev_fs.lookup(&root_cred, &dev_root, dev_name).await {
@@ -3130,9 +3149,30 @@ async fn boot_oci_actor(
                         )
                         .await?,
                     );
-                    vblk.attach_named(dev_name, Rc::clone(&nbd_dev) as Rc<dyn VolumeDevice>)?;
+                    let nbd_raw: Rc<dyn VolumeDevice> = Rc::clone(&nbd_dev) as Rc<dyn VolumeDevice>;
+                    vblk.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn vfs::vblk::VblkNodeSync>);
+                    let part_dev = if nbd_raw.is_raw_block()
+                        && vfs::vblk::is_whole_disk_name(dev_name)
+                    {
+                        Some(Rc::new(os_cowfs::PartitionableBlockDevice::new(
+                            Rc::clone(&nbd_raw),
+                            Rc::clone(&vblk),
+                            dev_name,
+                            Rc::new(now_timespec),
+                        )?))
+                    } else {
+                        None
+                    };
+                    let attached: Rc<dyn VolumeDevice> = match &part_dev {
+                        Some(pd) => Rc::clone(pd) as Rc<dyn VolumeDevice>,
+                        None => nbd_raw,
+                    };
+                    vblk.attach_named(dev_name, attached)?;
                     let mode = if *readonly { 0o444 } else { 0o660 };
                     vblk.register_node(&dev_fs, dev_name, mode)?;
+                    if let Some(pd) = &part_dev {
+                        let _ = pd.blk_reread_partitions(dev_name).await;
+                    }
                     if spec.uid != 0 || spec.gid != 0 {
                         let dev_root = dev_fs.root();
                         if let Ok(ent) = dev_fs.lookup(&root_cred, &dev_root, dev_name).await {

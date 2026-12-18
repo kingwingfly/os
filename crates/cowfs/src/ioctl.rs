@@ -25,7 +25,7 @@ use abi::volume::{
     BlkInfoResp, BlkLeaseResp, CowfsForkReq, CowfsForkResp, CowfsFsckReq, CowfsFsckResp,
     CowfsGcReq, CowfsGcResp, CowfsInfoResp, CowfsMkfsReq, CowfsReceiveReq, CowfsReceiveResp,
     CowfsSendReq, CowfsSendResp, CowfsSnapDeleteReq, CowfsSnapEntry, CowfsSnapListResp,
-    CowfsSnapshotReq, CowfsSnapshotResp, CowfsSubvolEntry, CowfsSubvolReq, CowfsSubvolResp,
+    CowfsSnapshotReq, CowfsSnapshotResp, CowfsSubvolReq, CowfsSubvolResp,
     RepartGrowReq, RepartGrowResp, RepartListResp, RepartVolumeInfo, VolumeRole,
 };
 use cowtree::{
@@ -355,32 +355,48 @@ pub async fn cowfs_ioctl_mounted<H: HeadStore + 'static, P: PackStore + 'static>
         }
         cowfs_ioctl::COWFS_IOC_SUBVOL => {
             let req: CowfsSubvolReq = serde_json::from_slice(payload).map_err(|_| Errno::EINVAL)?;
-            match req {
-                CowfsSubvolReq::List {} => {}
+            match &req {
+                CowfsSubvolReq::List {} | CowfsSubvolReq::GetDefault {} => {}
+                CowfsSubvolReq::Show { name } => {
+                    if !fs.has_subvol(name) {
+                        return Err(Errno::ENOENT);
+                    }
+                }
                 CowfsSubvolReq::Create { name } => {
                     if cred.identity.id != 0 {
                         return Err(Errno::EPERM);
                     }
-                    fs.create_subvol(&name, 0o755).await?;
+                    fs.create_subvol(name, 0o755).await?;
                 }
                 CowfsSubvolReq::Delete { name } => {
                     if cred.identity.id != 0 {
                         return Err(Errno::EPERM);
                     }
-                    fs.delete_subvol(&name).await?;
+                    fs.delete_subvol(name).await?;
+                }
+                CowfsSubvolReq::Snapshot { source, dest, ro } => {
+                    if cred.identity.id != 0 {
+                        return Err(Errno::EPERM);
+                    }
+                    fs.snapshot_subvol(source, dest, *ro).await?;
+                }
+                CowfsSubvolReq::SetDefault { name, id } => {
+                    if cred.identity.id != 0 {
+                        return Err(Errno::EPERM);
+                    }
+                    fs.set_default_subvol(name.as_deref(), *id).await?;
                 }
             }
-            let subvols = fs
-                .list_subvols()
-                .into_iter()
-                .map(|(name, root)| CowfsSubvolEntry {
-                    name,
-                    root: digest_to_hex(&root),
-                })
-                .collect();
+            let (mut subvols, def_name, def_id) = fs.list_subvols_detailed();
+            if let CowfsSubvolReq::Show { name } = &req {
+                subvols.retain(|e| e.name == *name);
+            }
             let resp = CowfsSubvolResp {
                 volume: fs.volume_id().0.clone(),
                 subvols,
+                active_subvol: Some(fs.subvol().to_string()),
+                default_subvol: Some(def_name),
+                default_subvol_id: Some(def_id),
             };
             serde_json::to_vec(&resp).map_err(|_| Errno::EIO)
         }
@@ -577,24 +593,21 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFsVolumeDevice<H, P> {
     }
 
     async fn read_subvol_list(&self) -> Result<CowfsSubvolResp> {
-        let entries = if let Some(fs) = &self.mounted {
-            fs.list_subvols()
+        let (subvols, def_name, def_id) = if let Some(fs) = &self.mounted {
+            fs.list_subvols_detailed()
         } else {
             let _gc = self.head_store.acquire_gc_lock(false).await?;
             let head = self.head_store.read_head(&self.volume).await?;
             let raw = self.head_store.get_node(&head.root).await?;
             let root_obj = RootObject::decode_verified(&head.root, &raw)?;
-            root_obj.subvols.into_iter().collect()
+            CowFs::<H, P>::subvol_entries_from_root(&root_obj)
         };
         Ok(CowfsSubvolResp {
             volume: self.volume.0.clone(),
-            subvols: entries
-                .into_iter()
-                .map(|(name, root)| CowfsSubvolEntry {
-                    name,
-                    root: digest_to_hex(&root),
-                })
-                .collect(),
+            subvols,
+            active_subvol: Some(self.subvol.clone()),
+            default_subvol: Some(def_name),
+            default_subvol_id: Some(def_id),
         })
     }
 }
@@ -894,7 +907,17 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
     fn cowfs_subvol<'a>(&'a self, req: &'a CowfsSubvolReq) -> BoxFuture<'a, CowfsSubvolResp> {
         Box::pin(async move {
             match req {
-                CowfsSubvolReq::List {} => self.read_subvol_list().await,
+                CowfsSubvolReq::List {} | CowfsSubvolReq::GetDefault {} => {
+                    self.read_subvol_list().await
+                }
+                CowfsSubvolReq::Show { name } => {
+                    let mut resp = self.read_subvol_list().await?;
+                    resp.subvols.retain(|e| e.name == *name);
+                    if resp.subvols.is_empty() {
+                        return Err(Errno::ENOENT);
+                    }
+                    Ok(resp)
+                }
                 CowfsSubvolReq::Create { name } => {
                     if let Some(fs) = &self.mounted {
                         fs.create_subvol(name, 0o755).await?;
@@ -929,6 +952,46 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                         )
                         .await?;
                         let op_res = fs.delete_subvol(name).await;
+                        let close_res = fs.close_clean().await;
+                        op_res?;
+                        close_res?;
+                    }
+                    self.read_subvol_list().await
+                }
+                CowfsSubvolReq::Snapshot { source, dest, ro } => {
+                    if let Some(fs) = &self.mounted {
+                        fs.snapshot_subvol(source, dest, *ro).await?;
+                    } else {
+                        let cfg = CowFsConfig::local_browser(Rc::clone(&self.clock));
+                        let fs = CowFs::open(
+                            Rc::clone(&self.head_store),
+                            Rc::clone(&self.pack_store),
+                            self.volume.clone(),
+                            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                            cfg,
+                        )
+                        .await?;
+                        let op_res = fs.snapshot_subvol(source, dest, *ro).await;
+                        let close_res = fs.close_clean().await;
+                        op_res?;
+                        close_res?;
+                    }
+                    self.read_subvol_list().await
+                }
+                CowfsSubvolReq::SetDefault { name, id } => {
+                    if let Some(fs) = &self.mounted {
+                        fs.set_default_subvol(name.as_deref(), *id).await?;
+                    } else {
+                        let cfg = CowFsConfig::local_browser(Rc::clone(&self.clock));
+                        let fs = CowFs::open(
+                            Rc::clone(&self.head_store),
+                            Rc::clone(&self.pack_store),
+                            self.volume.clone(),
+                            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                            cfg,
+                        )
+                        .await?;
+                        let op_res = fs.set_default_subvol(name.as_deref(), *id).await;
                         let close_res = fs.close_clean().await;
                         op_res?;
                         close_res?;

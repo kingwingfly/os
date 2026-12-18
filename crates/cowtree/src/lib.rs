@@ -48,8 +48,9 @@ pub use key::{
 pub use node::{
     ExtentDataValue, InternalEntry, KEY_TAIL_MAX_BYTES, LeafEntry, Node, RAW_VOLUME_MAX_BLOCK_SIZE,
     RAW_VOLUME_MAX_SIZE_BYTES, RAW_VOLUME_META_BYTES, RAW_VOLUME_META_VERSION,
-    RAW_VOLUME_MIN_BLOCK_SIZE, ROOT_FEATURE_ACCOUNTING, ROOT_FEATURE_RAW_BLOCK, RawVolumeMeta,
-    RootObject,
+    RAW_VOLUME_MIN_BLOCK_SIZE, ROOT_FEATURE_ACCOUNTING, ROOT_FEATURE_RAW_BLOCK,
+    ROOT_FEATURE_SUBVOL_CATALOG, RawVolumeMeta, RootObject, SUBVOL_FIRST_ID, SUBVOL_FLAG_READ_ONLY,
+    SUBVOL_TOP_LEVEL_ID, SubvolCatalog, SubvolCatalogEntry,
 };
 pub use pack::{
     BuiltPack, PackBuilder, PackReader, PackWriter, decode_pack_trailer, encode_encrypted_pack,

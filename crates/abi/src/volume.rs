@@ -6,7 +6,10 @@ use crate::repart::{RepartPartitionType, valid_repart_uuid};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub use crate::contract::cowfs_ioctl::{COWFS_IOC_REPART_GROW, COWFS_IOC_REPART_LIST};
+pub use crate::contract::cowfs_ioctl::{
+    BLK_APPLY_GPT, BLK_GET_GEOMETRY, BLK_GET_PARTITIONS, BLK_PROBE, BLKRRPART,
+    COWFS_IOC_REPART_GROW, COWFS_IOC_REPART_LIST,
+};
 
 /// Extended attribute storing the Discoverable Partitions Specification (DPS) role on a
 /// `cowfs` volume's `ROOT_INO` (`"esp"`, `"root"`, `"usr"`, `"var"`, or `"home"`).
@@ -250,13 +253,38 @@ pub struct RepartGrowResp {
     pub factory_reset: bool,
 }
 
-/// Payload for `COWFS_IOC_SUBVOL`: list, create, or delete a subvolume.
+/// Payload for `COWFS_IOC_SUBVOL`: list, create, delete, snapshot, show, or manage the default
+/// subvolume on a `cowfs` volume.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CowfsSubvolReq {
     List {},
-    Create { name: String },
-    Delete { name: String },
+    Create {
+        name: String,
+    },
+    Delete {
+        name: String,
+    },
+    Snapshot {
+        source: String,
+        dest: String,
+        #[serde(default)]
+        ro: bool,
+    },
+    SetDefault {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
+    GetDefault {},
+    Show {
+        name: String,
+    },
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// One subvolume entry returned by `COWFS_IOC_SUBVOL`.
@@ -265,6 +293,18 @@ pub enum CowfsSubvolReq {
 pub struct CowfsSubvolEntry {
     pub name: String,
     pub root: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub parent_id: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_of: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_default: bool,
 }
 
 /// Response for `COWFS_IOC_SUBVOL`.
@@ -273,6 +313,12 @@ pub struct CowfsSubvolEntry {
 pub struct CowfsSubvolResp {
     pub volume: String,
     pub subvols: Vec<CowfsSubvolEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_subvol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_subvol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_subvol_id: Option<u64>,
 }
 
 /// One named snapshot entry returned by `COWFS_IOC_SNAP_LIST`.
@@ -432,6 +478,129 @@ pub struct BlkLeaseResp {
     pub fence: u64,
     pub epoch: u64,
     pub read_only: bool,
+}
+
+/// Response for `BLK_GET_GEOMETRY` (`0x5457_0703`) on `/dev/vdN` or `/dev/vdNpM`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlkGeometryResp {
+    pub device: String,
+    pub size_bytes: u64,
+    pub logical_block_size: u32,
+    pub physical_block_size: u32,
+    pub is_raw_block: bool,
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_partition: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_number: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_lba: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_lba: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_type_guid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_label: Option<String>,
+}
+
+/// One partition entry reported by `BLK_GET_PARTITIONS` / `BLK_APPLY_GPT` / `BLKRRPART`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlkPartitionEntry {
+    /// 1-based partition number (`1..=128`, corresponding to `/dev/vdNp<number>`).
+    pub number: u32,
+    /// 0-based GPT partition array slot (`number - 1`).
+    pub slot_index: u32,
+    pub device: String,
+    pub type_guid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_name: Option<String>,
+    pub unique_guid: String,
+    pub first_lba: u64,
+    pub last_lba: u64,
+    pub size_bytes: u64,
+    pub attributes: u64,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub busy: bool,
+}
+
+/// Response for `BLK_GET_PARTITIONS` (`0x5457_0704`), `BLK_APPLY_GPT` (`0x5457_0705`), and
+/// `BLKRRPART` (`0x5457_0706`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlkPartitionsResp {
+    pub device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_guid: Option<String>,
+    pub has_gpt: bool,
+    pub gpt_generation: u64,
+    pub total_lbas: u64,
+    pub first_usable_lba: u64,
+    pub last_usable_lba: u64,
+    pub logical_block_size: u32,
+    pub physical_block_size: u32,
+    #[serde(default)]
+    pub partitions: Vec<BlkPartitionEntry>,
+}
+
+/// Candidate partition entry inside [`BlkApplyGptReq`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlkApplyGptPartition {
+    /// 1-based GPT partition number (`1..=128`).
+    pub number: u32,
+    pub type_guid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_guid: Option<String>,
+    pub first_lba: u64,
+    pub last_lba: u64,
+    #[serde(default)]
+    pub attributes: u64,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// Request payload for `BLK_APPLY_GPT` (`0x5457_0705`, root + writable fd only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlkApplyGptReq {
+    /// Optimistic concurrency guard: must match the current disk `gpt_generation` (`ESTALE` otherwise).
+    pub expected_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_guid: Option<String>,
+    #[serde(default)]
+    pub partitions: Vec<BlkApplyGptPartition>,
+}
+
+/// Response for `BLK_PROBE` (`0x5457_0707`): bounded read-only superblock/partition metadata probe.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlkProbeResp {
+    pub device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fstype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partuuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partlabel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parttype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub luks_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<VolumeRole>,
 }
 
 /// Payload for `FICLONERANGE` (`_IOW(0x94, 13, struct file_clone_range)`).
@@ -645,5 +814,36 @@ mod tests {
             serde_json::from_str::<RepartGrowResp>(&grow_resp_json).unwrap(),
             grow_resp
         );
+
+        // Phase 2 block/partition ioctls & extended btrfs-compatible subvolume requests.
+        assert_eq!(BLK_GET_GEOMETRY, 0x5457_0703);
+        assert_eq!(BLK_GET_PARTITIONS, 0x5457_0704);
+        assert_eq!(BLK_APPLY_GPT, 0x5457_0705);
+        assert_eq!(BLKRRPART, 0x5457_0706);
+        assert_eq!(BLK_PROBE, 0x5457_0707);
+
+        let snap_req: CowfsSubvolReq =
+            serde_json::from_str(r#"{"op":"snapshot","source":"@","dest":"@snap","ro":true}"#)
+                .unwrap();
+        assert_eq!(
+            snap_req,
+            CowfsSubvolReq::Snapshot {
+                source: "@".into(),
+                dest: "@snap".into(),
+                ro: true,
+            }
+        );
+        let def_req: CowfsSubvolReq =
+            serde_json::from_str(r#"{"op":"set_default","name":"@"}"#).unwrap();
+        assert_eq!(
+            def_req,
+            CowfsSubvolReq::SetDefault {
+                name: Some("@".into()),
+                id: None,
+            }
+        );
+        let get_def: CowfsSubvolReq = serde_json::from_str(r#"{"op":"get_default"}"#).unwrap();
+        assert_eq!(get_def, CowfsSubvolReq::GetDefault {});
+        assert!(serde_json::from_str::<BlkApplyGptReq>(r#"{"expected_generation":0,"extra":1}"#).is_err());
     }
 }
