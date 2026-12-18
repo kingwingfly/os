@@ -1,510 +1,98 @@
-//! Self-contained, bounded pure-Rust OCI `.tar` / `.tar.gz` reader for `importctl`
-//! extension staging (`--class=confext|sysext`, Phase 4 R2 H8 + M31).
+//! Bounded OCI `.tar` / `.tar.gz` reader for `importctl` extension staging (`--class=confext|sysext`),
+//! backed by workspace `flate2` (`MultiGzDecoder`) and `tar` (`tar::Header`).
 //!
 //! Reads tar / gzipped-tar streams directly into deterministic [`CowPackEntry`] vectors
 //! without extracting to a temporary filesystem directory, preserving valid OCI `.wh.<name>`
 //! whiteouts (`CowPackEntryKind::Whiteout`) and `.wh..wh..opq` opaque directory markers
 //! (`trusted.overlay.opaque = "y"`) while failing closed on protected-path whiteouts,
-//! `S_ISUID|S_ISGID` (`0o6000`), special device/FIFO entries, symlink escapes, and
-//! decompression/entry/inode/byte bombs.
+//! `S_ISUID|S_ISGID` (`0o6000`), special device/FIFO entries, symlink escapes, malformed PAX
+//! records, and decompression/entry/inode/byte bombs.
 
 use abi::fs::Timespec;
 use cowfs::archive_pack::{CowPackEntry, CowPackEntryKind, CowPackLimits};
 use cowfs::oci_client::{DdiKind, is_forbidden_extension_entry};
 use cowfs::oci_tar::{OciTarImportOptions, SetuidPolicy, SymlinkPolicy};
+use flate2::read::MultiGzDecoder;
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::io::{self, Cursor, Read};
+use std::rc::Rc;
 
 /// Maximum bytes for a single PAX extended header (`x` / `g`).
 const MAX_PAX_HEADER_BYTES: usize = 256 * 1024;
-/// Maximum DEFLATE Huffman code bit length (RFC 1951 §3.2.2).
-const MAX_HUFF_BITS: usize = 15;
-
-// ============================================================================
-// Pure-Rust Bounded RFC 1952 (GZIP) + RFC 1951 (DEFLATE) Decompressor
-// ============================================================================
 
 fn is_gzip(bytes: &[u8]) -> bool {
     bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
 }
 
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xffff_ffff;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
+/// Strict uncompressed byte-budgeting reader that aborts gzip/tar bombs immediately on the first
+/// byte past `limit` without buffering the full decompressed archive in memory.
+struct BudgetReader<R: Read> {
+    inner: R,
+    read_bytes: u64,
+    limit: u64,
+    exceeded: Rc<Cell<bool>>,
 }
 
-struct BitReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-    buf: u64,
-    bits: u32,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+impl<R: Read> BudgetReader<R> {
+    fn new(inner: R, limit: u64, exceeded: Rc<Cell<bool>>) -> Self {
         Self {
-            data,
-            pos: 0,
-            buf: 0,
-            bits: 0,
+            inner,
+            read_bytes: 0,
+            limit,
+            exceeded,
         }
     }
 
-    fn ensure(&mut self, n: u32) -> Result<(), String> {
-        while self.bits < n {
-            if self.pos >= self.data.len() {
-                return Err("truncated deflate stream".into());
+    /// Drain remaining bytes past the tar EOF markers so `MultiGzDecoder` verifies the RFC 1952
+    /// CRC-32/ISIZE trailer and trailing gzip bombs still trip the uncompressed byte budget.
+    fn drain(mut self) -> Result<(), String> {
+        let mut scratch = [0u8; 16 * 1024];
+        loop {
+            match self.read(&mut scratch) {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(_) if self.exceeded.get() => {
+                    return Err("EFBIG: archive exceeds uncompressed byte budget".into());
+                }
+                Err(e) => return Err(format!("corrupt archive stream: {e}")),
             }
-            self.buf |= u64::from(self.data[self.pos]) << self.bits;
-            self.pos += 1;
-            self.bits += 8;
         }
-        Ok(())
     }
+}
 
-    fn read_bits(&mut self, n: u32) -> Result<u32, String> {
+impl<R: Read> Read for BudgetReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let max_allowed = self.limit.saturating_sub(self.read_bytes);
+        // Probe up to max_allowed + 1 so exceeding the budget by even 1 byte trips EFBIG.
+        let probe_cap = max_allowed.saturating_add(1).min(buf.len() as u64) as usize;
+        if probe_cap == 0 {
+            self.exceeded.set(true);
+            return Err(io::Error::other("budget_exceeded"));
+        }
+        let n = self.inner.read(&mut buf[..probe_cap])?;
         if n == 0 {
             return Ok(0);
         }
-        self.ensure(n)?;
-        let val = (self.buf & ((1u64 << n) - 1)) as u32;
-        self.buf >>= n;
-        self.bits -= n;
-        Ok(val)
-    }
-
-    fn align_byte(&mut self) {
-        let drop_bits = self.bits & 7;
-        if drop_bits != 0 {
-            self.buf >>= drop_bits;
-            self.bits -= drop_bits;
+        let n64 = n as u64;
+        if n64 > max_allowed {
+            self.exceeded.set(true);
+            return Err(io::Error::other("budget_exceeded"));
         }
-    }
-
-    fn read_aligned_u16_le(&mut self) -> Result<u16, String> {
-        let lo = self.read_bits(8)? as u16;
-        let hi = self.read_bits(8)? as u16;
-        Ok(lo | (hi << 8))
-    }
-
-    fn read_aligned_bytes(&mut self, len: usize, out: &mut Vec<u8>) -> Result<(), String> {
-        // Drain any whole bytes already sitting in the bit buffer first.
-        let mut remaining = len;
-        while remaining > 0 && self.bits >= 8 {
-            out.push((self.buf & 0xff) as u8);
-            self.buf >>= 8;
-            self.bits -= 8;
-            remaining -= 1;
-        }
-        if remaining > 0 {
-            if self.data.len().saturating_sub(self.pos) < remaining {
-                return Err("truncated stored deflate block".into());
-            }
-            out.extend_from_slice(&self.data[self.pos..self.pos + remaining]);
-            self.pos += remaining;
-        }
-        Ok(())
-    }
-
-    fn consumed_bytes(&self) -> usize {
-        self.pos.saturating_sub((self.bits / 8) as usize)
+        self.read_bytes += n64;
+        Ok(n)
     }
 }
 
-struct HuffmanTable {
-    counts: [u16; MAX_HUFF_BITS + 1],
-    symbols: Vec<u16>,
-}
-
-impl HuffmanTable {
-    fn from_lengths(lengths: &[u8], allow_empty: bool) -> Result<Self, String> {
-        let mut counts = [0u16; MAX_HUFF_BITS + 1];
-        for &len in lengths {
-            let l = usize::from(len);
-            if l > MAX_HUFF_BITS {
-                return Err("invalid Huffman code length".into());
-            }
-            if l > 0 {
-                counts[l] = counts[l]
-                    .checked_add(1)
-                    .ok_or_else(|| "Huffman symbol count overflow".to_string())?;
-            }
-        }
-        let total: usize = counts[1..].iter().map(|&c| usize::from(c)).sum();
-        if total == 0 {
-            if allow_empty {
-                return Ok(Self {
-                    counts,
-                    symbols: Vec::new(),
-                });
-            }
-            return Err("empty Huffman table".into());
-        }
-
-        // Check for oversubscribed tree (Kraft sum > 1).
-        let mut left: i32 = 1;
-        for &c in &counts[1..] {
-            left = (left << 1) - i32::from(c);
-            if left < 0 {
-                return Err("oversubscribed Huffman table".into());
-            }
-        }
-        if left > 0 && !(total == 1 && counts[1] == 1) {
-            // Standard DEFLATE allows incomplete 1-symbol tables (length 1) for distance codes;
-            // reject other incomplete tables unless single-symbol.
-            if total != 1 {
-                return Err("incomplete Huffman table".into());
-            }
-        }
-
-        let mut offsets = [0u16; MAX_HUFF_BITS + 1];
-        let mut acc: u16 = 0;
-        for bits in 1..=MAX_HUFF_BITS {
-            offsets[bits] = acc;
-            acc = acc.saturating_add(counts[bits]);
-        }
-        let mut symbols = vec![0u16; total];
-        for (sym, &len) in lengths.iter().enumerate() {
-            let l = usize::from(len);
-            if l > 0 {
-                let idx = usize::from(offsets[l]);
-                symbols[idx] = sym as u16;
-                offsets[l] += 1;
-            }
-        }
-        Ok(Self { counts, symbols })
-    }
-
-    fn decode(&self, reader: &mut BitReader<'_>) -> Result<u16, String> {
-        if self.symbols.is_empty() {
-            return Err("invalid symbol in empty Huffman table".into());
-        }
-        let mut code: i32 = 0;
-        let mut first: i32 = 0;
-        let mut index: i32 = 0;
-        for len in 1..=MAX_HUFF_BITS {
-            let bit = reader.read_bits(1)? as i32;
-            code |= bit;
-            let count = i32::from(self.counts[len]);
-            if code - count < first {
-                let sym_idx = (index + (code - first)) as usize;
-                return self
-                    .symbols
-                    .get(sym_idx)
-                    .copied()
-                    .ok_or_else(|| "invalid Huffman symbol".into());
-            }
-            index += count;
-            first = (first + count) << 1;
-            code <<= 1;
-        }
-        Err("invalid Huffman code".into())
-    }
-}
-
-fn fixed_huffman_tables() -> Result<(HuffmanTable, HuffmanTable), String> {
-    let mut litlen = [0u8; 288];
-    litlen[..=143].fill(8);
-    litlen[144..=255].fill(9);
-    litlen[256..=279].fill(7);
-    litlen[280..=287].fill(8);
-    let dist = [5u8; 32];
-    Ok((
-        HuffmanTable::from_lengths(&litlen, false)?,
-        HuffmanTable::from_lengths(&dist, false)?,
-    ))
-}
-
-fn read_dynamic_huffman_tables(
-    reader: &mut BitReader<'_>,
-) -> Result<(HuffmanTable, HuffmanTable), String> {
-    const CL_ORDER: [usize; 19] = [
-        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-    ];
-    let hlit = (reader.read_bits(5)? as usize) + 257;
-    let hdist = (reader.read_bits(5)? as usize) + 1;
-    let hclen = (reader.read_bits(4)? as usize) + 4;
-    if hlit > 286 || hdist > 32 {
-        return Err("invalid dynamic Huffman header counts".into());
-    }
-    let mut cl_lens = [0u8; 19];
-    for &idx in &CL_ORDER[..hclen] {
-        cl_lens[idx] = reader.read_bits(3)? as u8;
-    }
-    let cl_table = HuffmanTable::from_lengths(&cl_lens, false)?;
-    let total = hlit + hdist;
-    let mut lengths = Vec::with_capacity(total);
-    while lengths.len() < total {
-        let sym = cl_table.decode(reader)?;
-        match sym {
-            0..=15 => lengths.push(sym as u8),
-            16 => {
-                let prev = *lengths
-                    .last()
-                    .ok_or_else(|| "dynamic Huffman repeat with no previous length".to_string())?;
-                let rep = (reader.read_bits(2)? as usize) + 3;
-                if lengths.len() + rep > total {
-                    return Err("dynamic Huffman length overflow".into());
-                }
-                lengths.resize(lengths.len() + rep, prev);
-            }
-            17 => {
-                let rep = (reader.read_bits(3)? as usize) + 3;
-                if lengths.len() + rep > total {
-                    return Err("dynamic Huffman zero-repeat overflow".into());
-                }
-                lengths.resize(lengths.len() + rep, 0);
-            }
-            18 => {
-                let rep = (reader.read_bits(7)? as usize) + 11;
-                if lengths.len() + rep > total {
-                    return Err("dynamic Huffman long-zero-repeat overflow".into());
-                }
-                lengths.resize(lengths.len() + rep, 0);
-            }
-            _ => return Err("invalid code-length Huffman symbol".into()),
-        }
-    }
-    if lengths[256] == 0 {
-        return Err("dynamic Huffman table missing end-of-block symbol".into());
-    }
-    let litlen = HuffmanTable::from_lengths(&lengths[..hlit], false)?;
-    let dist = HuffmanTable::from_lengths(&lengths[hlit..], true)?;
-    Ok((litlen, dist))
-}
-
-fn inflate_deflate_member(
-    input: &[u8],
-    out: &mut Vec<u8>,
-    max_total_bytes: usize,
-) -> Result<usize, String> {
-    const LEN_BASE: [usize; 29] = [
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-        131, 163, 195, 227, 258,
-    ];
-    const LEN_EXTRA: [u32; 29] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-    ];
-    const DIST_BASE: [usize; 30] = [
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-    ];
-    const DIST_EXTRA: [u32; 30] = [
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
-        13, 13,
-    ];
-
-    let member_start = out.len();
-    let mut reader = BitReader::new(input);
-    loop {
-        let bfinal = reader.read_bits(1)?;
-        let btype = reader.read_bits(2)?;
-        match btype {
-            0 => {
-                reader.align_byte();
-                let len = reader.read_aligned_u16_le()?;
-                let nlen = reader.read_aligned_u16_le()?;
-                if len != !nlen {
-                    return Err("corrupt stored deflate block length complement".into());
-                }
-                let len_usize = usize::from(len);
-                if out.len().saturating_add(len_usize) > max_total_bytes {
-                    return Err("EFBIG: archive exceeds uncompressed byte budget".into());
-                }
-                reader.read_aligned_bytes(len_usize, out)?;
-            }
-            1 | 2 => {
-                let (litlen, dist_tbl) = if btype == 1 {
-                    fixed_huffman_tables()?
-                } else {
-                    read_dynamic_huffman_tables(&mut reader)?
-                };
-                loop {
-                    let sym = litlen.decode(&mut reader)?;
-                    if sym < 256 {
-                        if out.len() >= max_total_bytes {
-                            return Err("EFBIG: archive exceeds uncompressed byte budget".into());
-                        }
-                        out.push(sym as u8);
-                    } else if sym == 256 {
-                        break;
-                    } else if sym <= 285 {
-                        let lidx = usize::from(sym - 257);
-                        let extra = reader.read_bits(LEN_EXTRA[lidx])? as usize;
-                        let length = LEN_BASE[lidx] + extra;
-                        let dsym = dist_tbl.decode(&mut reader)?;
-                        if dsym >= 30 {
-                            return Err("invalid deflate distance symbol".into());
-                        }
-                        let didx = usize::from(dsym);
-                        let dextra = reader.read_bits(DIST_EXTRA[didx])? as usize;
-                        let distance = DIST_BASE[didx] + dextra;
-                        let member_len = out.len() - member_start;
-                        if distance == 0 || distance > member_len {
-                            return Err("deflate back-reference exceeds window".into());
-                        }
-                        if out.len().saturating_add(length) > max_total_bytes {
-                            return Err("EFBIG: archive exceeds uncompressed byte budget".into());
-                        }
-                        for _ in 0..length {
-                            let b = out[out.len() - distance];
-                            out.push(b);
-                        }
-                    } else {
-                        return Err("invalid deflate literal/length symbol".into());
-                    }
-                }
-            }
-            _ => return Err("invalid deflate block type".into()),
-        }
-        if bfinal != 0 {
-            break;
-        }
-    }
-    reader.align_byte();
-    Ok(reader.consumed_bytes())
-}
-
-fn gunzip_bounded(input: &[u8], max_uncompressed: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < input.len() {
-        if input.len() - pos < 18 {
-            return Err("truncated gzip member".into());
-        }
-        if input[pos] != 0x1f || input[pos + 1] != 0x8b {
-            return Err("invalid gzip magic".into());
-        }
-        if input[pos + 2] != 8 {
-            return Err("unsupported gzip compression method".into());
-        }
-        let flg = input[pos + 3];
-        if flg & 0xe0 != 0 {
-            return Err("invalid gzip reserved flag bits".into());
-        }
-        pos += 10;
-        if flg & 0x04 != 0 {
-            if input.len() - pos < 2 {
-                return Err("truncated gzip FEXTRA length".into());
-            }
-            let xlen = usize::from(u16::from_le_bytes([input[pos], input[pos + 1]]));
-            pos += 2;
-            if input.len() - pos < xlen {
-                return Err("truncated gzip FEXTRA payload".into());
-            }
-            pos += xlen;
-        }
-        if flg & 0x08 != 0 {
-            let nul = input[pos..]
-                .iter()
-                .position(|&b| b == 0)
-                .ok_or_else(|| "unterminated gzip FNAME".to_string())?;
-            pos += nul + 1;
-        }
-        if flg & 0x10 != 0 {
-            let nul = input[pos..]
-                .iter()
-                .position(|&b| b == 0)
-                .ok_or_else(|| "unterminated gzip FCOMMENT".to_string())?;
-            pos += nul + 1;
-        }
-        if flg & 0x02 != 0 {
-            if input.len() - pos < 2 {
-                return Err("truncated gzip FHCRC".into());
-            }
-            pos += 2;
-        }
-
-        let member_start = out.len();
-        let consumed = inflate_deflate_member(&input[pos..], &mut out, max_uncompressed)?;
-        pos += consumed;
-        if input.len() - pos < 8 {
-            return Err("truncated gzip trailer".into());
-        }
-        let want_crc = u32::from_le_bytes([
-            input[pos],
-            input[pos + 1],
-            input[pos + 2],
-            input[pos + 3],
-        ]);
-        let want_isize = u32::from_le_bytes([
-            input[pos + 4],
-            input[pos + 5],
-            input[pos + 6],
-            input[pos + 7],
-        ]);
-        pos += 8;
-        let member_slice = &out[member_start..];
-        let got_crc = crc32_ieee(member_slice);
-        let got_isize = (member_slice.len() & 0xffff_ffff) as u32;
-        if got_crc != want_crc || got_isize != want_isize {
-            return Err("gzip CRC32/ISIZE verification failed".into());
-        }
-    }
-    Ok(out)
-}
-
-// ============================================================================
-// POSIX ustar / GNU / PAX Tar Parser -> Vec<CowPackEntry>
-// ============================================================================
-
-fn parse_tar_num(field: &[u8]) -> Result<u64, String> {
-    if field.is_empty() {
-        return Ok(0);
-    }
-    // GNU base-256 (high bit set on first byte).
-    if field[0] & 0x80 != 0 {
-        if field[0] & 0x40 != 0 {
-            return Err("negative GNU base-256 tar header number".into());
-        }
-        let mut val: u64 = u64::from(field[0] & 0x7f);
-        for &b in &field[1..] {
-            val = val
-                .checked_shl(8)
-                .and_then(|v| v.checked_add(u64::from(b)))
-                .ok_or_else(|| "tar header base-256 overflow".to_string())?;
-        }
-        return Ok(val);
-    }
-    let trimmed = field
-        .iter()
-        .take_while(|&&b| b != 0)
-        .copied()
-        .collect::<Vec<u8>>();
-    let s = std::str::from_utf8(&trimmed)
-        .map_err(|_| "non-UTF-8 numeric tar header field".to_string())?
-        .trim();
-    if s.is_empty() {
-        return Ok(0);
-    }
-    u64::from_str_radix(s, 8).map_err(|_| format!("invalid octal tar field '{s}'"))
-}
-
-fn verify_tar_checksum(block: &[u8; 512]) -> Result<(), String> {
-    let want = parse_tar_num(&block[148..156])?;
-    let mut unsigned_sum: u64 = 0;
-    let mut signed_sum: i64 = 0;
-    for (i, &b) in block.iter().enumerate() {
-        let eff = if (148..156).contains(&i) { b' ' } else { b };
-        unsigned_sum += u64::from(eff);
-        signed_sum += i64::from(eff as i8);
-    }
-    if unsigned_sum == want || (signed_sum >= 0 && (signed_sum as u64) == want) {
-        Ok(())
+fn map_archive_io_err(exceeded: &Cell<bool>, context: &str, err: io::Error) -> String {
+    if exceeded.get() {
+        "EFBIG: archive exceeds uncompressed byte budget".into()
     } else {
-        Err("corrupt tar header checksum".into())
+        format!("{context}: {err}")
     }
-}
-
-fn cstr_slice(field: &[u8]) -> &[u8] {
-    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    &field[..end]
 }
 
 fn parse_pax_records(
@@ -694,6 +282,128 @@ fn remove_subtree_from_map(entries: &mut BTreeMap<String, CowPackEntry>, rel: &s
     }
 }
 
+fn parse_pax_size(raw: &[u8]) -> Result<u64, String> {
+    let s = std::str::from_utf8(raw).map_err(|_| "EINVAL: non-UTF-8 PAX size".to_string())?;
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("EINVAL: invalid PAX size '{s}'"));
+    }
+    s.parse::<u64>()
+        .map_err(|_| format!("EFBIG: PAX size overflow '{s}'"))
+}
+
+fn effective_entry_size(
+    header: &tar::Header,
+    local_pax: Option<&BTreeMap<String, Vec<u8>>>,
+    global_pax: &BTreeMap<String, Vec<u8>>,
+) -> Result<u64, String> {
+    if let Some(raw) = local_pax.and_then(|m| m.get("size")) {
+        return parse_pax_size(raw);
+    }
+    if let Some(raw) = global_pax.get("size") {
+        return parse_pax_size(raw);
+    }
+    header
+        .entry_size()
+        .map_err(|e| format!("invalid tar entry size: {e}"))
+}
+
+fn read_tar_header<R: Read>(
+    reader: &mut R,
+    exceeded: &Cell<bool>,
+) -> Result<Option<tar::Header>, String> {
+    let mut header = tar::Header::new_old();
+    let buf = header.as_mut_bytes();
+    let mut read = 0usize;
+    while read < buf.len() {
+        match reader.read(&mut buf[read..]) {
+            Ok(0) => {
+                if read == 0 {
+                    return Ok(None);
+                }
+                return Err("truncated tar header".into());
+            }
+            Ok(n) => read += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(map_archive_io_err(exceeded, "corrupt tar header", e)),
+        }
+    }
+    if buf.iter().all(|&b| b == 0) {
+        return Ok(None);
+    }
+    let sum = buf[..148]
+        .iter()
+        .chain(&buf[156..])
+        .fold(0u32, |acc, &b| acc + u32::from(b))
+        + 8 * 32;
+    let cksum = header
+        .cksum()
+        .map_err(|e| format!("invalid tar header checksum: {e}"))?;
+    if sum != cksum {
+        return Err("archive header checksum mismatch".into());
+    }
+    Ok(Some(header))
+}
+
+fn skip_exact_bytes<R: Read>(
+    reader: &mut R,
+    mut remaining: u64,
+    exceeded: &Cell<bool>,
+    what: &str,
+) -> Result<(), String> {
+    let mut scratch = [0u8; 4096];
+    while remaining > 0 {
+        let want = (remaining as usize).min(scratch.len());
+        match reader.read(&mut scratch[..want]) {
+            Ok(0) => return Err(format!("truncated {what}")),
+            Ok(n) => remaining -= n as u64,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(map_archive_io_err(exceeded, what, e)),
+        }
+    }
+    Ok(())
+}
+
+fn read_padded_payload<R: Read>(
+    reader: &mut R,
+    size: u64,
+    exceeded: &Cell<bool>,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    let size_usize =
+        usize::try_from(size).map_err(|_| format!("EFBIG: {what} size overflow"))?;
+    let mut payload = Vec::with_capacity(size_usize);
+    let mut remaining = size_usize;
+    let mut chunk = [0u8; 8192];
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => return Err(format!("truncated {what}")),
+            Ok(n) => {
+                payload.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(map_archive_io_err(exceeded, what, e)),
+        }
+    }
+    let pad = (512 - (size % 512)) % 512;
+    skip_exact_bytes(reader, pad, exceeded, "tar entry padding")?;
+    Ok(payload)
+}
+
+fn skip_padded_payload<R: Read>(
+    reader: &mut R,
+    size: u64,
+    exceeded: &Cell<bool>,
+    what: &str,
+) -> Result<(), String> {
+    let padded = size
+        .checked_add(511)
+        .map(|v| v & !511)
+        .ok_or_else(|| format!("EFBIG: {what} size overflow"))?;
+    skip_exact_bytes(reader, padded, exceeded, what)
+}
+
 /// Read an OCI `.tar` or `.tar.gz` archive directly into [`CowPackEntry`] records for a
 /// `sysext` or `confext` extension image, preserving valid `.wh.<name>` whiteouts and
 /// `.wh..wh..opq` opaque markers while enforcing all archive safety and extension security rules.
@@ -706,17 +416,17 @@ pub(super) fn read_extension_tar_entries(
     let max_uncompressed = opts
         .max_layer_uncompressed_bytes
         .min(opts.max_total_uncompressed_bytes);
-    let max_uncompressed_usize = usize::try_from(max_uncompressed).unwrap_or(usize::MAX);
-    let decompressed_owned: Vec<u8>;
-    let tar_bytes: &[u8] = if is_gzip(raw) {
-        decompressed_owned = gunzip_bounded(raw, max_uncompressed_usize)?;
-        &decompressed_owned
+    if !is_gzip(raw) && raw.len() as u64 > max_uncompressed {
+        return Err("EFBIG: tar archive exceeds uncompressed byte budget".into());
+    }
+
+    let exceeded = Rc::new(Cell::new(false));
+    let reader: Box<dyn Read + '_> = if is_gzip(raw) {
+        Box::new(MultiGzDecoder::new(Cursor::new(raw)))
     } else {
-        if raw.len() as u64 > max_uncompressed {
-            return Err("EFBIG: tar archive exceeds uncompressed byte budget".into());
-        }
-        raw
+        Box::new(Cursor::new(raw))
     };
+    let mut budget = BudgetReader::new(reader, max_uncompressed, Rc::clone(&exceeded));
 
     let max_inodes = pack_limits.max_inodes.min(opts.max_inodes as u64);
     let max_file_bytes = pack_limits.max_file_bytes.min(opts.max_file_bytes);
@@ -725,32 +435,13 @@ pub(super) fn read_extension_tar_entries(
 
     let mut entries: BTreeMap<String, CowPackEntry> = BTreeMap::new();
     let mut global_pax: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut next_pax: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut next_gnu_longname: Option<Vec<u8>> = None;
-    let mut next_gnu_longlink: Option<Vec<u8>> = None;
-
-    let mut pos = 0usize;
+    let mut pending_pax: Option<BTreeMap<String, Vec<u8>>> = None;
+    let mut pending_long_name: Option<Vec<u8>> = None;
+    let mut pending_long_link: Option<Vec<u8>> = None;
     let mut total_entries = 0usize;
     let mut total_payload_bytes: u64 = 0;
 
-    while pos < tar_bytes.len() {
-        if tar_bytes.len() - pos < 512 {
-            return Err("truncated tar header block".into());
-        }
-        let block: &[u8; 512] = tar_bytes[pos..pos + 512]
-            .try_into()
-            .map_err(|_| "tar header slice mismatch".to_string())?;
-        pos += 512;
-
-        if block.iter().all(|&b| b == 0) {
-            // Two consecutive zero blocks mark end-of-archive (or trailing zero blocks).
-            if pos + 512 <= tar_bytes.len() && tar_bytes[pos..pos + 512].iter().all(|&b| b == 0) {
-                break;
-            }
-            continue;
-        }
-        verify_tar_checksum(block)?;
-
+    while let Some(header) = read_tar_header(&mut budget, &exceeded)? {
         total_entries += 1;
         if total_entries > opts.max_entries {
             return Err(format!(
@@ -759,101 +450,103 @@ pub(super) fn read_extension_tar_entries(
             ));
         }
 
-        let typeflag = block[156];
-        let hdr_size = parse_tar_num(&block[124..136])?;
-        let effective_size = if let Some(pax_size) = next_pax
-            .get("size")
-            .or_else(|| global_pax.get("size"))
-            .filter(|_| !matches!(typeflag, b'x' | b'g' | b'L' | b'K'))
-        {
-            let s = std::str::from_utf8(pax_size)
-                .map_err(|_| "non-UTF-8 PAX size".to_string())?;
-            s.parse::<u64>()
-                .map_err(|_| format!("invalid PAX size '{s}'"))?
-        } else {
-            hdr_size
-        };
+        let etype = header.entry_type();
 
-        let size_usize =
-            usize::try_from(effective_size).map_err(|_| "EFBIG: tar entry size overflow".to_string())?;
-        let padded = size_usize
-            .checked_add(511)
-            .map(|n| n & !511)
-            .ok_or_else(|| "EFBIG: tar entry padding overflow".to_string())?;
-        if tar_bytes.len() - pos < padded {
-            return Err("truncated tar entry payload".into());
-        }
-        let payload = &tar_bytes[pos..pos + size_usize];
-        pos += padded;
-
-        match typeflag {
-            b'L' => {
-                if payload.len() > opts.max_path_bytes + 1 {
-                    return Err("ENAMETOOLONG: GNU longname exceeds path limit".into());
-                }
-                let trimmed = cstr_slice(payload);
-                next_gnu_longname = Some(trimmed.to_vec());
-                continue;
+        if etype == tar::EntryType::XGlobalHeader {
+            let sz = header
+                .entry_size()
+                .map_err(|e| format!("invalid PAX global header size: {e}"))?;
+            if sz > MAX_PAX_HEADER_BYTES as u64 {
+                return Err("EFBIG: PAX global header exceeds 256 KiB limit".into());
             }
-            b'K' => {
-                if payload.len() > opts.max_path_bytes + 1 {
-                    return Err("ENAMETOOLONG: GNU longlink exceeds path limit".into());
-                }
-                let trimmed = cstr_slice(payload);
-                next_gnu_longlink = Some(trimmed.to_vec());
-                continue;
-            }
-            b'x' => {
-                if payload.len() > MAX_PAX_HEADER_BYTES {
-                    return Err("EFBIG: PAX extended header exceeds 256 KiB limit".into());
-                }
-                parse_pax_records(payload, &mut next_pax)?;
-                continue;
-            }
-            b'g' => {
-                if payload.len() > MAX_PAX_HEADER_BYTES {
-                    return Err("EFBIG: PAX global header exceeds 256 KiB limit".into());
-                }
-                parse_pax_records(payload, &mut global_pax)?;
-                continue;
-            }
-            _ => {}
+            let payload = read_padded_payload(&mut budget, sz, &exceeded, "PAX global header")?;
+            parse_pax_records(&payload, &mut global_pax)?;
+            continue;
         }
 
-        let pax_entry = std::mem::take(&mut next_pax);
-        let gnu_name = next_gnu_longname.take();
-        let gnu_link = next_gnu_longlink.take();
+        if etype == tar::EntryType::XHeader {
+            if pending_pax.is_some() {
+                return Err("corrupt tar entry: duplicate PAX extended header".into());
+            }
+            let sz = header
+                .entry_size()
+                .map_err(|e| format!("invalid PAX extended header size: {e}"))?;
+            if sz > MAX_PAX_HEADER_BYTES as u64 {
+                return Err("EFBIG: PAX extended header exceeds 256 KiB limit".into());
+            }
+            let payload = read_padded_payload(&mut budget, sz, &exceeded, "PAX extended header")?;
+            let mut local = BTreeMap::new();
+            parse_pax_records(&payload, &mut local)?;
+            pending_pax = Some(local);
+            continue;
+        }
 
-        if matches!(typeflag, b'3' | b'4' | b'6') {
+        if etype == tar::EntryType::GNULongName {
+            if pending_long_name.is_some() {
+                return Err("corrupt tar entry: duplicate GNU long name header".into());
+            }
+            let sz = header
+                .entry_size()
+                .map_err(|e| format!("invalid GNU long name size: {e}"))?;
+            let max_gnu = (opts.max_path_bytes as u64).saturating_add(1);
+            if sz > max_gnu {
+                return Err("EINVAL: GNU long name exceeds maximum path length".into());
+            }
+            let mut payload = read_padded_payload(&mut budget, sz, &exceeded, "GNU long name")?;
+            while payload.last() == Some(&0) {
+                payload.pop();
+            }
+            pending_long_name = Some(payload);
+            continue;
+        }
+
+        if etype == tar::EntryType::GNULongLink {
+            if pending_long_link.is_some() {
+                return Err("corrupt tar entry: duplicate GNU long link header".into());
+            }
+            let sz = header
+                .entry_size()
+                .map_err(|e| format!("invalid GNU long link size: {e}"))?;
+            let max_gnu = (opts.max_path_bytes as u64).saturating_add(1);
+            if sz > max_gnu {
+                return Err("EINVAL: GNU long link exceeds maximum path length".into());
+            }
+            let mut payload = read_padded_payload(&mut budget, sz, &exceeded, "GNU long link")?;
+            while payload.last() == Some(&0) {
+                payload.pop();
+            }
+            pending_long_link = Some(payload);
+            continue;
+        }
+
+        let local_pax = pending_pax.take();
+        let long_name = pending_long_name.take();
+        let long_link = pending_long_link.take();
+
+        if matches!(
+            etype,
+            tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo
+        ) {
             return Err(
                 "EPERM: character device, block device, and FIFO entries are forbidden in extension tar archives"
                     .into(),
             );
         }
 
-        let raw_path_owned: Vec<u8> = if let Some(p) = pax_entry
-            .get("path")
-            .or_else(|| global_pax.get("path"))
-        {
+        let effective_size = effective_entry_size(&header, local_pax.as_ref(), &global_pax)?;
+
+        let raw_path_owned: Vec<u8> = if let Some(p) = local_pax.as_ref().and_then(|m| m.get("path")) {
             p.clone()
-        } else if let Some(p) = gnu_name {
-            p
+        } else if let Some(ln) = long_name {
+            ln
         } else {
-            let name_part = cstr_slice(&block[0..100]);
-            let is_ustar = &block[257..263] == b"ustar\0" || &block[257..263] == b"ustar ";
-            let prefix_part = if is_ustar {
-                cstr_slice(&block[345..500])
+            let path_bytes = header.path_bytes();
+            if path_bytes.is_empty()
+                && let Some(gp) = global_pax.get("path")
+            {
+                gp.clone()
             } else {
-                &[]
-            };
-            if prefix_part.is_empty() {
-                name_part.to_vec()
-            } else {
-                let mut combined = Vec::with_capacity(prefix_part.len() + 1 + name_part.len());
-                combined.extend_from_slice(prefix_part);
-                combined.push(b'/');
-                combined.extend_from_slice(name_part);
-                combined
+                path_bytes.into_owned()
             }
         };
 
@@ -863,6 +556,7 @@ pub(super) fn read_extension_tar_entries(
             opts.max_component_bytes,
         )?;
         if comps.is_empty() {
+            skip_padded_payload(&mut budget, effective_size, &exceeded, "tar root entry payload")?;
             continue;
         }
         if comps.len() > pack_limits.max_depth {
@@ -896,16 +590,13 @@ pub(super) fn read_extension_tar_entries(
                     class.as_str()
                 ));
             }
-            // Phase 4 R3 (R2-M27): In the OCI layer spec, `.wh..wh..opq` hides all prior-layer
-            // entries beneath `parent_rel` while preserving sibling entries in the SAME tar layer
-            // regardless of tar entry ordering. Setting `trusted.overlay.opaque = "y"` without
-            // deleting already-collected same-layer children ensures order independence.
             ensure_parent_dirs_in_map(&mut entries, parent_comps, max_inodes)?;
             if let Some(dir_entry) = entries.get_mut(&parent_rel) {
                 dir_entry
                     .xattrs
                     .insert("trusted.overlay.opaque".to_owned(), b"y".to_vec());
             }
+            skip_padded_payload(&mut budget, effective_size, &exceeded, "whiteout entry payload")?;
             continue;
         }
         if name.starts_with(".wh..wh.") {
@@ -958,10 +649,14 @@ pub(super) fn read_extension_tar_entries(
                     xattrs: BTreeMap::new(),
                 },
             );
+            skip_padded_payload(&mut budget, effective_size, &exceeded, "whiteout entry payload")?;
             continue;
         }
 
-        let raw_mode = (parse_tar_num(&block[100..108])? & 0o7777) as u16;
+        let raw_mode = (header
+            .mode()
+            .map_err(|e| format!("invalid tar mode field: {e}"))?
+            & 0o7777) as u16;
         if raw_mode & 0o6000 != 0 {
             match opts.setuid_policy {
                 SetuidPolicy::Reject => {
@@ -976,7 +671,10 @@ pub(super) fn read_extension_tar_entries(
         let mode = raw_mode & 0o1777;
 
         let mut xattrs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        for (k, v) in global_pax.iter().chain(pax_entry.iter()) {
+        for (k, v) in global_pax
+            .iter()
+            .chain(local_pax.iter().flat_map(|m| m.iter()))
+        {
             if let Some(xname) = k.strip_prefix("SCHILY.xattr.") {
                 if xname.is_empty() || xname.contains('\0') {
                     return Err("EINVAL: invalid PAX xattr name".into());
@@ -1002,8 +700,9 @@ pub(super) fn read_extension_tar_entries(
         ensure_parent_dirs_in_map(&mut entries, parent_comps, max_inodes)?;
         let rel = comps.join("/");
 
-        match typeflag {
-            b'5' => {
+        match etype {
+            tar::EntryType::Directory => {
+                skip_padded_payload(&mut budget, effective_size, &exceeded, "directory entry payload")?;
                 if let Some(existing) = entries.get_mut(&rel) {
                     if matches!(existing.kind, CowPackEntryKind::Directory) {
                         existing.mode = mode;
@@ -1032,7 +731,7 @@ pub(super) fn read_extension_tar_entries(
                     },
                 );
             }
-            b'0' | 0 | b'7' => {
+            tar::EntryType::Regular | tar::EntryType::Continuous => {
                 if effective_size > max_file_bytes {
                     return Err(format!(
                         "EFBIG: tar file '/{rel}' exceeds maximum file size ({max_file_bytes} bytes)"
@@ -1046,6 +745,8 @@ pub(super) fn read_extension_tar_entries(
                         "EFBIG: tar archive exceeds maximum total bytes ({max_total_bytes})"
                     ));
                 }
+                let payload =
+                    read_padded_payload(&mut budget, effective_size, &exceeded, "tar entry payload")?;
                 remove_subtree_from_map(&mut entries, &rel);
                 if (entries.len() as u64) + 2 > max_inodes {
                     return Err(format!(
@@ -1056,7 +757,7 @@ pub(super) fn read_extension_tar_entries(
                     rel.clone(),
                     CowPackEntry {
                         path: rel,
-                        kind: CowPackEntryKind::File(payload.to_vec()),
+                        kind: CowPackEntryKind::File(payload),
                         mode,
                         uid: 0,
                         gid: 0,
@@ -1065,17 +766,20 @@ pub(super) fn read_extension_tar_entries(
                     },
                 );
             }
-            b'2' => {
-                let raw_target: Vec<u8> = if let Some(lp) = pax_entry
-                    .get("linkpath")
-                    .or_else(|| global_pax.get("linkpath"))
-                {
-                    lp.clone()
-                } else if let Some(lp) = gnu_link {
-                    lp
-                } else {
-                    cstr_slice(&block[157..257]).to_vec()
-                };
+            tar::EntryType::Symlink => {
+                skip_padded_payload(&mut budget, effective_size, &exceeded, "symlink entry payload")?;
+                let raw_target: Vec<u8> =
+                    if let Some(lp) = local_pax.as_ref().and_then(|m| m.get("linkpath")) {
+                        lp.clone()
+                    } else if let Some(ll) = long_link {
+                        ll
+                    } else if let Some(lp) = header.link_name_bytes() {
+                        lp.into_owned()
+                    } else if let Some(lp) = global_pax.get("linkpath") {
+                        lp.clone()
+                    } else {
+                        Vec::new()
+                    };
                 let target = std::str::from_utf8(&raw_target)
                     .map_err(|_| "EINVAL: non-UTF-8 symlink target in tar".to_string())?
                     .to_owned();
@@ -1112,17 +816,20 @@ pub(super) fn read_extension_tar_entries(
                     },
                 );
             }
-            b'1' => {
-                let raw_target: Vec<u8> = if let Some(lp) = pax_entry
-                    .get("linkpath")
-                    .or_else(|| global_pax.get("linkpath"))
-                {
-                    lp.clone()
-                } else if let Some(lp) = gnu_link {
-                    lp
-                } else {
-                    cstr_slice(&block[157..257]).to_vec()
-                };
+            tar::EntryType::Link => {
+                skip_padded_payload(&mut budget, effective_size, &exceeded, "hardlink entry payload")?;
+                let raw_target: Vec<u8> =
+                    if let Some(lp) = local_pax.as_ref().and_then(|m| m.get("linkpath")) {
+                        lp.clone()
+                    } else if let Some(ll) = long_link {
+                        ll
+                    } else if let Some(lp) = header.link_name_bytes() {
+                        lp.into_owned()
+                    } else if let Some(lp) = global_pax.get("linkpath") {
+                        lp.clone()
+                    } else {
+                        Vec::new()
+                    };
                 let target_comps = normalize_tar_path_components(
                     &raw_target,
                     opts.max_path_bytes,
@@ -1183,11 +890,294 @@ pub(super) fn read_extension_tar_entries(
             }
             other => {
                 return Err(format!(
-                    "EINVAL: unsupported tar entry type 0x{other:02x} at '/{rel}'"
+                    "EINVAL: unsupported tar entry type 0x{:02x} at '/{rel}'",
+                    other.as_byte()
                 ));
             }
         }
     }
 
+    if pending_pax.is_some() || pending_long_name.is_some() || pending_long_link.is_some() {
+        return Err("corrupt tar entry: metadata header without following member".into());
+    }
+
+    budget.drain()?;
     Ok(entries.into_values().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    fn build_tar_bytes(f: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        f(&mut builder);
+        builder.into_inner().unwrap()
+    }
+
+    fn write_raw_ustar_entry(
+        out: &mut Vec<u8>,
+        path: &str,
+        body: &[u8],
+        mode: u32,
+        typeflag: u8,
+    ) {
+        let mut hdr = [0u8; 512];
+        hdr[..path.len()].copy_from_slice(path.as_bytes());
+        let mode_s = format!("{mode:07o}\0");
+        hdr[100..108].copy_from_slice(mode_s.as_bytes());
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let size_s = format!("{:011o}\0", body.len());
+        hdr[124..136].copy_from_slice(size_s.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].fill(b' ');
+        hdr[156] = typeflag;
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+        let chk = format!("{sum:06o}\0 ");
+        hdr[148..156].copy_from_slice(chk.as_bytes());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(body);
+        let rem = body.len() % 512;
+        if rem != 0 {
+            out.extend(std::iter::repeat_n(0u8, 512 - rem));
+        }
+    }
+
+    #[test]
+    fn enforces_gzip_bomb_budget_and_corrupt_crc_trailer() {
+        let tar_data = build_tar_bytes(|b| {
+            let mut h = tar::Header::new_ustar();
+            h.set_path("etc/app/big.bin").unwrap();
+            h.set_size(128 * 1024);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_cksum();
+            b.append(&h, Cursor::new(vec![0u8; 128 * 1024])).unwrap();
+        });
+        let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+        gz.write_all(&tar_data).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        assert!(gz_bytes.len() < 4096, "expected highly compressible payload");
+
+        // Tight uncompressed budget trips EFBIG immediately without full decompression.
+        let opts = OciTarImportOptions {
+            max_layer_uncompressed_bytes: 32 * 1024,
+            max_total_uncompressed_bytes: 32 * 1024,
+            ..Default::default()
+        };
+        let err = read_extension_tar_entries(
+            &gz_bytes,
+            DdiKind::Confext,
+            &opts,
+            &CowPackLimits::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("EFBIG"), "expected EFBIG, got {err}");
+
+        // Valid gzip passes with normal budget.
+        let ok = read_extension_tar_entries(
+            &gz_bytes,
+            DdiKind::Confext,
+            &OciTarImportOptions::default(),
+            &CowPackLimits::default(),
+        )
+        .unwrap();
+        assert!(ok.iter().any(|e| e.path == "etc/app/big.bin"));
+
+        // Corrupt gzip CRC-32 trailer fails closed during drain.
+        let mut corrupt_crc = gz_bytes.clone();
+        let idx = corrupt_crc.len() - 6;
+        corrupt_crc[idx] ^= 0xff;
+        assert!(
+            read_extension_tar_entries(
+                &corrupt_crc,
+                DdiKind::Confext,
+                &OciTarImportOptions::default(),
+                &CowPackLimits::default(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn enforces_pax_overflow_entry_cap_traversal_and_symlink_escape() {
+        // 1. Crafted PAX overflow before a regular entry fails cleanly without panicking.
+        let mut overflow_tar = Vec::new();
+        let pax_payload = format!("6 a=b\n{} c=d\n", usize::MAX);
+        write_raw_ustar_entry(
+            &mut overflow_tar,
+            "PaxHeader",
+            pax_payload.as_bytes(),
+            0o644,
+            b'x',
+        );
+        write_raw_ustar_entry(&mut overflow_tar, "etc/app/a.conf", b"ok\n", 0o644, b'0');
+        overflow_tar.extend(std::iter::repeat_n(0u8, 1024));
+        let err = read_extension_tar_entries(
+            &overflow_tar,
+            DdiKind::Confext,
+            &OciTarImportOptions::default(),
+            &CowPackLimits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("PAX record length out of bounds"),
+            "unexpected err={err}"
+        );
+
+        // 2. Entry count cap enforced.
+        let many = build_tar_bytes(|b| {
+            for i in 0..5 {
+                let mut h = tar::Header::new_ustar();
+                h.set_path(format!("etc/app/f{i}.conf")).unwrap();
+                h.set_size(1);
+                h.set_mode(0o644);
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_cksum();
+                b.append(&h, Cursor::new(b"x")).unwrap();
+            }
+        });
+        let cap_opts = OciTarImportOptions {
+            max_entries: 3,
+            ..Default::default()
+        };
+        let cap_err = read_extension_tar_entries(
+            &many,
+            DdiKind::Confext,
+            &cap_opts,
+            &CowPackLimits::default(),
+        )
+        .unwrap_err();
+        assert!(cap_err.contains("maximum entry count"), "cap_err={cap_err}");
+
+        // 3. Path traversal `..` rejected.
+        let mut trav = Vec::new();
+        write_raw_ustar_entry(&mut trav, "etc/../escape.conf", b"no", 0o644, b'0');
+        trav.extend(std::iter::repeat_n(0u8, 1024));
+        let trav_err = read_extension_tar_entries(
+            &trav,
+            DdiKind::Confext,
+            &OciTarImportOptions::default(),
+            &CowPackLimits::default(),
+        )
+        .unwrap_err();
+        assert!(trav_err.contains("path traversal"), "trav_err={trav_err}");
+
+        // 4. Relative symlink escape rejected.
+        let mut sym = Vec::new();
+        let mut hdr = [0u8; 512];
+        let name = b"etc/app/badlink";
+        hdr[..name.len()].copy_from_slice(name);
+        hdr[100..108].copy_from_slice(b"0000777\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        hdr[124..136].copy_from_slice(b"00000000000\0");
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].fill(b' ');
+        hdr[156] = b'2';
+        let target = b"../../../etc/shadow";
+        hdr[157..157 + target.len()].copy_from_slice(target);
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+        let chk = format!("{sum:06o}\0 ");
+        hdr[148..156].copy_from_slice(chk.as_bytes());
+        sym.extend_from_slice(&hdr);
+        sym.extend(std::iter::repeat_n(0u8, 1024));
+        let sym_err = read_extension_tar_entries(
+            &sym,
+            DdiKind::Confext,
+            &OciTarImportOptions::default(),
+            &CowPackLimits::default(),
+        )
+        .unwrap_err();
+        assert!(sym_err.contains("escapes archive root"), "sym_err={sym_err}");
+
+        // 5. Oversized PAX extended header rejected BEFORE buffering (even when header declares huge size with no body).
+        let mut huge_pax = Vec::new();
+        let mut pax_hdr = tar::Header::new_ustar();
+        pax_hdr.set_path("PaxHeader").unwrap();
+        pax_hdr.set_size((MAX_PAX_HEADER_BYTES as u64) + 1);
+        pax_hdr.set_mode(0o644);
+        pax_hdr.set_entry_type(tar::EntryType::XHeader);
+        pax_hdr.set_cksum();
+        huge_pax.extend_from_slice(pax_hdr.as_bytes());
+        let huge_pax_err = read_extension_tar_entries(
+            &huge_pax,
+            DdiKind::Confext,
+            &OciTarImportOptions::default(),
+            &CowPackLimits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            huge_pax_err.contains("256 KiB"),
+            "expected pre-allocation 256 KiB rejection, got {huge_pax_err}"
+        );
+
+        // 6. Oversized GNU long name rejected BEFORE buffering.
+        let mut huge_gnu = Vec::new();
+        let mut gnu_hdr = tar::Header::new_gnu();
+        gnu_hdr.set_path("././@LongLink").unwrap();
+        gnu_hdr.set_size(100_000);
+        gnu_hdr.set_mode(0o644);
+        gnu_hdr.set_entry_type(tar::EntryType::GNULongName);
+        gnu_hdr.set_cksum();
+        huge_gnu.extend_from_slice(gnu_hdr.as_bytes());
+        let huge_gnu_err = read_extension_tar_entries(
+            &huge_gnu,
+            DdiKind::Confext,
+            &OciTarImportOptions::default(),
+            &CowPackLimits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            huge_gnu_err.contains("maximum path length"),
+            "expected pre-allocation GNU long name rejection, got {huge_gnu_err}"
+        );
+
+        // 7. Malformed PAX `size` fails closed (never silently falls back to octal header size).
+        let mut bad_pax_size = Vec::new();
+        let bad_pax_body = b"15 size=notnum\n";
+        write_raw_ustar_entry(&mut bad_pax_size, "PaxHeader", bad_pax_body, 0o644, b'x');
+        write_raw_ustar_entry(&mut bad_pax_size, "etc/app/x.conf", b"ok\n", 0o644, b'0');
+        bad_pax_size.extend(std::iter::repeat_n(0u8, 1024));
+        let bad_size_err = read_extension_tar_entries(
+            &bad_pax_size,
+            DdiKind::Confext,
+            &OciTarImportOptions::default(),
+            &CowPackLimits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            bad_size_err.contains("invalid PAX size"),
+            "expected strict PAX size rejection, got {bad_size_err}"
+        );
+
+        // 8. PAX/GNU metadata headers count toward `max_entries`.
+        let mut pax_count_tar = Vec::new();
+        write_raw_ustar_entry(&mut pax_count_tar, "PaxHeader", b"6 a=1\n", 0o644, b'x');
+        write_raw_ustar_entry(&mut pax_count_tar, "etc/app/x.conf", b"ok\n", 0o644, b'0');
+        pax_count_tar.extend(std::iter::repeat_n(0u8, 1024));
+        let one_entry_opts = OciTarImportOptions {
+            max_entries: 1,
+            ..Default::default()
+        };
+        let meta_cap_err = read_extension_tar_entries(
+            &pax_count_tar,
+            DdiKind::Confext,
+            &one_entry_opts,
+            &CowPackLimits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            meta_cap_err.contains("maximum entry count"),
+            "expected metadata headers counted against max_entries, got {meta_cap_err}"
+        );
+    }
 }

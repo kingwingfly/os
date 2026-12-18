@@ -1279,16 +1279,6 @@ async fn prepare_luks2_token_io(
     Ok(io)
 }
 
-#[allow(dead_code)]
-async fn write_luks2_token_to_file(
-    file: &FileRef,
-    token_id: &str,
-    token_value: Value,
-) -> Result<(), Error> {
-    let io = prepare_luks2_token_io(file, token_id, token_value).await?;
-    io.commit_fsynced(file).await
-}
-
 /// Best-effort reconcile & prune any pending rotation candidate pair or stale LUKS2 keyslots for
 /// `(user_name, luks_uuid)` (`R3-H2` + `R4-H4` + `R5-H10`), combining in-memory state with durable
 /// root-owned `/var/lib/os/homed/<user>.pending-keyslots.json`. Strictly verifies the on-disk

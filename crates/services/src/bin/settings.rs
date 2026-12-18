@@ -911,7 +911,7 @@ impl SettingsApp {
                             self.core.busy = false;
                             self.core.notice = None;
                             self.core.error = Some(format!(
-                                "Created claim \"{org_slug}/{namespace_slug}/{slug}\", but Make Bootable (os-strap) failed: {err}"
+                                "Created claim \"{org_slug}/{namespace_slug}/{slug}\", but Make Bootable failed: {err}"
                             ));
                             self.core.bump_feedback();
                             self.push_snapshot()?;
@@ -2954,7 +2954,7 @@ fn bootstrap_sysroot_stage1(
     use abi::sysroot::SysrootBacking;
     validate_sysroot_coords(org_slug, namespace_slug, slug)?;
     if matches!(backing, SysrootBacking::Oci) {
-        return Err("Cannot run os-strap on an immutable OCI sysroot.".into());
+        return Err("Cannot bootstrap an immutable OCI sysroot.".into());
     }
     let attached = attach_sysroot_via_cloud_ctl(
         org_slug,
@@ -2977,7 +2977,8 @@ fn bootstrap_sysroot_stage1(
         backing.as_str()
     );
     let argv = vec![
-        "/usr/bin/os-strap".to_owned(),
+        "/usr/bin/sysrootctl".to_owned(),
+        "init-root".to_owned(),
         expected_mp.clone(),
         "--root".to_owned(),
         root_spec,
@@ -2986,13 +2987,13 @@ fn bootstrap_sysroot_stage1(
         "--verify-bootable".to_owned(),
     ];
     let child = os_posix::process::spawn(&argv, os_posix::process::Stdin::Null)
-        .map_err(|e| format!("failed to launch os-strap: {e}"))?;
+        .map_err(|e| format!("failed to launch sysrootctl init-root: {e}"))?;
     let status = child
         .wait()
-        .map_err(|e| format!("os-strap wait failed: {e}"))?;
+        .map_err(|e| format!("sysrootctl init-root wait failed: {e}"))?;
     if status.code() != Some(0) {
         return Err(format!(
-            "os-strap --verify-bootable failed (status {})",
+            "sysrootctl init-root --verify-bootable failed (status {})",
             status.code().unwrap_or(1)
         ));
     }

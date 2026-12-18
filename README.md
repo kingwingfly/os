@@ -1,13 +1,13 @@
 # OS
 
-A local-first POSIX operating system that boots offline in a browser tab (WebAssembly + `os-cowfs` v2 + WASI/WASIX) and runs the same portable Rust kernel on native Linux (`os-native`), with opt-in multi-sysroot Cloud storage, Pure-PQC (CNSA 2.0) security, GCP-style Cloud IAM, Varlink IPC, and Kubernetes/containerd integration.
+A local-first POSIX operating system that boots offline in a browser tab (WebAssembly + `os-cowfs` + WASI/WASIX) and runs the same portable Rust kernel on native Linux (`os-native`), with opt-in multi-sysroot Cloud storage, Pure-PQC security, GCP-style Cloud IAM, Varlink IPC, and Kubernetes/containerd integration.
 
 ## Highlights
 
-- **Offline-first Amutable boot** — 3-stage boot (`Stage 0` → `Stage 1` initramfs, UKI `LockedBootPolicy`, interactive LUKS2 `/etc/crypttab` → `switch_root` → `Stage 2` PID 1 `/usr/bin/init`) onto `os-cowfs` v2 (`@` + `@var` + `@home` + independent `/boot` ESP) with read-only `/`, `/usr`, `/opt`, `/etc`, Pure-PQC v4 dual-signed images (`ML-DSA-87 + SLH-DSA-SHA2-256s`, SHA-384), `systemd-homed`, `systemd-sysext`/`confext`, `systemd-repart`, `updatectl`, `systemd-soft-reboot`, and cryptographic `systemd-factory-reset`.
-- **Real POSIX userspace** — Dedicated kernel Worker owning the VFS, mount namespaces, UNIX 98 PTYs, pipes, `AF_UNIX` sockets, local cgroup v2, and Varlink IPC (`/run/systemd/io.systemd.*`). Runs `1 process = 1 Web Worker` with **157** applets (`77` coreutils + `80` utilities), `/bin/sh` (`dash`), and `/usr/bin/osh`.
-- **Sandboxed Wayland-style desktop (`Boundary::Gui` v1)** — Supervised `/usr/bin/compositor` and `/usr/bin/desktop-shell` hosting **8** native WASI apps (**Terminal**, **Files**, **Mounts**, **Editor**, **Preview**, **Settings**, **Present**, **System Monitor**) in opaque-origin sandboxed iframes (`Document`) or `OffscreenCanvas` (`Pixel`), unified Portal IPC, and `/login.html` greeter.
-- **Opt-in Cloud, IAM, & Native/Cluster parity** — Clean local boots start offline with zero cloud traffic. Explicit **Cloud Sign-In** (`ServiceAuth v2`) unlocks equal-account personal workspaces, generation-bound multi-sysroot CloudFS/CowFS, GCP-style Cloud IAM, pure WebSocket control channels + Present, and Remote Varlink. Native `os-native` adds TPM 2.0 measured boot (`os-tpm2`), native TLS 1.3, OCI v1.1 registry, `ClusterState` + `kubelet`, CSI v1.9 (`os-csi` + `os-nbd`), `containerd-shim-os-v1`, `netd`, and L3 overlay + `os-cni`.
+- **Offline-first Amutable boot** — 3-stage boot (`Stage 0` → `Stage 1` initramfs, UKI `LockedBootPolicy`, interactive LUKS2 `/etc/crypttab` → `switch_root` → `Stage 2` PID 1 `/usr/bin/init`) onto `os-cowfs` (`@` + `@var` + `@home` + independent `/boot` ESP) with read-only `/`, `/usr`, `/opt`, `/etc`, Pure-PQC dual-signed images (`ML-DSA-87 + SLH-DSA-SHA2-256s`, SHA-384), `systemd-homed`, `systemd-sysext`/`confext`, `systemd-repart`, `updatectl`, `systemd-soft-reboot`, and cryptographic `systemd-factory-reset`.
+- **Real POSIX userspace** — Dedicated kernel Worker owning the VFS, mount namespaces, UNIX 98 PTYs, pipes, `AF_UNIX` sockets, local cgroup v2, and Varlink IPC (`/run/systemd/io.systemd.*`). Runs `1 process = 1 Web Worker` with **156** applets (`77` coreutils + `79` utilities), `/bin/sh` (`dash`), and `/usr/bin/osh`.
+- **Sandboxed Wayland-style desktop (`Boundary::Gui`)** — Supervised `/usr/bin/compositor` and `/usr/bin/desktop-shell` hosting **8** native WASI apps (**Terminal**, **Files**, **Mounts**, **Editor**, **Preview**, **Settings**, **Present**, **System Monitor**) in opaque-origin sandboxed iframes (`Document`) or `OffscreenCanvas` (`Pixel`), unified Portal IPC, and `/login.html` greeter.
+- **Opt-in Cloud, IAM, & Native/Cluster parity** — Clean local boots start offline with zero cloud traffic. Explicit **Cloud Sign-In** (`ServiceAuth`) unlocks equal-account personal workspaces, generation-bound multi-sysroot CloudFS/CowFS, GCP-style Cloud IAM, pure WebSocket control channels + Present, and Remote Varlink. Native `os-native` adds native Linux desktop windowing (`os-native-gui`), TPM 2.0 measured boot (`os-tpm2`), native TLS 1.3, OCI v1.1 registry, `ClusterState` + `kubelet`, CSI v1.9 (`os-csi` + `os-nbd`), `containerd-shim-os-v1`, `netd`, and L3 overlay + `os-cni`.
 
 ## Quick Start
 
@@ -20,10 +20,10 @@ npm run build      # compile WASI/WASM binaries, dash, client-kernel, and web as
 npm run dev        # run local Worker + assets at http://127.0.0.1:8787
 ```
 
-Use `npm run build:web` for fast frontend-only rebuilds after a full build, `cargo xtask boot` + `cargo xtask sign` to assemble and dual-sign an offline v4 release bundle, and `npm run deploy` to deploy to Cloudflare Workers. To run the native Linux desktop directly over Wayland/X11 (`--mode desktop` or `--mode rootless`):
+Use `npm run build:web` for fast frontend-only rebuilds after a full build, `cargo xtask boot` + `cargo xtask sign` to assemble and dual-sign an offline release bundle, and `npm run deploy` to deploy to Cloudflare Workers. To run the native Linux desktop directly over Wayland/X11 (`--mode desktop` or `--mode rootless`):
 
 ```bash
-cargo run -p os-native-gui -- --bundle /path/to/release-bundle --state /path/to/state --mode desktop
+cargo run -p os-native-gui -- run --bundle /path/to/release-bundle --state /path/to/state --trust /path/to/trust.json --mode desktop
 ```
 
 ## Documentation
@@ -31,22 +31,22 @@ cargo run -p os-native-gui -- --bundle /path/to/release-bundle --state /path/to/
 | Document | Scope |
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | Maintainer & agent invariants, crate boundaries, build & verification commands |
-| [docs/architecture/contract.md](docs/architecture/contract.md) | Architecture Contract v2: core decisions, capability matrix, syscalls/ioctls, versioned boundaries |
+| [docs/architecture/contract.md](docs/architecture/contract.md) | Architecture Contract: core decisions, capability matrix, syscalls/ioctls, boundaries |
 | [docs/architecture/boot-and-roadmap.md](docs/architecture/boot-and-roadmap.md) | Stage 0–2 boot, UKI/`LockedBootPolicy`, blessing/soft-reboot/factory-reset, `repart`, `updatectl`, CLI tools, roadmap |
-| [docs/architecture/storage.md](docs/architecture/storage.md) | `os-cowfs` v2 & ZK encryption, `ImageFs`/`OverlayFs`, GPT/LUKS2, `systemd-homed`, `importctl`, `HostFs`/`HelperFs`/`CloudFs`/`ShareFs`, VFS |
-| [docs/architecture/gui-and-present.md](docs/architecture/gui-and-present.md) | `Boundary::Gui` v1 compositor, surfaces, Portal IPC, 8 native apps, greeter, pure WS channels & Present |
-| [docs/architecture/cloud-iam.md](docs/architecture/cloud-iam.md) | Equal accounts, multi-sysroot claims, org invites & ZK DEK rotation, Publisher Keys & v4 Catalog, IAM & Remote Varlink RBAC, PQC auth/OIDC |
-| [docs/architecture/cluster-and-network.md](docs/architecture/cluster-and-network.md) | `os-native`, Varlink IPC & OpenAPI, native TPM 2.0 vs `SoftwareVault`, OCI/Cluster/CSI/NBD/containerd, `netd`/overlay/SFrame/TLS 1.3, WASM gates |
+| [docs/architecture/storage.md](docs/architecture/storage.md) | `os-cowfs` & ZK encryption, `ImageFs`/`OverlayFs`, GPT/LUKS2, `systemd-homed`, `importctl`, `HostFs`/`HelperFs`/`CloudFs`/`ShareFs`, VFS |
+| [docs/architecture/gui-and-present.md](docs/architecture/gui-and-present.md) | `Boundary::Gui` compositor, surfaces, Portal IPC, 8 native apps, greeter, pure WS channels & Present, native Linux windowing |
+| [docs/architecture/cloud-iam.md](docs/architecture/cloud-iam.md) | Equal accounts, multi-sysroot claims, org invites & ZK DEK rotation, Publisher Keys & DDI Catalog, IAM & Remote Varlink RBAC, PQC auth/OIDC |
+| [docs/architecture/cluster-and-network.md](docs/architecture/cluster-and-network.md) | `os-native`, Varlink IPC & OpenAPI 3.1.0, native TPM 2.0 vs `SoftwareVault`, OCI/Cluster/CSI/NBD/containerd, `netd`/overlay/SFrame/TLS 1.3, WASM gates |
 | [docs/compat/README.md](docs/compat/README.md) & [matrix.md](docs/compat/matrix.md) | Linux vs OS conformance harness and recorded compatibility matrix |
 | [packages/dash/README.md](packages/dash/README.md) | Reproducible WASIX `/bin/sh` (`dash`) build & signal/job-control notes |
 
 ## Workspace Layout
 
-The Rust workspace has **39** crates (including `xtask`), plus a separate `crates/coreutils` workspace; browser host code and sandboxed app bundles live in `web/`.
+The Rust workspace has **43** crates (including `xtask`), plus a separate `crates/coreutils` workspace; browser host code and sandboxed app bundles live in `web/`.
 
-- **Protocol, Crypto, & Core**: `abi`, `core`, `posix`, `sha256`, `pqc-{common,verify,auth,tunnel}`, `image`, `luks2`, `gui-proto`, `net-policy`, `oci`, `cloud-iam`, `varlink`, `conformance`.
+- **Protocol, Crypto, & Core**: `abi`, `core`, `os-cli`, `os-text`, `os-ansi`, `posix`, `sha256`, `pqc-{common,verify,auth,tunnel}`, `image`, `luks2`, `gui-proto`, `net-policy`, `oci`, `cloud-iam`, `varlink`, `conformance`.
 - **Kernel & Storage**: `kernel`, `vfs`, `cowtree`, `cowfs`, `client-kernel`, `os-native`, `os-native-gui` (native-only), `os-tpm2` (native-only).
-- **Userspace & UI**: `coreutils`, `utilities`, `services`, `userland`, `preview`, `frontend`, `web/`.
+- **Userspace & UI**: `coreutils`, `utilities`, `services`, `userland`, `preview-language`, `preview`, `frontend`, `web/`.
 - **Cloud, Cluster, & Host Tools**: `worker`, `cluster-state`, `task-sdk`, `os-nbd`, `os-csi`, `containerd-shim-os`, `os-cni`, `local-helper`, `jobs`, `xtask`.
 
 ## Verification
@@ -63,4 +63,4 @@ node scripts/conformance/check-browser.mjs     # WASM dependency isolation & <= 
 
 1. **`pacman` & `pacstrap`** — Signed package repositories, Arch-style package DB under `/var/lib/pacman`, and sysroot/multi-kernel bootstrapping.
 2. **Dynamic Multi-Kernel Stage 0 Dispatch** — Instantiate alternative dual-signed `os.wasm.uki` / `os.wasm.kernel` WASM binaries selected from BLS entries.
-3. **Cluster Evolution (Phases 9.2–9.4)** — Multi-node scheduling, QUIC/WebTransport overlay, service discovery, and multi-region replication.
+3. **Cluster Evolution** — Multi-node scheduling, QUIC/WebTransport overlay, service discovery, and multi-region replication.

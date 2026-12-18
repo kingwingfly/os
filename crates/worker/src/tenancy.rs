@@ -133,53 +133,6 @@ pub fn schema(sql: &SqlStorage) -> Result<()> {
     for &stmt in SCHEMA {
         sql.exec(stmt, None)?;
     }
-    crate::db::ensure_column(sql, "orgs", "is_personal", "INTEGER NOT NULL DEFAULT 0")?;
-    crate::db::ensure_column(sql, "orgs", "owner_uid", "INTEGER")?;
-    crate::db::ensure_column(sql, "orgs", "discoverable", "INTEGER NOT NULL DEFAULT 0")?;
-    crate::db::ensure_column(sql, "orgs", "state", "TEXT NOT NULL DEFAULT 'active'")?;
-    sql.exec(RETIRED_ORG_SLUGS_TABLE, None)?;
-    // Existing version-11 catalogs acquire an identity before accepting requests.
-    #[derive(Deserialize)]
-    struct Column {
-        name: String,
-    }
-    let cols: Vec<Column> = sql.exec("PRAGMA table_info(sysroots)", None)?.to_array()?;
-    for (column, ddl) in [
-        (
-            "generation",
-            "ALTER TABLE sysroots ADD COLUMN generation TEXT",
-        ),
-        (
-            "delete_actor",
-            "ALTER TABLE sysroots ADD COLUMN delete_actor TEXT",
-        ),
-        (
-            "source_generation",
-            "ALTER TABLE sysroots ADD COLUMN source_generation TEXT",
-        ),
-        (
-            "catalog_id",
-            "ALTER TABLE sysroots ADD COLUMN catalog_id TEXT",
-        ),
-        (
-            "expected_root_sha384",
-            "ALTER TABLE sysroots ADD COLUMN expected_root_sha384 TEXT",
-        ),
-        (
-            "oci_pin_verified",
-            "ALTER TABLE sysroots ADD COLUMN oci_pin_verified INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "oci_pin_error",
-            "ALTER TABLE sysroots ADD COLUMN oci_pin_error TEXT",
-        ),
-    ] {
-        if !cols.iter().any(|c| c.name == column) {
-            sql.exec(ddl, None)?;
-        }
-    }
-    sql.exec("UPDATE sysroots SET generation='legacy-' || lower(hex(randomblob(16))) WHERE generation IS NULL", None)?;
-    sql.exec("UPDATE sysroots AS t SET source_generation=(SELECT generation FROM sysroots WHERE id=t.source_id) WHERE t.state='creating' AND t.source_generation IS NULL", None)?;
     Ok(())
 }
 
@@ -195,15 +148,6 @@ fn has_column(db: &Db, table: &str, col: &str) -> bool {
 
 fn ensure_retired_org_slugs_table(db: &mut Db) {
     db.run(RETIRED_ORG_SLUGS_TABLE, vec![]);
-}
-
-fn ensure_org_state_column(db: &mut Db) {
-    if has_table(db, "orgs") && !has_column(db, "orgs", "state") {
-        db.run(
-            "ALTER TABLE orgs ADD COLUMN state TEXT NOT NULL DEFAULT 'active'",
-            vec![],
-        );
-    }
 }
 
 pub(crate) fn is_retired_org_slug(db: &Db, slug: &str) -> bool {
@@ -251,7 +195,6 @@ pub fn ensure_bootstrap(db: &mut Db) {
         vec![],
     );
     ensure_retired_org_slugs_table(db);
-    ensure_org_state_column(db);
     if has_table(db, "users") && has_table(db, "orgs") {
         #[derive(Deserialize)]
         struct ExistingUser {
@@ -2921,14 +2864,15 @@ pub(crate) fn get_org_by_slug(db: &Db, slug: &str) -> Option<OrgRecord> {
     get_org_view_by_slug(db, slug).map(|v| v.org)
 }
 
-/// Resolve the monotonic `claim_generation` (`0` for `cowfs`, `>= 1` for `cloudfs`).
+/// Resolve the monotonic `claim_generation` (`0` for non-cloudfs or missing active claim,
+/// `>= 1` for an active `cloudfs` claim). Never synthesizes `1` on missing rows.
 pub(crate) fn sysroot_claim_generation(db: &Db, sr: &SysrootRecord) -> u64 {
     if sr.backing != SysrootBacking::Cloudfs {
         return 0;
     }
     crate::cloudfs_claims::lookup_active_claim(db, &sr.id)
-        .map(|c| c.generation.max(1))
-        .unwrap_or(1)
+        .map(|c| c.generation)
+        .unwrap_or(0)
 }
 
 /// Enriched Worker sysroot claim JSON view preserving flat `SysrootClaimView` / `SysrootRecord`
@@ -3989,14 +3933,13 @@ async fn storage_fork(
 }
 
 pub(crate) fn valid_generation(value: &str) -> bool {
-    let token = value.strip_prefix("legacy-").unwrap_or(value);
-    token.len() == 32
-        && token
+    value.len() == 32
+        && value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct CatalogDelete {
     pub id: String,
     pub generation: String,
@@ -4070,15 +4013,26 @@ fn begin_sysroot_delete(
     }
     let generation =
         sysroot_generation(db, &sr.id).ok_or_else(|| Reply::error("Sysroot not found", 404))?;
+    let claim_generation = if sr.do_name.is_some() {
+        let Some(cg) = crate::cloudfs_claims::lookup_active_claim(db, &sr.id)
+            .map(|c| c.generation)
+            .filter(|&g| g >= 1)
+        else {
+            return Err(Reply::error(
+                "CloudFS sysroot is missing an active claim generation",
+                409,
+            ));
+        };
+        Some(cg)
+    } else {
+        None
+    };
     let started = db.rows::<ConfigVal>("UPDATE sysroots SET state='deleting',delete_actor=? WHERE id=? AND state!='deleting' RETURNING generation AS v",
         vec![text(actor), text(&sr.id)]);
     if !started.is_empty() {
         clear_sysroot_policy(db, &sr.id);
         crate::iam::bump_policy_epoch(db, &sr.org_id);
     }
-    let claim_generation = sr.do_name.as_ref().and_then(|_| {
-        crate::cloudfs_claims::lookup_active_claim(db, &sr.id).map(|c| c.generation)
-    });
     let oci_pin_tenant = if sr.backing == SysrootBacking::Oci
         && sr.tenant.is_none()
         && sr.volume_id.is_none()
@@ -4099,24 +4053,36 @@ fn begin_sysroot_delete(
     })
 }
 
-fn finish_sysroot_delete(db: &mut Db, plan: &CatalogDelete) {
+fn finish_sysroot_delete(db: &mut Db, plan: &CatalogDelete) -> std::result::Result<(), Reply> {
     let matched = db.rows::<ConfigVal>(
         "SELECT id AS v FROM sysroots WHERE id=? AND generation=? AND state='deleting'",
         vec![text(&plan.id), text(&plan.generation)],
     );
     if matched.is_empty() {
-        return;
+        return Ok(());
     }
     if plan.do_name.is_some() {
-        // Retire BEFORE removing the `sysroots` row so legacy pre-Phase-2 rowless `cloudfs`
-        // sysroots are still visible to `retire_claim` when recording their gen-1 tombstone,
-        // while keeping both updates atomic in this single SQLite transaction.
-        let _ = crate::cloudfs_claims::retire_claim(db, &plan.id, auth::now());
+        let Some(cg) = plan.claim_generation.filter(|&g| g >= 1) else {
+            return Err(Reply::error(
+                "CloudFS sysroot delete requires an explicit claim generation",
+                409,
+            ));
+        };
+        let retired =
+            crate::cloudfs_claims::retire_claim_generation(db, &plan.id, cg, auth::now())
+                .map_err(|_| Reply::error("CloudFS claim retirement rejected", 409))?;
+        if !retired.is_some_and(|c| c.state == "deleted" && c.generation == cg) {
+            return Err(Reply::error(
+                "CloudFS claim retirement failed or generation mismatched",
+                409,
+            ));
+        }
     }
     db.run(
         "DELETE FROM sysroots WHERE id=? AND generation=? AND state='deleting'",
         vec![text(&plan.id), text(&plan.generation)],
     );
+    Ok(())
 }
 
 /// Purge all catalog, IAM, identity, invite, and publisher-key rows belonging to a non-personal org
@@ -4333,7 +4299,6 @@ pub(crate) fn prepare_org_delete_db(
         delete_org_records_db(db, &org_view.org.id, &org_view.org.slug);
         return Ok((org_view.org.id, org_view.org.slug, expected_created_at, None));
     }
-    ensure_org_state_column(db);
     db.run(
         "UPDATE orgs SET state = 'deleting' WHERE id = ? AND created_at = ?",
         vec![text(&org_view.org.id), int(expected_created_at)],
@@ -4357,7 +4322,6 @@ pub(crate) fn finalize_org_delete_db(
         created_at: u64,
         state: String,
     }
-    ensure_org_state_column(db);
     let Some(row) = db
         .rows::<OrgDeleteCheck>(
             "SELECT created_at, state FROM orgs WHERE id = ? LIMIT 1",
@@ -6847,13 +6811,14 @@ async fn purge_sysroot(env: &Env, plan: &CatalogDelete) -> Result<Response> {
     let headers = Headers::new();
     let (binding, name, url, payload) = match classify_sysroot_purge(plan) {
         SysrootPurgeTarget::Authority { do_name } => {
+            let Some(cg) = plan.claim_generation.filter(|&g| g >= 1) else {
+                return Response::error("CloudFS purge requires explicit claim_generation >= 1", 409);
+            };
             headers.set(HDR_INTERNAL_SYSROOT, &plan.id)?;
-            if let Some(cg) = plan.claim_generation.filter(|&g| g >= 1) {
-                headers.set(
-                    crate::cloudfs_claims::HDR_INTERNAL_CLAIM_GEN,
-                    &cg.to_string(),
-                )?;
-            }
+            headers.set(
+                crate::cloudfs_claims::HDR_INTERNAL_CLAIM_GEN,
+                &cg.to_string(),
+            )?;
             (
                 "AUTHORITY",
                 do_name,
@@ -6894,8 +6859,10 @@ async fn purge_sysroot(env: &Env, plan: &CatalogDelete) -> Result<Response> {
 async fn purge_and_finish(env: &Env, state: &State, plan: CatalogDelete) -> Result<Reply> {
     match purge_sysroot(env, &plan).await {
         Ok(response) if response.status_code() == 200 => api::run(state, move |db| {
-            finish_sysroot_delete(db, &plan);
-            Reply::ok(json!({"deleted":plan.id}))
+            match finish_sysroot_delete(db, &plan) {
+                Ok(()) => Reply::ok(json!({"deleted": plan.id})),
+                Err(err) => err,
+            }
         }),
         _ => Ok(Reply::error("Backing store purge is pending", 503)),
     }
@@ -8861,8 +8828,18 @@ mod security_tests {
         seed_legacy_org_fixture(&mut db, &[0], &[]);
         let id = "sr:default:default:app";
         let create = |db: &mut Db| {
+            let do_name = cloudfs_do_name(id);
+            crate::cloudfs_claims::allocate_or_recreate_claim(
+                db,
+                DEFAULT_ORG_ID,
+                DEFAULT_NS_ID,
+                "app",
+                &do_name,
+                0,
+            )
+            .unwrap();
             db.run("INSERT INTO sysroots(id,org_id,namespace_id,slug,display_name,backing,do_name,created_by,created_at) VALUES(?,?,?,'app','app','cloudfs',?,0,0)",
-            vec![text(id),text(DEFAULT_ORG_ID),text(DEFAULT_NS_ID),text(&cloudfs_do_name(id))])
+            vec![text(id),text(DEFAULT_ORG_ID),text(DEFAULT_NS_ID),text(&do_name)])
         };
         create(&mut db);
         let sr = get_sysroot_by_id(&db, id).unwrap();
@@ -8900,10 +8877,10 @@ mod security_tests {
                     .is_empty()
             );
         }
-        finish_sysroot_delete(&mut db, &plan);
+        finish_sysroot_delete(&mut db, &plan).unwrap();
         create(&mut db);
         assert_ne!(sysroot_generation(&db, id).unwrap(), old);
-        finish_sysroot_delete(&mut db, &plan);
+        finish_sysroot_delete(&mut db, &plan).unwrap();
         assert!(get_sysroot_by_id(&db, id).is_some());
     }
 
@@ -10867,7 +10844,7 @@ mod security_tests {
         let nfs_sr = get_sysroot_by_id(&db, "sr:team-a:default:nfs").expect("nfs sysroot");
         let del_plan = begin_sysroot_delete(&mut db, &nfs_sr, "user:502")
             .expect("begin delete");
-        finish_sysroot_delete(&mut db, &del_plan);
+        finish_sysroot_delete(&mut db, &del_plan).unwrap();
         assert!(crate::cloudfs_claims::lookup_active_claim(&db, "sr:team-a:default:nfs").is_none());
         assert_eq!(crate::cloudfs_claims::max_generation_for_claim(&db, "sr:team-a:default:nfs"), 1);
         let cfs_recreated = create_sysroot_db(
@@ -11568,7 +11545,18 @@ mod security_tests {
         let sr_id = "sr:personal-701:default:shared";
         let sr1 = get_sysroot_by_id(&db, sr_id).expect("sr1");
         let plan1 = begin_sysroot_delete(&mut db, &sr1, "user:alice").expect("begin delete 1");
-        finish_sysroot_delete(&mut db, &plan1);
+        // Mismatched claim generation fails closed and preserves the deleting sysroots row.
+        let wrong_gen_plan = CatalogDelete {
+            claim_generation: Some(99),
+            ..plan1.clone()
+        };
+        assert_eq!(
+            finish_sysroot_delete(&mut db, &wrong_gen_plan).unwrap_err().status,
+            409
+        );
+        assert!(lookup_sysroot(&db, sr_id, true).is_some());
+        assert!(crate::cloudfs_claims::lookup_active_claim(&db, sr_id).is_some());
+        finish_sysroot_delete(&mut db, &plan1).unwrap();
         assert!(crate::cloudfs_claims::lookup_active_claim(&db, sr_id).is_none());
         assert_eq!(crate::cloudfs_claims::max_generation_for_claim(&db, sr_id), 1);
 
@@ -11579,10 +11567,17 @@ mod security_tests {
         );
         let claim2 = crate::cloudfs_claims::lookup_active_claim(&db, sr_id).expect("active gen 2");
         assert_eq!(claim2.generation, 2);
-        crate::cloudfs_claims::record_cred_claim(&mut db, "tok-hash-gen2", sr_id, &claim2.do_name);
+        crate::cloudfs_claims::record_cred_claim_scoped(
+            &mut db,
+            "tok-hash-gen2",
+            sr_id,
+            &claim2.do_name,
+            claim2.generation,
+            "session.alice",
+        );
 
         // Replay stale delayed finalizer from generation 1 -> MUST be a complete no-op!
-        finish_sysroot_delete(&mut db, &plan1);
+        finish_sysroot_delete(&mut db, &plan1).unwrap();
         let still_active =
             crate::cloudfs_claims::lookup_active_claim(&db, sr_id).expect("gen 2 still active");
         assert_eq!(still_active.generation, 2);
@@ -11593,31 +11588,60 @@ mod security_tests {
         );
         assert!(get_sysroot_by_id(&db, sr_id).is_some());
 
-        // Legacy rowless pre-Phase-2 named cloudfs sysroot still receives a gen-1 tombstone.
-        let legacy_id = "sr:personal-701:default:legacy";
-        let legacy_do = os_cloud_iam::tenancy::cloudfs_do_name(legacy_id);
-        let legacy_gen = "abcdef0123456789abcdef0123456789";
+        // Rowless cloudfs sysroot MUST fail closed (no gen-1 synthesis or omitted-generation delete).
+        let orphan_id = "sr:personal-701:default:orphan";
+        let orphan_do = os_cloud_iam::tenancy::cloudfs_do_name(orphan_id);
+        let orphan_gen = "abcdef0123456789abcdef0123456789";
         db.run(
             "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, do_name, labels_json, created_by, created_at, generation, state) \
-             VALUES(?, 'org:personal-701', 'ns:personal-701:default', 'legacy', 'Legacy', 'cloudfs', ?, '{}', 701, 1, ?, 'deleting')",
-            vec![text(legacy_id), text(&legacy_do), text(legacy_gen)],
+             VALUES(?, 'org:personal-701', 'ns:personal-701:default', 'orphan', 'Orphan', 'cloudfs', ?, '{}', 701, 1, ?, 'ready')",
+            vec![text(orphan_id), text(&orphan_do), text(orphan_gen)],
         );
-        finish_sysroot_delete(
-            &mut db,
-            &CatalogDelete {
-                id: legacy_id.into(),
-                generation: legacy_gen.into(),
-                tenant: None,
-                volume_id: None,
-                do_name: Some(legacy_do),
-                claim_generation: None,
-                oci_pin_tenant: None,
-            },
+        let orphan_sr = get_sysroot_by_id(&db, orphan_id).expect("orphan sr");
+        assert_eq!(sysroot_claim_generation(&db, &orphan_sr), 0);
+        assert!(begin_sysroot_delete(&mut db, &orphan_sr, "user:alice").is_err());
+        db.run(
+            "UPDATE sysroots SET state='deleting' WHERE id=?",
+            vec![text(orphan_id)],
         );
-        assert!(get_sysroot_by_id(&db, legacy_id).is_none());
         assert_eq!(
-            crate::cloudfs_claims::max_generation_for_claim(&db, legacy_id),
-            1
+            finish_sysroot_delete(
+                &mut db,
+                &CatalogDelete {
+                    id: orphan_id.into(),
+                    generation: orphan_gen.into(),
+                    tenant: None,
+                    volume_id: None,
+                    do_name: Some(orphan_do.clone()),
+                    claim_generation: None,
+                    oci_pin_tenant: None,
+                },
+            )
+            .unwrap_err()
+            .status,
+            409
+        );
+        assert_eq!(
+            finish_sysroot_delete(
+                &mut db,
+                &CatalogDelete {
+                    id: orphan_id.into(),
+                    generation: orphan_gen.into(),
+                    tenant: None,
+                    volume_id: None,
+                    do_name: Some(orphan_do),
+                    claim_generation: Some(1),
+                    oci_pin_tenant: None,
+                },
+            )
+            .unwrap_err()
+            .status,
+            409
+        );
+        assert!(lookup_sysroot(&db, orphan_id, true).is_some());
+        assert_eq!(
+            crate::cloudfs_claims::max_generation_for_claim(&db, orphan_id),
+            0
         );
     }
 
@@ -11942,7 +11966,7 @@ mod security_tests {
                 tenant: "org-digorg".into()
             }
         );
-        finish_sysroot_delete(&mut db, &legacy_plan);
+        finish_sysroot_delete(&mut db, &legacy_plan).unwrap();
         assert!(get_sysroot_by_id(&db, sr_id).is_none());
 
         // Org deletion with a digest-only OCI claim prepares a `DigestOciUnpin` plan and completes cleanly.
@@ -11963,7 +11987,7 @@ mod security_tests {
                 tenant: "org-digorg".into()
             }
         );
-        finish_sysroot_delete(&mut db, &plans[0]);
+        finish_sysroot_delete(&mut db, &plans[0]).unwrap();
         let fin = finalize_org_delete_db(&mut db, &org_id, &slug, created_at);
         assert_eq!(fin.status, 200, "{:?}", fin.body);
         assert!(get_org_by_slug(&db, "digorg").is_none());
@@ -12030,7 +12054,7 @@ mod security_tests {
                 tenant: "org-resorg".into()
             }
         );
-        finish_sysroot_delete(&mut db, &plan);
+        finish_sysroot_delete(&mut db, &plan).unwrap();
         assert!(sysroot_generation(&db, sr_id).is_none());
     }
 

@@ -2066,48 +2066,13 @@ pub(crate) fn note_manifest_uploaded_for_unresolved_claims_db(
     }
 }
 
-/// Idempotently create and migrate `STORAGE` DO OCI claim pin tables, including adding `repo` to
-/// legacy `oci_claim_pin_blobs` rows (R4-H7) and resumable backfill/restore columns on
-/// `oci_claim_meta` (R4-H3 / R4-H9).
+/// Idempotently create `STORAGE` DO OCI claim pin tables using the canonical schema and arm
+/// live reconciliation if any pin rows carry an older verifier version.
 pub(crate) fn migrate_oci_claim_schema(db: &mut Db) {
-    let had_pin_blobs = number(
-        db,
-        "SELECT 1 n FROM sqlite_master WHERE type='table' AND name='oci_claim_pin_blobs'",
-        vec![],
-    )
-    .is_some();
-    let has_blob_repo = had_pin_blobs
-        && number(
-            db,
-            "SELECT 1 n FROM pragma_table_info('oci_claim_pin_blobs') WHERE name='repo'",
-            vec![],
-        )
-        .is_some();
-    if had_pin_blobs && !has_blob_repo {
-        db.run(OCI_CLAIM_PINS_TABLE, vec![]);
-        db.run(OCI_CLAIM_META_TABLE, vec![]);
-        db.run(
-            "CREATE TABLE IF NOT EXISTS oci_claim_pin_blobs_v2(sysroot_id TEXT NOT NULL,generation TEXT NOT NULL,repo TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(sysroot_id,generation,repo,digest))",
-            vec![],
-        );
-        db.run(
-            "INSERT OR IGNORE INTO oci_claim_pin_blobs_v2(sysroot_id, generation, repo, digest)
-             SELECT b.sysroot_id, b.generation, COALESCE(p.repo, ''), b.digest
-             FROM oci_claim_pin_blobs b
-             LEFT JOIN (SELECT DISTINCT sysroot_id, generation, repo FROM oci_claim_pins) p
-               ON p.sysroot_id = b.sysroot_id AND p.generation = b.generation",
-            vec![],
-        );
-        db.run("DROP TABLE oci_claim_pin_blobs", vec![]);
-        db.run(
-            "ALTER TABLE oci_claim_pin_blobs_v2 RENAME TO oci_claim_pin_blobs",
-            vec![],
-        );
-    }
     for sql in OCI_CLAIM_SCHEMA {
         db.run(sql, vec![]);
     }
-    // Phase 3 R8 (`R7-H5`): Covering reverse-edge index so keyset-paged reverse walks seek by
+    // Covering reverse-edge index so keyset-paged reverse walks seek by
     // `(repo, ref_kind, ref_digest, manifest_digest)` without post-filtering unrelated rows.
     if number(
         db,
@@ -2121,100 +2086,6 @@ pub(crate) fn migrate_oci_claim_schema(db: &mut Db) {
             vec![],
         );
     }
-    let mut added_restore_epoch = false;
-    for (table, col, ddl) in [
-        (
-            "oci_claim_pins",
-            "verifier_version",
-            "ALTER TABLE oci_claim_pins ADD COLUMN verifier_version INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "oci_claim_pins",
-            "readable_by_claim",
-            "ALTER TABLE oci_claim_pins ADD COLUMN readable_by_claim INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "oci_claim_pins",
-            "restore_epoch",
-            "ALTER TABLE oci_claim_pins ADD COLUMN restore_epoch INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "oci_claim_pin_blobs",
-            "verifier_version",
-            "ALTER TABLE oci_claim_pin_blobs ADD COLUMN verifier_version INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "oci_claim_pin_blobs",
-            "readable_by_claim",
-            "ALTER TABLE oci_claim_pin_blobs ADD COLUMN readable_by_claim INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "oci_claim_pin_blobs",
-            "restore_epoch",
-            "ALTER TABLE oci_claim_pin_blobs ADD COLUMN restore_epoch INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "oci_claim_meta",
-            "scan_complete",
-            "ALTER TABLE oci_claim_meta ADD COLUMN scan_complete INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "oci_claim_meta",
-            "reconcile_restore",
-            "ALTER TABLE oci_claim_meta ADD COLUMN reconcile_restore INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "oci_claim_meta",
-            "backfill_cursor",
-            "ALTER TABLE oci_claim_meta ADD COLUMN backfill_cursor TEXT NOT NULL DEFAULT ''",
-        ),
-        (
-            "oci_claim_meta",
-            "verifier_version",
-            "ALTER TABLE oci_claim_meta ADD COLUMN verifier_version INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "oci_claim_meta",
-            "scan_target_version",
-            "ALTER TABLE oci_claim_meta ADD COLUMN scan_target_version INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "oci_claim_meta",
-            "orphan_prune_pending",
-            "ALTER TABLE oci_claim_meta ADD COLUMN orphan_prune_pending INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "oci_claim_meta",
-            "restore_epoch",
-            "ALTER TABLE oci_claim_meta ADD COLUMN restore_epoch INTEGER NOT NULL DEFAULT 0",
-        ),
-    ] {
-        let check_sql = format!("SELECT 1 n FROM pragma_table_info('{table}') WHERE name=?");
-        if number(db, &check_sql, vec![text(col)]).is_none() {
-            db.run(ddl, vec![]);
-            if matches!(
-                (table, col),
-                ("oci_claim_pins", "restore_epoch") | ("oci_claim_pin_blobs", "restore_epoch")
-            ) {
-                added_restore_epoch = true;
-            }
-        }
-    }
-    // Phase 3 R7 (R6-H1): When migrating an existing pre-R7 database that lacked `restore_epoch`,
-    // invalidate any pre-existing `readable_by_claim = 1` rows in O(1) by bumping `restore_epoch`
-    // and forcing a full verification scan (while preserving GC pins).
-    let had_existing_pins = added_restore_epoch
-        && (number(db, "SELECT 1 n FROM oci_claim_pins LIMIT 1", vec![]).is_some()
-            || number(db, "SELECT 1 n FROM oci_claim_pin_blobs LIMIT 1", vec![]).is_some());
-    if had_existing_pins {
-        mark_oci_restore_reconcile_pending_db(db);
-        return;
-    }
-    // Phase 3 R6 (R5-H1 + R5-M1): Any pre-R6 / R4 database (even with `backfill_pending = 0` and
-    // zero `repo = ''` blobs after skipping an unpinned ready claim!) has `verifier_version < 2`,
-    // triggering a full versioned upgrade scan (`reconcile_restore = 1`) covering every `ready`
-    // generation. Do NOT wipe `backfill_cursor` on cold start when a full v2 scan is already in
-    // progress (`scan_target_version == OCI_CLAIM_VERIFIER_VERSION`, `R5-M1`).
     let has_meta_row = number(db, "SELECT 1 n FROM oci_claim_meta WHERE id=1", vec![]).is_some();
     let has_legacy_empty_repo = number(
         db,
@@ -7414,59 +7285,8 @@ fn head(db: &Db, v: &VolumeId) -> VResult<VolumeHead> {
     })
 }
 
-/// Idempotently add Wave E columns to pre-existing schema-version-4 StorageVolume SQLite tables.
+/// Reconcile encryption wrap/pack ownership invariants on canonical StorageVolume SQLite tables.
 fn migrate_wave_e_columns(db: &mut Db) {
-    if number(
-        db,
-        "SELECT 1 n FROM pragma_table_info('volume_encryption') WHERE name='wraps_initialized'",
-        vec![],
-    )
-    .is_none()
-    {
-        db.run(
-            "ALTER TABLE volume_encryption ADD COLUMN wraps_initialized INTEGER NOT NULL DEFAULT 0",
-            vec![],
-        );
-    }
-    if number(
-        db,
-        "SELECT 1 n FROM pragma_table_info('volume_encryption') WHERE name='active_wrap_lineage'",
-        vec![],
-    )
-    .is_none()
-    {
-        db.run(
-            "ALTER TABLE volume_encryption ADD COLUMN active_wrap_lineage TEXT",
-            vec![],
-        );
-    }
-    if number(
-        db,
-        "SELECT 1 n FROM pragma_table_info('volume_encryption') WHERE name='active_wrap_epoch'",
-        vec![],
-    )
-    .is_none()
-    {
-        db.run(
-            "ALTER TABLE volume_encryption ADD COLUMN active_wrap_epoch INTEGER",
-            vec![],
-        );
-    }
-    // R5 M1: Distinguish non-holder revocation tombstones (`had_wrap = 0`) on fresh never-wrapped
-    // volumes from revoked wrap holders (`had_wrap = 1`). Pre-upgrade rows default to `1`
-    // (fail-closed for R4 H4 / R5 H3).
-    if number(
-        db,
-        "SELECT 1 n FROM pragma_table_info('volume_revoked_kids') WHERE name='had_wrap'",
-        vec![],
-    )
-    .is_none()
-    {
-        db.run(
-            "ALTER TABLE volume_revoked_kids ADD COLUMN had_wrap INTEGER NOT NULL DEFAULT 1",
-            vec![],
-        );
-    }
     db.run(
         "UPDATE volume_encryption SET wraps_initialized = 1 \
          WHERE wraps_initialized = 0 AND (\
@@ -7479,9 +7299,8 @@ fn migrate_wave_e_columns(db: &mut Db) {
          )",
         vec![],
     );
-    // Backfill authoritative `(active_wrap_lineage, active_wrap_epoch)` for volumes whose own
-    // lineage has already been wrapped or carries own-lineage evidence (R5 H3: never reverting
-    // to ancestor epochs after deletion).
+    // Reconcile authoritative `(active_wrap_lineage, active_wrap_epoch)` for volumes whose own
+    // lineage has already been wrapped or carries own-lineage evidence.
     db.run(
         "UPDATE volume_encryption \
          SET active_wrap_lineage = origin_lineage_id, active_wrap_epoch = key_epoch \
@@ -7500,55 +7319,6 @@ fn migrate_wave_e_columns(db: &mut Db) {
            )",
         vec![],
     );
-    if number(
-        db,
-        "SELECT 1 n FROM pragma_table_info('volume_dek_wraps') WHERE name='pending_rotation_handoff'",
-        vec![],
-    )
-    .is_none()
-    {
-        db.run(
-            "ALTER TABLE volume_dek_wraps ADD COLUMN pending_rotation_handoff INTEGER NOT NULL DEFAULT 0",
-            vec![],
-        );
-    }
-    if number(
-        db,
-        "SELECT 1 n FROM pragma_table_info('receipts') WHERE name='rekey_required'",
-        vec![],
-    )
-    .is_none()
-    {
-        db.run(
-            "ALTER TABLE receipts ADD COLUMN rekey_required INTEGER NOT NULL DEFAULT 0",
-            vec![],
-        );
-    }
-    if number(
-        db,
-        "SELECT 1 n FROM pragma_table_info('packs') WHERE name='owner_volume'",
-        vec![],
-    )
-    .is_none()
-    {
-        db.run("ALTER TABLE packs ADD COLUMN owner_volume TEXT", vec![]);
-    }
-    if number(
-        db,
-        "SELECT 1 n FROM pragma_table_info('pack_epochs') WHERE name='origin_lineage_id'",
-        vec![],
-    )
-    .is_none()
-    {
-        db.run(
-            "ALTER TABLE pack_epochs ADD COLUMN origin_lineage_id TEXT",
-            vec![],
-        );
-    }
-    // H4: Backfill `(active_wrap_lineage, active_wrap_epoch)` for upgraded `affdd96` epoch-1
-    // inherited encrypted volume forks (run after `pack_epochs.origin_lineage_id` exists) so
-    // `active_wrap_lineage` is never left NULL on an initialized fork to promote superseded
-    // historical ancestor holders after current wraps are removed or revoked.
     let unpinned_forks = strings(
         db,
         "SELECT volume_id v FROM volume_encryption \
@@ -7582,30 +7352,6 @@ fn migrate_wave_e_columns(db: &mut Db) {
         }
     }
     db.run(VOLUME_STAGED_ROTATION_HANDOFFS_TABLE, vec![]);
-    if number(
-        db,
-        "SELECT 1 n FROM pragma_table_info('volume_staged_rotation_handoffs') WHERE name='raw_tenant'",
-        vec![],
-    )
-    .is_none()
-    {
-        db.run(
-            "ALTER TABLE volume_staged_rotation_handoffs ADD COLUMN raw_tenant TEXT NOT NULL DEFAULT ''",
-            vec![],
-        );
-    }
-    if number(
-        db,
-        "SELECT 1 n FROM pragma_table_info('volume_staged_rotation_handoffs') WHERE name='handoff_sha384_hex'",
-        vec![],
-    )
-    .is_none()
-    {
-        db.run(
-            "ALTER TABLE volume_staged_rotation_handoffs ADD COLUMN handoff_sha384_hex TEXT NOT NULL DEFAULT ''",
-            vec![],
-        );
-    }
     backfill_pack_owner_volumes(db);
 }
 
@@ -11449,9 +11195,7 @@ fn fence_volume_generation(
     if deleting && live.as_deref().is_some_and(|g| g != generation) {
         return Err(Errno::ESTALE);
     }
-    if deleting || live.is_some() || !generation.starts_with("legacy-") {
-        purge_volume(db, v);
-    }
+    purge_volume(db, v);
     db.run(
         "UPDATE volume_generations SET retired=1 WHERE volume=? AND retired=0",
         vec![text(&v.0)],
@@ -25708,19 +25452,8 @@ mod security_tests {
 
     #[test]
     fn r5_h3_h4_h7_h9_m7_migration_unresolved_restore_unpinned_index_and_budget() {
-        // 1. R4-H7: Idempotent migration of legacy 3-column `oci_claim_pin_blobs` without `repo`.
+        // 1. Canonical OCI claim schema idempotency + empty-repo orphan triggers reconcile scan.
         let mut db = init_test_db("org-acme");
-        db.run("DROP TABLE oci_claim_pin_blobs", vec![]);
-        db.run("DROP TABLE oci_claim_meta", vec![]);
-        db.run("DROP TABLE oci_claim_unresolved", vec![]);
-        db.run(
-            "CREATE TABLE oci_claim_pin_blobs(sysroot_id TEXT NOT NULL,generation TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(sysroot_id,generation,digest))",
-            vec![],
-        );
-        db.run(
-            "CREATE TABLE oci_claim_meta(id INTEGER PRIMARY KEY CHECK(id = 1), backfill_pending INTEGER NOT NULL DEFAULT 0)",
-            vec![],
-        );
         let b1 = "11".repeat(32);
         let b_orphan = "22".repeat(32);
         let m1 = "33".repeat(32);
@@ -25729,33 +25462,15 @@ mod security_tests {
             vec![text(&m1)],
         );
         db.run(
-            "INSERT INTO oci_claim_pin_blobs(sysroot_id,generation,digest) VALUES('sr:acme:default:a','g1',?)",
+            "INSERT INTO oci_claim_pin_blobs(sysroot_id,generation,repo,digest) VALUES('sr:acme:default:a','g1','acme/repo-a',?)",
             vec![text(&b1)],
         );
         db.run(
-            "INSERT INTO oci_claim_pin_blobs(sysroot_id,generation,digest) VALUES('sr:acme:default:orphan','g0',?)",
+            "INSERT INTO oci_claim_pin_blobs(sysroot_id,generation,repo,digest) VALUES('sr:acme:default:orphan','g0','',?)",
             vec![text(&b_orphan)],
         );
         migrate_oci_claim_schema(&mut db);
         migrate_oci_claim_schema(&mut db); // idempotent!
-        assert_eq!(
-            string(
-                &db,
-                "SELECT repo v FROM oci_claim_pin_blobs WHERE sysroot_id='sr:acme:default:a' AND digest=?",
-                vec![text(&b1)],
-            )
-            .as_deref(),
-            Some("acme/repo-a")
-        );
-        assert_eq!(
-            string(
-                &db,
-                "SELECT repo v FROM oci_claim_pin_blobs WHERE sysroot_id='sr:acme:default:orphan' AND digest=?",
-                vec![text(&b_orphan)],
-            )
-            .as_deref(),
-            Some("")
-        );
         assert!(oci_claim_backfill_pending(&db));
         assert!(oci_claim_backfill_needs_scan(&db));
         assert!(oci_claim_backfill_state(&db).0, "orphan blob must trigger restore reconcile");
@@ -25876,33 +25591,15 @@ mod security_tests {
     #[test]
     fn r6_worker_oci_pin_upgrade_outbox_separation_fanout_and_sealing() {
         let mut db = init_test_db("org-acme");
-        // 1. R5-H1 + R5-M1: Pre-R6 / R4 database with `backfill_pending = 0, scan_complete = 1`,
-        // NO `verifier_version` column, and NO `repo = ''` blobs (completely unpinned skipped
-        // ready claim!) MUST trigger a full versioned upgrade scan (`reconcile_restore = 1`).
-        db.run("DROP TABLE IF EXISTS oci_claim_meta", vec![]);
-        db.run("DROP TABLE IF EXISTS oci_claim_pins", vec![]);
-        db.run("DROP TABLE IF EXISTS oci_claim_pin_blobs", vec![]);
-        db.run("DROP TABLE IF EXISTS oci_claim_ack_outbox", vec![]);
-        db.run("DROP TABLE IF EXISTS oci_claim_reconcile_seen", vec![]);
+        // 1. Rows carrying an older `verifier_version` (0) MUST trigger a full reconcile scan
+        // while preserving an in-progress cursor across cold starts.
         db.run(
-            "CREATE TABLE oci_claim_meta(id INTEGER PRIMARY KEY CHECK(id = 1), backfill_pending INTEGER NOT NULL DEFAULT 0, scan_complete INTEGER NOT NULL DEFAULT 0, reconcile_restore INTEGER NOT NULL DEFAULT 0, backfill_cursor TEXT NOT NULL DEFAULT '')",
-            vec![],
-        );
-        db.run(
-            "CREATE TABLE oci_claim_pins(sysroot_id TEXT NOT NULL, generation TEXT NOT NULL, repo TEXT NOT NULL, digest TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(sysroot_id,generation,repo,digest))",
-            vec![],
-        );
-        db.run(
-            "CREATE TABLE oci_claim_pin_blobs(sysroot_id TEXT NOT NULL, generation TEXT NOT NULL, repo TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(sysroot_id,generation,repo,digest))",
-            vec![],
-        );
-        db.run(
-            "INSERT INTO oci_claim_meta(id, backfill_pending, scan_complete, reconcile_restore, backfill_cursor) VALUES(1, 0, 1, 0, '')",
+            "INSERT OR REPLACE INTO oci_claim_meta(id, backfill_pending, scan_complete, reconcile_restore, backfill_cursor, verifier_version, scan_target_version, orphan_prune_pending, restore_epoch) VALUES(1, 0, 1, 0, '', 0, 0, 0, 0)",
             vec![],
         );
         let old_root = "11".repeat(32);
         db.run(
-            "INSERT INTO oci_claim_pins(sysroot_id,generation,repo,digest,created_at) VALUES('sr:acme:default:old','g-old','acme/app',?,1)",
+            "INSERT INTO oci_claim_pins(sysroot_id,generation,repo,digest,created_at,verifier_version,readable_by_claim,restore_epoch) VALUES('sr:acme:default:old','g-old','acme/app',?,1,0,0,0)",
             vec![text(&old_root)],
         );
         migrate_oci_claim_schema(&mut db);
@@ -26352,43 +26049,27 @@ mod security_tests {
 
     #[test]
     fn r7_worker_r6_h1_h2_h3_h5_h6_m1_m3_m8_closures() {
-        // 1. R6-H1: Legacy pre-R6 migration defaults `readable_by_claim = 0` AND pre-R7 R6 DB
-        // migration bumps `restore_epoch` so pre-verification `readable_by_claim = 1` pins CANNOT
-        // authorize reads until re-pinned under the current `verifier_version` + `restore_epoch`.
+        // 1. R6-H1: Restore epoch bump invalidates older `readable_by_claim = 1` pins in O(1)
+        // until re-pinned under the current `verifier_version` + `restore_epoch`.
         let mut mig_db = init_test_db("org-acme");
-        mig_db.run("DROP TABLE IF EXISTS oci_claim_meta", vec![]);
-        mig_db.run("DROP TABLE IF EXISTS oci_claim_pins", vec![]);
-        mig_db.run("DROP TABLE IF EXISTS oci_claim_pin_blobs", vec![]);
-        mig_db.run(
-            "CREATE TABLE oci_claim_pins(sysroot_id TEXT NOT NULL,generation TEXT NOT NULL,repo TEXT NOT NULL,digest TEXT NOT NULL,created_at INTEGER NOT NULL,verifier_version INTEGER NOT NULL DEFAULT 2,readable_by_claim INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(sysroot_id,generation,repo,digest))",
-            vec![],
-        );
-        mig_db.run(
-            "CREATE TABLE oci_claim_pin_blobs(sysroot_id TEXT NOT NULL,generation TEXT NOT NULL,repo TEXT NOT NULL,digest TEXT NOT NULL,readable_by_claim INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(sysroot_id,generation,repo,digest))",
-            vec![],
-        );
-        mig_db.run(
-            "CREATE TABLE oci_claim_meta(id INTEGER PRIMARY KEY CHECK(id = 1), backfill_pending INTEGER NOT NULL DEFAULT 0, scan_complete INTEGER NOT NULL DEFAULT 1, reconcile_restore INTEGER NOT NULL DEFAULT 0, backfill_cursor TEXT NOT NULL DEFAULT '', verifier_version INTEGER NOT NULL DEFAULT 2, scan_target_version INTEGER NOT NULL DEFAULT 2, orphan_prune_pending INTEGER NOT NULL DEFAULT 0)",
-            vec![],
-        );
         let leg_m = "a1".repeat(32);
         let leg_b = "a2".repeat(32);
         let leg_ref = "a3".repeat(32);
         let leg_sig = "a4".repeat(32);
         let leg_anc = "a5".repeat(32);
         mig_db.run(
-            "INSERT INTO oci_claim_meta(id,backfill_pending,scan_complete,reconcile_restore,backfill_cursor,verifier_version,scan_target_version,orphan_prune_pending) VALUES(1,0,1,0,'',2,2,0)",
+            "INSERT OR REPLACE INTO oci_claim_meta(id,backfill_pending,scan_complete,reconcile_restore,backfill_cursor,verifier_version,scan_target_version,orphan_prune_pending,restore_epoch) VALUES(1,0,1,0,'',2,2,0,0)",
             vec![],
         );
         mig_db.run(
-            "INSERT INTO oci_claim_pins(sysroot_id,generation,repo,digest,created_at,verifier_version,readable_by_claim) VALUES('sr:acme:default:leg','g1','acme/app',?,1,2,1)",
+            "INSERT INTO oci_claim_pins(sysroot_id,generation,repo,digest,created_at,verifier_version,readable_by_claim,restore_epoch) VALUES('sr:acme:default:leg','g1','acme/app',?,1,2,1,0)",
             vec![text(&leg_m)],
         );
         mig_db.run(
-            "INSERT INTO oci_claim_pin_blobs(sysroot_id,generation,repo,digest,readable_by_claim) VALUES('sr:acme:default:leg','g1','acme/app',?,1)",
+            "INSERT INTO oci_claim_pin_blobs(sysroot_id,generation,repo,digest,verifier_version,readable_by_claim,restore_epoch) VALUES('sr:acme:default:leg','g1','acme/app',?,2,1,0)",
             vec![text(&leg_b)],
         );
-        migrate_oci_claim_schema(&mut mig_db);
+        mark_oci_restore_reconcile_pending_db(&mut mig_db);
         assert!(current_oci_restore_epoch_db(&mig_db) >= 1);
         assert!(oci_claim_backfill_needs_scan(&mig_db));
         assert!(
@@ -26873,27 +26554,12 @@ mod security_tests {
 
     #[test]
     fn r8_worker_r7_h1_h2_h3_h4_h5_closures() {
-        // 1. R7-H1: Upgraded R6 DB (`verifier_version = 2`, `scan_complete = 1`) with EMPTY local
-        // pin inventory MUST arm a full v3 repair scan (`OCI_CLAIM_VERIFIER_VERSION == 3`).
+        // 1. R7-H1: Older `verifier_version = 2` with EMPTY local pin inventory MUST arm a full
+        // repair scan (`OCI_CLAIM_VERIFIER_VERSION == 3`).
         assert_eq!(OCI_CLAIM_VERIFIER_VERSION, 3);
         let mut empty_r6 = init_test_db("org-acme");
-        empty_r6.run("DROP TABLE IF EXISTS oci_claim_meta", vec![]);
-        empty_r6.run("DROP TABLE IF EXISTS oci_claim_pins", vec![]);
-        empty_r6.run("DROP TABLE IF EXISTS oci_claim_pin_blobs", vec![]);
         empty_r6.run(
-            "CREATE TABLE oci_claim_pins(sysroot_id TEXT NOT NULL,generation TEXT NOT NULL,repo TEXT NOT NULL,digest TEXT NOT NULL,created_at INTEGER NOT NULL,verifier_version INTEGER NOT NULL DEFAULT 2,readable_by_claim INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(sysroot_id,generation,repo,digest))",
-            vec![],
-        );
-        empty_r6.run(
-            "CREATE TABLE oci_claim_pin_blobs(sysroot_id TEXT NOT NULL,generation TEXT NOT NULL,repo TEXT NOT NULL,digest TEXT NOT NULL,verifier_version INTEGER NOT NULL DEFAULT 2,readable_by_claim INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(sysroot_id,generation,repo,digest))",
-            vec![],
-        );
-        empty_r6.run(
-            "CREATE TABLE oci_claim_meta(id INTEGER PRIMARY KEY CHECK(id = 1), backfill_pending INTEGER NOT NULL DEFAULT 0, scan_complete INTEGER NOT NULL DEFAULT 1, reconcile_restore INTEGER NOT NULL DEFAULT 0, backfill_cursor TEXT NOT NULL DEFAULT '', verifier_version INTEGER NOT NULL DEFAULT 2, scan_target_version INTEGER NOT NULL DEFAULT 2, orphan_prune_pending INTEGER NOT NULL DEFAULT 0)",
-            vec![],
-        );
-        empty_r6.run(
-            "INSERT INTO oci_claim_meta(id,backfill_pending,scan_complete,reconcile_restore,backfill_cursor,verifier_version,scan_target_version,orphan_prune_pending) VALUES(1,0,1,0,'',2,2,0)",
+            "INSERT OR REPLACE INTO oci_claim_meta(id,backfill_pending,scan_complete,reconcile_restore,backfill_cursor,verifier_version,scan_target_version,orphan_prune_pending,restore_epoch) VALUES(1,0,1,0,'',2,2,0,0)",
             vec![],
         );
         migrate_oci_claim_schema(&mut empty_r6);

@@ -252,12 +252,11 @@ fn save_max_retired_generation(db: &mut db::Db, retired: u64) {
     );
 }
 
-/// Active monotonic `cloudfs` claim generation stored inside the secondary DO (`1` if unset).
-pub(crate) fn active_claim_generation(db: &db::Db) -> u64 {
+/// Active monotonic `cloudfs` claim generation stored inside the secondary DO (`None` if unset).
+pub(crate) fn active_claim_generation(db: &db::Db) -> Option<u64> {
     db.meta("sysroot_claim_generation")
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&g| g >= 1)
-        .unwrap_or(1)
 }
 
 fn ensure_cred_sync_seq_table(db: &mut db::Db) {
@@ -325,18 +324,13 @@ pub(crate) fn apply_secondary_cred_inherit(
     if db.meta("sysroot_id").as_deref() != Some(sysroot_id) {
         return false;
     }
-    if claim_generation > 0
-        && (active_claim_generation(db) != claim_generation
-            || read_max_retired_generation(db) >= claim_generation)
+    if claim_generation == 0
+        || active_claim_generation(db) != Some(claim_generation)
+        || read_max_retired_generation(db) >= claim_generation
     {
         return false;
     }
-    let seq_gen = if claim_generation > 0 {
-        claim_generation
-    } else {
-        active_claim_generation(db)
-    };
-    let stale_seq = event_seq > 0 && event_seq <= read_max_cred_sync_seq(db, seq_gen);
+    let stale_seq = event_seq > 0 && event_seq <= read_max_cred_sync_seq(db, claim_generation);
     if !stale_seq {
         db.inherit_cloud_opens_secondary_for_gen(ns, old_hash, new_hash, claim_generation);
     }
@@ -344,7 +338,7 @@ pub(crate) fn apply_secondary_cred_inherit(
         db.revoke_cloud_opens_scoped(old_hash, ns, claim_generation);
     }
     if event_seq > 0 && !stale_seq {
-        save_max_cred_sync_seq(db, seq_gen, event_seq);
+        save_max_cred_sync_seq(db, claim_generation, event_seq);
     }
     !stale_seq || revoke_old
 }
@@ -365,22 +359,17 @@ pub(crate) fn apply_secondary_cred_revoke(
     if db.meta("sysroot_id").as_deref() != Some(sysroot_id) {
         return false;
     }
-    if claim_generation > 0
-        && (active_claim_generation(db) != claim_generation
-            || read_max_retired_generation(db) >= claim_generation)
+    if claim_generation == 0
+        || active_claim_generation(db) != Some(claim_generation)
+        || read_max_retired_generation(db) >= claim_generation
     {
         return false;
     }
-    let seq_gen = if claim_generation > 0 {
-        claim_generation
-    } else {
-        active_claim_generation(db)
-    };
     for hash in hashes {
         db.revoke_cloud_opens_scoped(hash, ns, claim_generation);
     }
     if event_seq > 0 {
-        save_max_cred_sync_seq(db, seq_gen, event_seq);
+        save_max_cred_sync_seq(db, claim_generation, event_seq);
     }
     true
 }
@@ -405,15 +394,10 @@ fn fence_secondary(
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&g| g >= 1);
     let previous = db.meta("sysroot_generation");
-    let effective_claim_gen = match claim_generation {
-        Some(0) => return Err(abi::Errno::ESTALE),
-        Some(g) => Some(g),
-        None if deleting => prev_claim_gen,
-        None => return Err(abi::Errno::ESTALE),
+    let Some(cg) = claim_generation.filter(|&g| g >= 1) else {
+        return Err(abi::Errno::ESTALE);
     };
-    if let Some(cg) = effective_claim_gen
-        && cg <= max_retired
-    {
+    if cg <= max_retired {
         return if deleting {
             Ok(())
         } else {
@@ -433,69 +417,51 @@ fn fence_secondary(
             Err(abi::Errno::ESTALE)
         };
     }
-    if let (Some(prev_cg), Some(cg)) = (prev_claim_gen, effective_claim_gen)
-        && cg < prev_cg
-    {
+    if previous.is_some() != prev_claim_gen.is_some() {
         return Err(abi::Errno::ESTALE);
     }
-    if previous.as_deref() == Some(generation) && !deleting {
-        if let Some(cg) = effective_claim_gen {
-            match prev_claim_gen {
-                Some(prev_cg) if prev_cg == cg => return Ok(()),
-                None => {
-                    db.set_meta("sysroot_claim_generation", &cg.to_string());
-                    return Ok(());
-                }
-                Some(_) => {
-                    // Same hex token presented with a strictly higher numeric generation:
-                    // fall through to wipe and advance cleanly.
-                }
+    if let (Some(prev_gen), Some(prev_cg)) = (previous.as_deref(), prev_claim_gen) {
+        if deleting {
+            if prev_gen != generation || prev_cg != cg {
+                return Err(abi::Errno::ESTALE);
             }
-        } else {
-            return Ok(());
+        } else if prev_gen == generation {
+            return if prev_cg == cg {
+                Ok(())
+            } else {
+                // Reusing the same hex generation token with a different numeric claim generation
+                // is invalid (would otherwise wipe and self-tombstone `generation`).
+                Err(abi::Errno::ESTALE)
+            };
+        } else if cg <= prev_cg {
+            // Different hex token claiming an equal or lower numeric generation cannot replace live state.
+            return Err(abi::Errno::ESTALE);
         }
     }
-    // Different hex token claiming the exact same numeric generation cannot replace live state.
-    if !deleting
-        && previous.as_deref().is_some_and(|p| p != generation)
-        && let (Some(prev_cg), Some(cg)) = (prev_claim_gen, effective_claim_gen)
-        && cg == prev_cg
-    {
-        return Err(abi::Errno::ESTALE);
-    }
-    if deleting
-        && (previous.as_deref().is_some_and(|p| p != generation)
-            || (claim_generation.is_some()
-                && prev_claim_gen.is_some_and(|p| claim_generation != Some(p))))
-    {
-        return Err(abi::Errno::ESTALE);
-    }
-    if deleting || previous.is_some() || !generation.starts_with("legacy-") {
-        // A secondary authority has its own SQLite database. Keep only the GC queue,
-        // retired generation tombstones, monotonic generation fence, and SQLite's row-id allocator.
+    // A secondary authority has its own SQLite database. Keep only the GC queue,
+    // retired generation tombstones, monotonic generation fence, and SQLite's row-id allocator.
+    db.run(
+        "INSERT OR IGNORE INTO garbage SELECT key FROM vfs_extents",
+        vec![],
+    );
+    db.run(
+        "INSERT OR IGNORE INTO garbage SELECT key FROM chunks",
+        vec![],
+    );
+    let tables = crate::storage_do::strings(
+        db,
+        "SELECT name v FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' AND name NOT GLOB '__miniflare_*' AND name NOT IN ('garbage','sysroot_tombstones','sysroot_generation_fence')",
+        vec![],
+    );
+    for table in tables {
         db.run(
-            "INSERT OR IGNORE INTO garbage SELECT key FROM vfs_extents",
+            &format!("DELETE FROM \"{}\"", table.replace('"', "\"\"")),
             vec![],
         );
-        db.run(
-            "INSERT OR IGNORE INTO garbage SELECT key FROM chunks",
-            vec![],
-        );
-        let tables = crate::storage_do::strings(
-            db,
-            "SELECT name v FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' AND name NOT GLOB '__miniflare_*' AND name NOT IN ('garbage','sysroot_tombstones','sysroot_generation_fence')",
-            vec![],
-        );
-        for table in tables {
-            db.run(
-                &format!("DELETE FROM \"{}\"", table.replace('"', "\"\"")),
-                vec![],
-            );
-        }
-        db.set_meta("schema", db::SCHEMA_VERSION);
-        db.set_meta("sysroot_id", id);
-        db.set_meta(crate::cloudfs::FS_ID_KEY, &auth::random_token());
     }
+    db.set_meta("schema", db::SCHEMA_VERSION);
+    db.set_meta("sysroot_id", id);
+    db.set_meta(crate::cloudfs::FS_ID_KEY, &auth::random_token());
     if let Some(retired) = previous.as_deref().or(deleting.then_some(generation)) {
         db.run(
             "INSERT OR IGNORE INTO sysroot_tombstones VALUES(?)",
@@ -504,11 +470,8 @@ fn fence_secondary(
         db.discard(&format!("vfs/{id}/{retired}/"));
     }
     if deleting {
-        if let Some(retired_cg) = prev_claim_gen.or(effective_claim_gen) {
-            save_max_retired_generation(db, retired_cg);
-        }
+        save_max_retired_generation(db, prev_claim_gen.unwrap_or(cg));
     } else {
-        let cg = effective_claim_gen.ok_or(abi::Errno::ESTALE)?;
         let retired_floor = prev_claim_gen
             .unwrap_or(0)
             .max(cg.saturating_sub(1));
@@ -558,7 +521,6 @@ pub(crate) fn current_generation_with_claim(
             .filter(|&g| g >= 1);
         let effective_cg = match (stored_cg, expected_claim_gen) {
             (Some(s), Some(e)) if s == e => e,
-            (None, Some(1)) => 1,
             _ => return Err(abi::Errno::ESTALE),
         };
         if read_max_retired_generation(db) >= effective_cg {
@@ -2230,7 +2192,9 @@ mod generation_tests {
         let new = "2".repeat(32);
         let unseen = "9".repeat(32);
         db.set_meta("sysroot_id", id);
-        // Zero / missing numeric generation rejected on non-delete requests.
+        // Uninitialized secondary DO has no active claim generation (never synthesizes 1).
+        assert_eq!(active_claim_generation(&db), None);
+        // Zero / missing numeric generation rejected on both non-delete AND delete requests.
         assert_eq!(
             fence_secondary(&mut db, id, &old, None, false),
             Err(abi::Errno::ESTALE)
@@ -2239,13 +2203,42 @@ mod generation_tests {
             fence_secondary(&mut db, id, &old, Some(0), false),
             Err(abi::Errno::ESTALE)
         );
+        assert_eq!(
+            fence_secondary(&mut db, id, &old, None, true),
+            Err(abi::Errno::ESTALE)
+        );
+        assert_eq!(
+            fence_secondary(&mut db, id, &old, Some(0), true),
+            Err(abi::Errno::ESTALE)
+        );
         fence_secondary(&mut db, id, &old, Some(1), false).unwrap();
-        assert_eq!(active_claim_generation(&db), 1);
+        assert_eq!(active_claim_generation(&db), Some(1));
         // Same numeric generation with a DIFFERENT hex token is rejected.
         assert_eq!(
             fence_secondary(&mut db, id, &unseen, Some(1), false),
             Err(abi::Errno::ESTALE)
         );
+        // Same hex token with a DIFFERENT (higher) numeric generation is rejected without self-tombstoning.
+        assert_eq!(
+            fence_secondary(&mut db, id, &old, Some(2), false),
+            Err(abi::Errno::ESTALE)
+        );
+        assert_eq!(active_claim_generation(&db), Some(1));
+        assert_eq!(fence_secondary(&mut db, id, &old, Some(1), false), Ok(()));
+        // Inconsistent live metadata (generation set without claim_generation or vice versa) fails closed without wiping.
+        let mut corrupt = db::Db::test_authority();
+        corrupt.set_meta("sysroot_id", id);
+        corrupt.set_meta("sysroot_generation", &old);
+        corrupt.set_node("/keep", &Node::directory(7, 7, 0o700));
+        assert_eq!(
+            fence_secondary(&mut corrupt, id, &new, Some(2), false),
+            Err(abi::Errno::ESTALE)
+        );
+        assert_eq!(
+            fence_secondary(&mut corrupt, id, &old, Some(1), true),
+            Err(abi::Errno::ESTALE)
+        );
+        assert!(corrupt.node("/keep").is_some());
         let fs = db.meta(crate::cloudfs::FS_ID_KEY).unwrap();
         db.set_node("/secret", &Node::directory(7, 7, 0o700));
         db.run(
@@ -2271,7 +2264,7 @@ mod generation_tests {
             Err(abi::Errno::ESTALE)
         );
         fence_secondary(&mut db, id, &new, Some(2), false).unwrap();
-        assert_eq!(active_claim_generation(&db), 2);
+        assert_eq!(active_claim_generation(&db), Some(2));
         db.set_node("/new", &Node::directory(7, 7, 0o700));
         fence_secondary(&mut db, id, &old, Some(1), true).unwrap();
         assert!(db.node("/new").is_some() && db.node("/secret").is_none());
@@ -2294,7 +2287,7 @@ mod generation_tests {
         let skipped = "3".repeat(32);
         fence_secondary(&mut db, id, &successor, Some(4), false).unwrap();
         assert_eq!(read_max_retired_generation(&db), 3);
-        assert_eq!(active_claim_generation(&db), 4);
+        assert_eq!(active_claim_generation(&db), Some(4));
         assert!(db.node("/new").is_none());
         assert_eq!(
             fence_secondary(&mut db, id, &new, Some(2), false),
@@ -2465,6 +2458,14 @@ mod generation_tests {
         assert_eq!(
             current_generation_with_claim(&db, Some(&grant), Some(2)),
             Err(abi::Errno::EACCES)
+        );
+        // Uninitialized secondary DO missing `sysroot_claim_generation` rejects even gen 1.
+        let mut uninit = db::Db::test_authority();
+        uninit.set_meta("sysroot_id", sr);
+        uninit.set_meta("sysroot_generation", &gen2);
+        assert_eq!(
+            current_generation_with_claim(&uninit, Some(&grant), Some(1)),
+            Err(abi::Errno::ESTALE)
         );
         db.set_meta("sysroot_id", sr);
         fence_secondary(&mut db, sr, &gen1, Some(1), false).unwrap();

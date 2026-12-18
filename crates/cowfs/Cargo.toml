@@ -14,6 +14,7 @@ os-oci = { path = "../oci" }
 abi = { package = "os-abi", path = "../abi" }
 base64.workspace = true
 cowtree = { package = "os-cowtree", path = "../cowtree" }
+crc32fast.workspace = true
 flate2.workspace = true
 os-core = { path = "../core" }
 os-image = { path = "../image", default-features = false }

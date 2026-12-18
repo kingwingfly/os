@@ -4792,8 +4792,8 @@ mod persisted_tests {
              VALUES('h-parent', 'session.s', 0, 1001, 1001, '[1001]', 18, ?, 'inst:inst-1:p1', ?, ?, NULL, 1)",
             vec![int(now), int(exp), text(&placement)],
         );
-        crate::cloudfs_claims::record_cred_claim(&mut db, "h-parent", sr1, &do1);
-        crate::cloudfs_claims::record_cred_claim(&mut db, "h-parent", sr2, &do2);
+        crate::cloudfs_claims::record_cred_claim_scoped(&mut db, "h-parent", sr1, &do1, 1, "session.s");
+        crate::cloudfs_claims::record_cred_claim_scoped(&mut db, "h-parent", sr2, &do2, 1, "session.s");
 
         // Narrowing `sysroot_id` to `sr1` with `revoke_parent: true`: `sr1` inherits + revokes old,
         // while `sr2` is revoke-only!

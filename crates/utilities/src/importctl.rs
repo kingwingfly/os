@@ -10548,7 +10548,7 @@ mod tests {
         }
 
         // 4. R2-M34: Crafted PAX record length causing `pos + rec_len` overflow fails cleanly
-        //    without panicking.
+        //    without panicking (both with a following entry and as a dangling PAX header).
         let mut overflow_tar = Vec::new();
         let pax_payload = format!("6 a=b\n{} c=d\n", usize::MAX);
         write_ustar_entry(
@@ -10558,6 +10558,7 @@ mod tests {
             0o644,
             b'x',
         );
+        write_ustar_entry(&mut overflow_tar, "etc/app/after.conf", b"ok\n", 0o644, b'0');
         overflow_tar.extend(std::iter::repeat_n(0u8, 1024));
         let pax_err = tar_ext::read_extension_tar_entries(
             &overflow_tar,
@@ -10569,6 +10570,25 @@ mod tests {
         assert!(
             pax_err.contains("PAX record length out of bounds"),
             "R2-M34: unexpected pax_err={pax_err}"
+        );
+        let mut dangling_pax_tar = Vec::new();
+        write_ustar_entry(
+            &mut dangling_pax_tar,
+            "PaxHeader",
+            pax_payload.as_bytes(),
+            0o644,
+            b'x',
+        );
+        dangling_pax_tar.extend(std::iter::repeat_n(0u8, 1024));
+        assert!(
+            tar_ext::read_extension_tar_entries(
+                &dangling_pax_tar,
+                DdiKind::Confext,
+                &OciTarImportOptions::default(),
+                &CowPackLimits::default(),
+            )
+            .is_err(),
+            "R2-M34: dangling PAX header must fail closed"
         );
 
         let _ = fs::remove_dir_all(&root);

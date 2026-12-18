@@ -422,9 +422,6 @@ pub fn schema(sql: &SqlStorage) -> Result<()> {
         )",
         None,
     )?;
-    crate::db::ensure_column(sql, "ws_channels", "deck_sysroot", "TEXT")?;
-    crate::db::ensure_column(sql, "ws_channels", "deck_generation", "INTEGER")?;
-    crate::db::ensure_column(sql, "ws_channels", "deck_do_name", "TEXT")?;
     sql.exec(
         "CREATE TABLE IF NOT EXISTS ws_channel_writers (
             channel TEXT NOT NULL,
@@ -2207,13 +2204,14 @@ mod credential_tests {
         assert!(chat_meta.get("deck_do_name").is_none());
         assert!(chat_cols.is_none());
 
-        // B2 upgrade path: simulate pre-upgrade `affdd96` ws_channels row containing poisoned
-        // client-supplied `meta_json`, then add the 3 nullable server-managed columns (NULL default).
+        // Row containing poisoned client-supplied `meta_json` with NULL dedicated server-managed
+        // deck columns MUST NOT route deck reads.
         db.run(
             "CREATE TABLE IF NOT EXISTS ws_channels (\
              name TEXT PRIMARY KEY, owner_uid INTEGER NOT NULL, owner_name TEXT NOT NULL, \
              access TEXT NOT NULL, kind TEXT NOT NULL, meta_json TEXT NOT NULL, \
-             state_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+             state_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
+             deck_sysroot TEXT, deck_generation INTEGER, deck_do_name TEXT)",
             vec![],
         );
         let poisoned_meta = json!({
@@ -2227,9 +2225,6 @@ mod credential_tests {
              VALUES('legacy',1002,'bob','public','present',?,'{}',?,?)",
             vec![text(&poisoned_meta), int(now), int(now)],
         );
-        db.run("ALTER TABLE ws_channels ADD COLUMN deck_sysroot TEXT", vec![]);
-        db.run("ALTER TABLE ws_channels ADD COLUMN deck_generation INTEGER", vec![]);
-        db.run("ALTER TABLE ws_channels ADD COLUMN deck_do_name TEXT", vec![]);
         db.run(
             "CREATE TABLE IF NOT EXISTS ws_channel_writers (\
              channel TEXT NOT NULL, uid INTEGER NOT NULL, username TEXT NOT NULL, \

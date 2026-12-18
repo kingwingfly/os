@@ -14,6 +14,7 @@ mod cowfsck;
 mod cryptsetup;
 mod exportctl;
 mod findmnt;
+mod genfstab;
 mod iamctl;
 mod imagectl;
 mod importctl;
@@ -22,9 +23,9 @@ mod mkfs_cowfs;
 mod mount;
 mod mountctl;
 mod netctl;
-mod os_strap;
 mod providerctl;
 mod switch_root;
+mod sysroot_bootstrap;
 mod sysrootctl;
 mod tunctl;
 mod xargs;
@@ -143,11 +144,8 @@ fn main() {
     if args[0] == "bootctl" {
         std::process::exit(bootctl::run(&args[1..]));
     }
-    if args[0] == "os-strap" {
-        std::process::exit(os_strap::run_os_strap(&args[1..]));
-    }
     if args[0] == "genfstab" {
-        std::process::exit(os_strap::run_genfstab(&args[1..]));
+        std::process::exit(genfstab::run_genfstab(&args[1..]));
     }
     if args[0] == "reboot" {
         std::process::exit(os_utilities::service::run_reboot(&args[1..]));

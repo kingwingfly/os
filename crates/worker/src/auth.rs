@@ -442,15 +442,6 @@ pub(crate) fn check_expected_uid_value(
     }
     Ok(())
 }
-/// Atomically verify the optional `X-OS-Expected-Uid` header on `req` against `caller_uid`.
-#[allow(dead_code)]
-pub(crate) fn check_expected_uid(
-    req: &Request,
-    caller_uid: u32,
-) -> std::result::Result<(), crate::api::Reply> {
-    let expected = parse_expected_uid(req)?;
-    check_expected_uid_value(expected, caller_uid)
-}
 /// Check optional `expected` UID against the live browser session in `c`.
 /// When signed in as a different user (or guest), returns `409 {"error":"cloud_session_changed"}`.
 /// When signed out, returns `409` if `require_signed_in_if_expected` is `true`, otherwise `Ok(())`

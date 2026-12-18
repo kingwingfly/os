@@ -5986,7 +5986,7 @@ impl Kernel {
                             Errno::ENOENT => (
                                 abi::boot::Stage1FailureKind::VolumeMissing,
                                 format!(
-                                    "Remote sysroot volume {org_slug}/{namespace_slug}/{slug} has not been formatted yet (ENOENT). Boot locally, sign in with Volumes enabled, and run Make Bootable (os-strap) first."
+                                    "Remote sysroot volume {org_slug}/{namespace_slug}/{slug} has not been formatted yet (ENOENT). Boot locally, sign in with Volumes enabled, and run Make Bootable (sysrootctl bootstrap) first."
                                 ),
                             ),
                             Errno::EBUSY => (
@@ -7196,7 +7196,7 @@ impl Kernel {
                 return Ok(fail_to_stage0(
                     abi::boot::Stage1FailureKind::NotBootable,
                     format!(
-                        "Root filesystem '{}' is not bootable: {init_path} not found or invalid and no bootstrapped OS /usr DDI permitted (initialize it with os-strap or sysrootctl bootstrap first).",
+                        "Root filesystem '{}' is not bootable: {init_path} not found or invalid and no bootstrapped OS /usr DDI permitted (initialize it with sysrootctl bootstrap first).",
                         info.volume_uuid
                     ),
                     Some(format!(

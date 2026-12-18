@@ -29,6 +29,7 @@ Usage:
   sysrootctl list [<ORG> <NS>] [--json]
   sysrootctl create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs|oci> [--catalog-id <ID>] [--image <REF>] [--bootable] [--usr <SPEC|none>] [--no-strap] [--label K=V]... [--name <DISPLAY>] [--json]
   sysrootctl bootstrap <ORG> <NS> <SLUG> [--usr <SPEC|none>] [--mountpoint <PATH>] [--add-boot-entry] [--set-default] [--force] [--json]
+  sysrootctl init-root <TARGET_DIR> [--root <SPEC>] [--fstype <TYPE>] [--subvol <NAME>] [--usr <SPEC|none>] [--hostname <NAME>] [--boot-entry <ID>] [--title <TITLE>] [--esp-path <PATH>] [--set-default] [--ro] [--force] [--verify-bootable] [--json]
   sysrootctl fork <ORG> <NS> <SLUG> <TARGET_SLUG> [--target-ns <NS>] [--snapshot <SNAP>] [--name <DISPLAY>] [--json]
   sysrootctl delete <ORG> <NS> <SLUG> [--json]
   sysrootctl attach <ORG> <NS> <SLUG> [--ro] [--mountpoint <PATH>] [--generation <N>] [--json]
@@ -36,7 +37,7 @@ Usage:
 ";
 
 pub(super) const OCI_IMMUTABLE_BOOTSTRAP_MSG: &str =
-    "immutable image-backed (oci) sysroots cannot be mutated with os-strap";
+    "immutable image-backed (oci) sysroots cannot be bootstrapped";
 
 pub(super) fn format_cloud_ctl_open_error(err: abi::Error) -> String {
     if matches!(err.errno, Errno::EACCES | Errno::EPERM) {
@@ -213,6 +214,7 @@ pub fn run(args: &[String]) -> i32 {
         "list" => cmd_list(&args[1..], as_json),
         "create" => cmd_create(&args[1..], as_json),
         "bootstrap" => cmd_bootstrap(&args[1..], as_json),
+        "init-root" => cmd_init_root(&args[1..], as_json),
         "fork" => cmd_fork(&args[1..], as_json),
         "delete" => cmd_delete(&args[1..], as_json),
         "attach" => cmd_attach(&args[1..], as_json),
@@ -628,7 +630,7 @@ fn cmd_create(args: &[String], as_json: bool) -> Result<(), String> {
                 if raw.eq_ignore_ascii_case("none") {
                     usr_spec = None;
                 } else {
-                    crate::os_strap::validate_usr_spec(raw)?;
+                    crate::sysroot_bootstrap::validate_usr_spec(raw)?;
                     usr_spec = Some(raw.clone());
                 }
             }
@@ -697,7 +699,7 @@ fn cmd_create(args: &[String], as_json: bool) -> Result<(), String> {
     let claim_generation = body["sysroot"]["claim_generation"].as_u64().unwrap_or(0);
     let strapped = bootable && !no_strap && backing != SysrootBacking::Oci;
     if strapped {
-        let opts = crate::os_strap::StrapOptions {
+        let opts = crate::sysroot_bootstrap::BootstrapOptions {
             usr_spec,
             ..Default::default()
         };
@@ -746,7 +748,7 @@ fn bootstrap_record(
     sr: &SysrootRecord,
     claim_generation: u64,
     mountpoint: Option<String>,
-    mut opts: crate::os_strap::StrapOptions,
+    mut opts: crate::sysroot_bootstrap::BootstrapOptions,
 ) -> Result<(Value, String, Vec<String>), String> {
     let path = cloud_path(&[
         "orgs",
@@ -799,7 +801,7 @@ fn bootstrap_record(
         return Err("cloud attach returned an invalid writable sysroot mount".into());
     }
     opts.target_dir = dir.into();
-    let steps = crate::os_strap::bootstrap_bootable_sysroot(&opts)?;
+    let steps = crate::sysroot_bootstrap::bootstrap_bootable_sysroot(&opts)?;
     let usr = opts.usr_spec.as_deref().unwrap_or("none");
     let updated = check_status(cloud_api(
         "PATCH",
@@ -841,7 +843,7 @@ fn cmd_bootstrap(args: &[String], as_json: bool) -> Result<(), String> {
                 if raw.eq_ignore_ascii_case("none") {
                     usr_spec = None;
                 } else {
-                    crate::os_strap::validate_usr_spec(raw)?;
+                    crate::sysroot_bootstrap::validate_usr_spec(raw)?;
                     usr_spec = Some(raw.clone());
                 }
             }
@@ -884,13 +886,13 @@ fn cmd_bootstrap(args: &[String], as_json: bool) -> Result<(), String> {
     } else {
         None
     };
-    let strap_opts = crate::os_strap::StrapOptions {
+    let strap_opts = crate::sysroot_bootstrap::BootstrapOptions {
         usr_spec,
         boot_entry: boot_entry_id.clone(),
         title: Some(format!("OS Cloud ({org}/{ns}/{slug})")),
         set_default,
         force,
-        ..crate::os_strap::StrapOptions::default()
+        ..crate::sysroot_bootstrap::BootstrapOptions::default()
     };
     let (updated, mountpoint, steps) =
         bootstrap_record(&sr, claim_generation, mountpoint, strap_opts)?;
@@ -909,6 +911,18 @@ fn cmd_bootstrap(args: &[String], as_json: bool) -> Result<(), String> {
         );
         for line in steps {
             println!("  {line}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_init_root(args: &[String], as_json: bool) -> Result<(), String> {
+    let steps = crate::sysroot_bootstrap::run_init_root(args)?;
+    if as_json {
+        print_json(&json!({ "steps": steps }));
+    } else {
+        for line in steps {
+            println!("{line}");
         }
     }
     Ok(())

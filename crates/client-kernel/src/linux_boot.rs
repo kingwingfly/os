@@ -467,16 +467,6 @@ async fn seed_file_ro_tolerant(
     }
 }
 
-/// Non-destructively ensure `path` exists as a directory, tolerating `Errno::EROFS` so read-only
-/// build-time seeded `/etc` boots cleanly without failing Stage 1 (`#134` Phase 3).
-#[allow(dead_code)]
-pub(crate) async fn ensure_dir_ro_tolerant(vfs: &Vfs, path: &str, mode: u16) -> Result<(), Error> {
-    match ensure_dir(vfs, path, mode).await {
-        Ok(()) | Err(Errno::EROFS) => Ok(()),
-        Err(e) => Err(boot_error(path, e)),
-    }
-}
-
 /// Seed `/etc/fstab` and `/etc/crypttab` ONLY when not already seeded at build time (`RootTemplate`
 /// / `seed_fresh_cowfs_root`), tolerating read-only `/etc` (`Errno::EROFS`) gracefully.
 pub(crate) async fn seed_local_tables(

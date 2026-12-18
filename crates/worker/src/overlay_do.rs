@@ -353,37 +353,6 @@ fn remove_connection(db: &mut Db, endpoint: &str, conn_id: &str) -> Option<Endpo
     Some(row)
 }
 
-fn ensure_overlay_columns(db: &mut Db) {
-    #[derive(Deserialize)]
-    struct ColRow {
-        name: String,
-    }
-    let meta_cols: Vec<ColRow> = db.rows("PRAGMA table_info(overlay_meta)", vec![]);
-    if !meta_cols.iter().any(|c| c.name == "relay_session_nonce") {
-        db.run(
-            "ALTER TABLE overlay_meta ADD COLUMN relay_session_nonce TEXT NOT NULL DEFAULT ''",
-            vec![],
-        );
-    }
-    let ep_cols: Vec<ColRow> = db.rows("PRAGMA table_info(overlay_endpoints)", vec![]);
-    for (col, decl) in [
-        ("ml_dsa_87_pk_b64", "TEXT NOT NULL DEFAULT ''"),
-        ("ml_dsa_87_kid_hex", "TEXT NOT NULL DEFAULT ''"),
-        ("signal_window_ms", "INTEGER NOT NULL DEFAULT 0"),
-        ("signal_window_count", "INTEGER NOT NULL DEFAULT 0"),
-        ("signal_window_bytes", "INTEGER NOT NULL DEFAULT 0"),
-        ("rekey_window_ms", "INTEGER NOT NULL DEFAULT 0"),
-        ("rekey_window_bytes", "INTEGER NOT NULL DEFAULT 0"),
-    ] {
-        if !ep_cols.iter().any(|c| c.name == col) {
-            db.run(
-                &format!("ALTER TABLE overlay_endpoints ADD COLUMN {col} {decl}"),
-                vec![],
-            );
-        }
-    }
-}
-
 fn generate_relay_session_nonce() -> std::result::Result<String, OverlayErr> {
     let mut raw = [0u8; OVERLAY_SESSION_NONCE_LEN];
     getrandom::fill(&mut raw)
@@ -1368,7 +1337,6 @@ impl OverlayRelay {
                         db.run(s, vec![]);
                     }
                 }
-                ensure_overlay_columns(db);
                 Ok(())
             })?;
             self.ready.set(true);
@@ -2921,7 +2889,6 @@ mod billing_tests {
     #[test]
     fn signal_rate_limit_and_session_nonce_rotation() {
         let mut db = make_test_db();
-        ensure_overlay_columns(&mut db);
         db.run(
             "INSERT INTO overlay_meta(singleton, cluster, tenant, network, relay_session_nonce) VALUES(1,'default','u1000','default','')",
             vec![],
@@ -3023,7 +2990,6 @@ mod billing_tests {
     #[test]
     fn rekey_control_reserve_survives_tight_byte_rate_limit() {
         let mut db = make_test_db();
-        ensure_overlay_columns(&mut db);
         db.run(
             "INSERT INTO overlay_endpoints(endpoint_id,conn_id,tenant,network,ip,prefix_len,gateway,cidr,mtu,lease_id,lease_expires_at,host_kind,ns,cred_hash,instance_id,allowed_peer_cidrs_json,max_bytes_per_sec,connected_at)
              VALUES('ep1','c1','u1000','default','10.64.10.2',24,'10.64.10.1','10.64.10.0/24',1420,1,500,'browser','session.s','hash','inst','[]',512,0)",

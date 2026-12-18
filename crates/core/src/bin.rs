@@ -165,7 +165,6 @@ pub const UTILITIES: &[&str] = &[
     "findmnt",
     "mountctl",
     "bootctl",
-    "os-strap",
     "genfstab",
     "reboot",
     "poweroff",

@@ -1,88 +1,33 @@
 //! Pure-Rust FIPS 180-4 SHA-256 and SHA-384 implementations with serializable resumable state:
-//! - [`ResumableSha256`] (105-byte state; required for OCI Distribution v1.1 chunked uploads)
-//! - [`ResumableSha384`] (221-byte versioned envelope wrapping `sha2::Sha384`'s 208-byte state)
+//! - [`ResumableSha256`] (117-byte validated envelope wrapping `sha2::Sha256`'s 104-byte state;
+//!   required for OCI Distribution v1.1 chunked uploads)
+//! - [`ResumableSha384`] (221-byte validated envelope wrapping `sha2::Sha384`'s 208-byte state)
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use sha2::digest::common::hazmat::{SerializableState, SerializedState};
-use sha2::{Digest, Sha384};
+use sha2::{Digest, Sha256, Sha384};
 
-const K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
-
-const IV: [u32; 8] = [
+/// FIPS 180-4 SHA-256 initial hash values (`H256_0`).
+const SHA256_IV: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
-fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
-    let mut w = [0u32; 64];
-    for (i, word) in w.iter_mut().take(16).enumerate() {
-        *word = u32::from_be_bytes([
-            block[i * 4],
-            block[i * 4 + 1],
-            block[i * 4 + 2],
-            block[i * 4 + 3],
-        ]);
-    }
-    for i in 16..64 {
-        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
-            .wrapping_add(s1);
-    }
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
-    for i in 0..64 {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ ((!e) & g);
-        let temp1 = hh
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(K[i])
-            .wrapping_add(w[i]);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = s0.wrapping_add(maj);
-        hh = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(temp1);
-        d = c;
-        c = b;
-        b = a;
-        a = temp1.wrapping_add(temp2);
-    }
-    h[0] = h[0].wrapping_add(a);
-    h[1] = h[1].wrapping_add(b);
-    h[2] = h[2].wrapping_add(c);
-    h[3] = h[3].wrapping_add(d);
-    h[4] = h[4].wrapping_add(e);
-    h[5] = h[5].wrapping_add(f);
-    h[6] = h[6].wrapping_add(g);
-    h[7] = h[7].wrapping_add(hh);
-}
+const RESUMABLE_SHA256_MAGIC: [u8; 4] = *b"S256";
+const RESUMABLE_SHA256_VERSION: u8 = 1;
+const SHA256_INNER_STATE_BYTES: usize = 104;
 
-/// Serialized byte length of [`ResumableSha256`] state:
-/// `h[8] (32 B) + total_len (8 B) + buf_len (1 B) + buf (64 B) = 105 bytes`.
-pub const RESUMABLE_SHA256_STATE_BYTES: usize = 105;
+/// Serialized byte length of [`ResumableSha256`] versioned envelope:
+/// `magic (4 B) + version (1 B) + total_len (8 B BE) + sha2::Sha256 state (104 B) = 117 bytes`.
+pub const RESUMABLE_SHA256_STATE_BYTES: usize = 4 + 1 + 8 + SHA256_INNER_STATE_BYTES;
 
-/// Incremental FIPS 180-4 SHA-256 hasher whose exact intermediate state can be persisted
-/// between stateless HTTP requests (e.g., OCI chunked `PATCH` blob uploads).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Incremental FIPS 180-4 SHA-256 hasher whose intermediate state is persisted inside a
+/// validated, versioned 117-byte envelope wrapping `sha2::Sha256`'s 104-byte `SerializableState`
+/// (e.g., for stateless OCI chunked `PATCH` blob uploads).
+#[derive(Clone, Debug)]
 pub struct ResumableSha256 {
-    h: [u32; 8],
+    inner: Sha256,
     total_len: u64,
-    buf_len: u8,
-    buf: [u8; 64],
 }
 
 impl Default for ResumableSha256 {
@@ -91,13 +36,19 @@ impl Default for ResumableSha256 {
     }
 }
 
+impl PartialEq for ResumableSha256 {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_bytes() == other.to_bytes()
+    }
+}
+
+impl Eq for ResumableSha256 {}
+
 impl ResumableSha256 {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            h: IV,
+            inner: Sha256::new(),
             total_len: 0,
-            buf_len: 0,
-            buf: [0u8; 64],
         }
     }
 
@@ -105,56 +56,19 @@ impl ResumableSha256 {
         self.total_len
     }
 
-    pub fn update(&mut self, mut data: &[u8]) {
+    pub fn update(&mut self, data: &[u8]) {
         if data.is_empty() {
             return;
         }
-        self.total_len = self.total_len.wrapping_add(data.len() as u64);
-        let buffered = usize::from(self.buf_len);
-        if buffered > 0 {
-            let need = 64 - buffered;
-            if data.len() < need {
-                self.buf[buffered..buffered + data.len()].copy_from_slice(data);
-                self.buf_len = (buffered + data.len()) as u8;
-                return;
-            }
-            self.buf[buffered..64].copy_from_slice(&data[..need]);
-            let block = self.buf;
-            compress(&mut self.h, &block);
-            self.buf_len = 0;
-            self.buf = [0u8; 64];
-            data = &data[need..];
-        }
-        let (blocks, rem) = data.as_chunks::<64>();
-        for block in blocks {
-            compress(&mut self.h, block);
-        }
-        if !rem.is_empty() {
-            self.buf[..rem.len()].copy_from_slice(rem);
-            self.buf_len = rem.len() as u8;
-        }
+        self.total_len = self
+            .total_len
+            .checked_add(u64::try_from(data.len()).expect("slice length fits in u64"))
+            .expect("SHA-256 total byte count overflow");
+        self.inner.update(data);
     }
 
     pub fn finalize_bytes(self) -> [u8; 32] {
-        let mut h = self.h;
-        let rem_len = usize::from(self.buf_len);
-        let mut pad = [0u8; 128];
-        pad[..rem_len].copy_from_slice(&self.buf[..rem_len]);
-        pad[rem_len] = 0x80;
-        let total_bits = (self.total_len as u128).wrapping_mul(8) as u64;
-        let pad_len = if rem_len < 56 { 64 } else { 128 };
-        pad[pad_len - 8..pad_len].copy_from_slice(&total_bits.to_be_bytes());
-        let first: &[u8; 64] = pad[..64].try_into().expect("first padded block");
-        compress(&mut h, first);
-        if pad_len == 128 {
-            let second: &[u8; 64] = pad[64..128].try_into().expect("second padded block");
-            compress(&mut h, second);
-        }
-        let mut out = [0u8; 32];
-        for (i, word) in h.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
+        self.inner.finalize().into()
     }
 
     pub fn finalize_hex(self) -> String {
@@ -163,13 +77,12 @@ impl ResumableSha256 {
 
     pub fn to_bytes(&self) -> [u8; RESUMABLE_SHA256_STATE_BYTES] {
         let mut out = [0u8; RESUMABLE_SHA256_STATE_BYTES];
-        for (i, word) in self.h.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out[32..40].copy_from_slice(&self.total_len.to_be_bytes());
-        out[40] = self.buf_len;
-        let bl = usize::from(self.buf_len).min(64);
-        out[41..41 + bl].copy_from_slice(&self.buf[..bl]);
+        out[0..4].copy_from_slice(&RESUMABLE_SHA256_MAGIC);
+        out[4] = RESUMABLE_SHA256_VERSION;
+        out[5..13].copy_from_slice(&self.total_len.to_be_bytes());
+        let serialized = self.inner.serialize();
+        debug_assert_eq!(serialized.len(), SHA256_INNER_STATE_BYTES);
+        out[13..].copy_from_slice(&serialized);
         out
     }
 
@@ -177,36 +90,50 @@ impl ResumableSha256 {
         if raw.len() != RESUMABLE_SHA256_STATE_BYTES {
             return None;
         }
-        let buf_len = raw[40];
-        if buf_len >= 64 {
+        if raw[0..4] != RESUMABLE_SHA256_MAGIC || raw[4] != RESUMABLE_SHA256_VERSION {
             return None;
         }
-        let mut h = [0u32; 8];
-        for (i, word) in h.iter_mut().enumerate() {
-            *word =
-                u32::from_be_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
+        let total_len = u64::from_be_bytes(raw[5..13].try_into().ok()?);
+        let state_bytes = &raw[13..];
+
+        // Parse inner sha2 0.11 Sha256 serialized layout:
+        // [0..32]   8 x u32 LE chaining words
+        // [32..40]  u64 LE compressed 64-byte block count (`block_len`)
+        // [40]      u8 buffered byte count (`pos`, strictly `< 64`)
+        // [41..104] 63-byte eager block buffer (trailing bytes past `pos` must be zero)
+        let mut state_words = [0u32; 8];
+        for (i, word) in state_words.iter_mut().enumerate() {
+            let chunk: [u8; 4] = state_bytes[i * 4..i * 4 + 4].try_into().ok()?;
+            *word = u32::from_le_bytes(chunk);
         }
-        let total_len = u64::from_be_bytes(raw[32..40].try_into().ok()?);
-        if total_len % 64 != u64::from(buf_len) {
+        let block_len = u64::from_le_bytes(state_bytes[32..40].try_into().ok()?);
+        let buf_pos = state_bytes[40];
+        if buf_pos >= 64 {
             return None;
         }
-        // Before the first full 64-byte block has been compressed, chaining state MUST equal IV.
-        if total_len < 64 && h != IV {
+        // Verify exact byte count consistency between envelope total_len and (block_len, buf_pos).
+        let expected_total = u128::from(block_len)
+            .checked_mul(64)?
+            .checked_add(u128::from(buf_pos))?;
+        if expected_total != u128::from(total_len) {
             return None;
         }
-        let bl = usize::from(buf_len);
-        // Trailing bytes past `buf_len` must be canonical zeros.
-        if !raw[41 + bl..].iter().all(|&b| b == 0) {
+        // Before the first full 64-byte block is compressed, chaining state MUST equal SHA-256 IV.
+        if block_len == 0 && state_words != SHA256_IV {
             return None;
         }
-        let mut buf = [0u8; 64];
-        buf[..bl].copy_from_slice(&raw[41..41 + bl]);
-        Some(Self {
-            h,
-            total_len,
-            buf_len,
-            buf,
-        })
+        // Trailing bytes past `buf_pos` in the eager buffer MUST be canonical zeros.
+        if !state_bytes[41 + usize::from(buf_pos)..]
+            .iter()
+            .all(|&b| b == 0)
+        {
+            return None;
+        }
+
+        let mut serialized = SerializedState::<Sha256>::default();
+        serialized.copy_from_slice(state_bytes);
+        let inner = Sha256::deserialize(&serialized).ok()?;
+        Some(Self { inner, total_len })
     }
 
     pub fn to_base64(&self) -> String {
@@ -229,14 +156,12 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 bytes digest.
+/// FIPS 180-4 SHA-256 bytes digest (`32` bytes).
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut hasher = ResumableSha256::new();
-    hasher.update(data);
-    hasher.finalize_bytes()
+    Sha256::digest(data).into()
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 hex digest.
+/// FIPS 180-4 SHA-256 lowercase hex digest (`64` characters).
 pub fn sha256_hex(data: &[u8]) -> String {
     bytes_to_hex(&sha256_bytes(data))
 }
@@ -417,9 +342,15 @@ mod tests {
             let expected = sha256_hex(&payload);
             for chunk_size in [1usize, 7, 19, 63, 64, 65, 257] {
                 let mut h = ResumableSha256::new();
+                let init_b64 = h.to_base64();
+                h = ResumableSha256::from_base64(&init_b64).expect("valid initial state");
                 for chunk in payload.chunks(chunk_size) {
                     h.update(chunk);
-                    let encoded = h.to_base64();
+                    let raw = h.to_bytes();
+                    assert_eq!(raw.len(), RESUMABLE_SHA256_STATE_BYTES);
+                    let restored = ResumableSha256::from_bytes(&raw).expect("valid bytes state");
+                    assert_eq!(restored, h);
+                    let encoded = restored.to_base64();
                     h = ResumableSha256::from_base64(&encoded).expect("valid state");
                 }
                 assert_eq!(h.total_len(), len as u64);
@@ -434,32 +365,65 @@ mod tests {
 
     #[test]
     fn resumable_sha256_rejects_malformed_state() {
-        assert!(ResumableSha256::from_bytes(&[0u8; 104]).is_none());
-        assert!(ResumableSha256::from_bytes(&[0u8; 106]).is_none());
-        let mut bad = [0u8; RESUMABLE_SHA256_STATE_BYTES];
-        bad[40] = 64;
-        assert!(ResumableSha256::from_bytes(&bad).is_none());
+        let mut h = ResumableSha256::new();
+        h.update(b"abc");
+        let valid = h.to_bytes();
+        assert!(ResumableSha256::from_bytes(&valid).is_some());
 
-        // Reject arbitrary chaining state `h != IV` when `total_len < 64` (no block compressed).
-        let mut forged_iv = ResumableSha256::new();
-        forged_iv.update(b"abc");
-        let mut forged = forged_iv.to_bytes();
-        forged[0] ^= 0x01;
+        // Truncated & trailing bytes rejected (including raw 104-byte un-enveloped state).
+        assert!(ResumableSha256::from_bytes(&[]).is_none());
+        assert!(ResumableSha256::from_bytes(&valid[..104]).is_none());
+        assert!(ResumableSha256::from_bytes(&valid[..RESUMABLE_SHA256_STATE_BYTES - 1]).is_none());
+        let mut trailing = valid.to_vec();
+        trailing.push(0);
+        assert!(ResumableSha256::from_bytes(&trailing).is_none());
+
+        // Wrong magic & version rejected.
+        let mut bad_magic = valid;
+        bad_magic[3] = b'5';
+        assert!(ResumableSha256::from_bytes(&bad_magic).is_none());
+        for bad_ver in [0u8, 2, 255] {
+            let mut v = valid;
+            v[4] = bad_ver;
+            assert!(ResumableSha256::from_bytes(&v).is_none());
+        }
+
+        // Reject buf_pos >= 64 even if envelope total_len matches.
+        let mut bad_pos = valid;
+        bad_pos[5..13].copy_from_slice(&64u64.to_be_bytes());
+        bad_pos[13 + 40] = 64;
+        assert!(ResumableSha256::from_bytes(&bad_pos).is_none());
+
+        // Reject arbitrary chaining state `h != IV` when `block_len == 0` (< 64 bytes hashed).
+        let mut forged = valid;
+        forged[13] ^= 0x01;
         assert!(ResumableSha256::from_bytes(&forged).is_none());
 
-        // Reject `total_len == 0` with non-IV chaining state.
-        let zero_all = [0u8; RESUMABLE_SHA256_STATE_BYTES];
+        // Reject all-zero state with valid header (IV != SHA256_IV).
+        let mut zero_all = [0u8; RESUMABLE_SHA256_STATE_BYTES];
+        zero_all[0..4].copy_from_slice(&RESUMABLE_SHA256_MAGIC);
+        zero_all[4] = RESUMABLE_SHA256_VERSION;
         assert!(ResumableSha256::from_bytes(&zero_all).is_none());
 
-        // Reject non-zero trailing bytes past `buf_len`.
-        let mut non_canonical = forged_iv.to_bytes();
-        non_canonical[41 + 3] = 0xff;
+        // Reject non-zero trailing bytes past `buf_pos`.
+        let mut non_canonical = valid;
+        non_canonical[13 + 41 + 3] = 0xff;
         assert!(ResumableSha256::from_bytes(&non_canonical).is_none());
 
-        // Reject `total_len % 64 != buf_len`.
-        let mut bad_mod = forged_iv.to_bytes();
-        bad_mod[40] = 4;
-        assert!(ResumableSha256::from_bytes(&bad_mod).is_none());
+        // Reject envelope total_len mismatch vs `(block_len * 64 + buf_pos)`.
+        let mut bad_total = valid;
+        bad_total[5..13].copy_from_slice(&4u64.to_be_bytes());
+        assert!(ResumableSha256::from_bytes(&bad_total).is_none());
+
+        let mut bad_blocks = valid;
+        bad_blocks[13 + 32..13 + 40].copy_from_slice(&1u64.to_le_bytes());
+        assert!(ResumableSha256::from_bytes(&bad_blocks).is_none());
+
+        let mut huge_blocks = valid;
+        huge_blocks[13 + 32..13 + 40].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(ResumableSha256::from_bytes(&huge_blocks).is_none());
+
+        assert!(ResumableSha256::from_base64("!!!not-base64!!!").is_none());
     }
 
     #[test]
