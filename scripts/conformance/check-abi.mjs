@@ -5,10 +5,13 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, rm, cp, copyFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { relocateManifest, workspaceManifest } from './manifest.mjs';
-const repo=resolve('.'),dir=await mkdtemp(join(tmpdir(),'conformance-abi-check-'));
+import { abiCheckDir } from '../paths.mjs';
+const repo=resolve('.'),abiBase=abiCheckDir();
+await mkdir(abiBase,{recursive:true});
+const dir=await mkdtemp(join(abiBase,'run-'));
+const abiTarget=join(dir,'target');
 try {
   await writeFile(join(dir,'Cargo.toml'),workspaceManifest(await readFile('Cargo.toml','utf8'),repo,['abi','audit']));
   await copyFile('Cargo.lock',join(dir,'Cargo.lock'));
@@ -22,7 +25,7 @@ try {
     await writeFile(join(dir,'abi/src/lib.rs'),text);
     await writeFile(join(dir,'abi/Cargo.toml'),cargoToml);
     if(build===null)await rm(join(dir,'abi/build.rs'),{force:true});else await writeFile(join(dir,'abi/build.rs'),build);
-    return spawnSync('cargo',['check','--offline','--manifest-path',join(dir,'Cargo.toml'),'-p','conformance-abi-audit',...args],{encoding:'utf8'});
+    return spawnSync('cargo',['check','--offline','-j','2','--manifest-path',join(dir,'Cargo.toml'),'-p','conformance-abi-audit',...args],{encoding:'utf8',env:{...process.env,CARGO_TARGET_DIR:abiTarget}});
   };
   const unchanged=await check(source);assert.equal(unchanged.status,0,unchanged.stderr);
   // Ordinary impl/comment additions leave the actual Call type unchanged.

@@ -1828,6 +1828,18 @@ fn phase4_amutable_immutable_and_homed(ctx: &SuiteContext<'_>) -> Result<()> {
     cutover_page.wait_for(
         READY,
         POLL,
+        "Boolean(document.querySelector('[data-stage0-storage-reset-dialog][data-stage0-storage-reset-kind=\"legacy_root\"]'))",
+    )?;
+    cutover_page.click_selector("[data-stage0-storage-reset-ack]")?;
+    cutover_page.wait_for(
+        READY,
+        POLL,
+        "Boolean(document.querySelector('[data-stage0-storage-reset-confirm]:not([disabled])'))",
+    )?;
+    cutover_page.click_selector("[data-stage0-storage-reset-confirm]")?;
+    cutover_page.wait_for(
+        READY,
+        POLL,
         "document.querySelector('[data-stage0-reset-legacy-root]') === null && Boolean(document.querySelector('[data-stage0-boot-btn]:not([disabled])'))",
     )?;
     cutover_page.click_selector("[data-stage0-boot-btn]")?;

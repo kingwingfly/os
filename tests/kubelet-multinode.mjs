@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { Miniflare } from 'miniflare';
 import { KubeletAgent } from '../web/kernel/kubelet-agent.js';
+import { cargoTargetDir, defaultDistDir, workerOutDir } from '../scripts/paths.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
@@ -42,7 +43,7 @@ const FULL_CLUSTER_AND_OCI = {
 };
 
 function findOsNativeBin() {
-  const targetDir = process.env.CARGO_TARGET_DIR || join(ROOT, 'target');
+  const targetDir = cargoTargetDir();
   for (const profile of ['debug', 'release']) {
     const p = join(targetDir, profile, 'os-native');
     if (existsSync(p)) return p;
@@ -51,13 +52,14 @@ function findOsNativeBin() {
 }
 
 async function loadSandboxKernelClass() {
-  const glue = readFileSync(join(ROOT, 'dist/client_kernel.js'), 'utf8');
-  const wasm = readFileSync(join(ROOT, 'dist/client_kernel_bg.wasm'));
+  const distDir = defaultDistDir();
+  const glue = readFileSync(join(distDir, 'client_kernel.js'), 'utf8');
+  const wasm = readFileSync(join(distDir, 'client_kernel_bg.wasm'));
   const scope = { ...globalThis };
   const fn = new Function('self', `${glue}\nreturn wasm_bindgen;`);
   const wb = fn(scope);
   await wb(wasm);
-  assert.ok(wb.SandboxKernel, 'dist/client_kernel_bg.wasm must export SandboxKernel');
+  assert.ok(wb.SandboxKernel, 'client_kernel_bg.wasm must export SandboxKernel');
   return wb.SandboxKernel;
 }
 
@@ -697,8 +699,8 @@ before(async () => {
           webSocketError(ws, err) { return this.impl.webSocketError(ws, err); }
         }`,
             },
-            'index.js': { type: 'esm', contents: readFileSync(join(ROOT, 'crates/worker/build/index.js'), 'utf8') },
-            'index_bg.wasm': { type: 'wasm', contents: readFileSync(join(ROOT, 'crates/worker/build/index_bg.wasm')) },
+            'index.js': { type: 'esm', contents: readFileSync(join(workerOutDir(), 'index.js'), 'utf8') },
+            'index_bg.wasm': { type: 'wasm', contents: readFileSync(join(workerOutDir(), 'index_bg.wasm')) },
           },
         },
         exports: Object.fromEntries(classes.map(n => [n, { type: 'durable-object', storage: 'sqlite' }])),

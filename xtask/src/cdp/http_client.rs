@@ -13,6 +13,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
+use url::Url;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -27,10 +28,9 @@ struct ParsedUrl {
 
 impl ParsedUrl {
     fn parse(raw: &str) -> Result<Self> {
-        let (scheme, rest) = raw
-            .split_once("://")
-            .ok_or_else(|| CdpError::Message(format!("invalid URL (missing scheme): {raw}")))?;
-        let scheme = scheme.to_ascii_lowercase();
+        let parsed = Url::parse(raw)
+            .map_err(|err| CdpError::Message(format!("invalid URL {raw}: {err}")))?;
+        let scheme = parsed.scheme().to_ascii_lowercase();
         let default_port = match scheme.as_str() {
             "http" | "ws" => 80,
             "https" | "wss" => 443,
@@ -40,42 +40,20 @@ impl ParsedUrl {
                 )));
             }
         };
-        let (authority, path_and_query) = match rest.find(['/', '?']) {
-            Some(idx) => {
-                let (auth, tail) = rest.split_at(idx);
-                let tail = tail.split('#').next().unwrap_or(tail);
-                if tail.starts_with('?') {
-                    (auth, format!("/{tail}"))
-                } else {
-                    (auth, tail.to_owned())
-                }
-            }
-            None => (rest.split('#').next().unwrap_or(rest), "/".to_owned()),
-        };
-        if authority.is_empty() {
-            return Err(CdpError::Message(format!("missing host in URL: {raw}")));
+        let host = parsed
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| CdpError::Message(format!("missing host in URL: {raw}")))?
+            .to_owned();
+        let port = parsed.port().unwrap_or(default_port);
+        let mut path_and_query = parsed.path().to_owned();
+        if path_and_query.is_empty() {
+            path_and_query.push('/');
         }
-        let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
-            let (v6, tail) = after_open
-                .split_once(']')
-                .ok_or_else(|| CdpError::Message(format!("unclosed IPv6 host in {raw}")))?;
-            let port = if let Some(p) = tail.strip_prefix(':') {
-                p.parse::<u16>()
-                    .map_err(|_| CdpError::Message(format!("invalid port in {raw}")))?
-            } else if tail.is_empty() {
-                default_port
-            } else {
-                return Err(CdpError::Message(format!("invalid authority in {raw}")));
-            };
-            (format!("[{v6}]"), port)
-        } else if let Some((h, p)) = authority.rsplit_once(':') {
-            let port = p
-                .parse::<u16>()
-                .map_err(|_| CdpError::Message(format!("invalid port in {raw}")))?;
-            (h.to_owned(), port)
-        } else {
-            (authority.to_owned(), default_port)
-        };
+        if let Some(q) = parsed.query() {
+            path_and_query.push('?');
+            path_and_query.push_str(q);
+        }
         Ok(Self {
             scheme,
             host,

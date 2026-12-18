@@ -11,6 +11,7 @@ import { launchBrowser } from './cdp.mjs';
 import { run } from './common.mjs';
 import { mountHandle, browserOptions, directoryProfile } from './fixtures.mjs';
 import { ShutdownScope } from '../process.mjs';
+import { defaultDistDir } from '../paths.mjs';
 const repoRoot=fileURLToPath(new URL('../..',import.meta.url));
 export const MAX_RAW_WASM_BYTES=25*1024*1024; // 26,214,400 bytes
 function formatMiB(bytes) {
@@ -40,7 +41,7 @@ async function collectWasmFiles(distDir,dir=distDir,out=[]) {
   return out;
 }
 export async function checkWasmAssetSizes({
-  distDir=join(repoRoot,'dist'),
+  distDir=defaultDistDir(),
   requireDist=process.env.REQUIRE_DIST==='1'||process.argv.includes('--require-dist'),
   maxBytes=MAX_RAW_WASM_BYTES,
 }={}) {
@@ -234,6 +235,9 @@ export async function checkPqcDependencyIsolation() {
   const lockNames=lockfilePackageNames(await readFile(join(repoRoot,'Cargo.lock'),'utf8'));
   const ed25519Hits=lockNames.filter(name=>/ed25519/i.test(name));
   assert.deepEqual(ed25519Hits,[],`forbidden ed25519 crate(s) found in Cargo.lock: ${ed25519Hits.join(', ')}`);
+  const coreutilsLockNames=lockfilePackageNames(await readFile(join(repoRoot,'crates/coreutils/Cargo.lock'),'utf8'));
+  const coreutilsEd25519=coreutilsLockNames.filter(name=>/ed25519/i.test(name));
+  assert.deepEqual(coreutilsEd25519,[],`forbidden ed25519 crate(s) found in crates/coreutils/Cargo.lock: ${coreutilsEd25519.join(', ')}`);
   console.log('PQC / CNSA 2.0, TPM2, & Native-GUI WASM dependency isolation verified (wasm32/wasip1 aws-lc-sys=0, native-tpm2=0, native-gui=0; os-client-kernel ml-kem=0 & normal pqc-auth=0; pqc-auth hosts slh-dsa publisher keygen; Cargo.lock ed25519=0).');
 }
 const isMain=Boolean(process.argv[1])&&realpathSync(resolve(process.argv[1]))===realpathSync(fileURLToPath(import.meta.url));

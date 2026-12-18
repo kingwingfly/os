@@ -3,181 +3,518 @@ mod build;
 pub mod cdp;
 mod conformance;
 mod container;
+mod deploy;
+mod dev;
 #[cfg(target_os = "linux")]
 mod e2e;
 mod oci;
 mod package;
+mod paths;
+mod shell;
+mod signing;
 mod tls;
+mod worker;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use os_image::{
-    ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, ColdRootDelegationV4, DELEGATION_VERSION, Image, Kind,
-    ML_DSA_87_PUBLIC_KEY_LEN, ML_DSA_87_SEED_LEN, OFFICIAL_PUBLISHER, Release, RotationSignatures,
-    SIGNING_DOMAIN_IMAGE_V4, SIGNING_DOMAIN_KERNEL_V4, SIGNING_DOMAIN_RELEASE_V4,
-    SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN, SLH_DSA_SHA2_256S_SECRET_KEY_LEN, Trust, TrustKeyEntry,
-    TrustRotationRecord, b64url_decode_exact, b64url_encode, key_id_hex,
-    mldsa87_public_key_from_seed, parse_trust_rotations, sha384_hex, sign_cold_root_delegation_v4,
-    sign_dual_v4, sign_trust_rotation, slh_dsa_keygen, slh_dsa_public_key_from_secret, unhex,
+    ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, ColdRootDelegationV4, DELEGATION_VERSION,
+    ML_DSA_87_PUBLIC_KEY_LEN, OFFICIAL_PUBLISHER, RotationSignatures,
+    SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN, Trust, TrustRotationRecord, b64url_decode_exact,
+    b64url_encode, key_id_hex, mldsa87_public_key_from_seed, parse_trust_rotations, sha384_hex,
+    sign_cold_root_delegation_v4, sign_trust_rotation, slh_dsa_public_key_from_secret, unhex,
 };
-use slh_dsa::signature::rand_core::{Infallible, TryCryptoRng, TryRng};
 use std::{
-    collections::BTreeMap,
-    env, fs,
-    io::{Read, Write},
+    fs,
     path::{Path, PathBuf},
+    process::Command,
 };
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const HELP: &str = "cargo xtask conformance --target linux|os [--out DIR] | --check [--recorded] [--out DIR] | --report [--out DIR]\n\
-cargo xtask build [build.mjs options]\n\
-cargo xtask e2e [--url URL | --dist DIR] [--filter PAT] [--jobs N] [--headless-shell] [--screenshot-dir DIR]\n\
-cargo xtask container --bundle BUNDLE --out STAGE_DIR (--trust EXTERNAL_TRUST_JSON | --unsigned-development) [--bin BIN] [--tag TAG] [--build]\n\
-cargo xtask oci <push-snapshot|pull-snapshot|import-tar|export-tar|push-tar|sign|verify|mirror> ...\n\
-cargo xtask image --root TREE --kind initramfs|root-template|base|sysext|confext|workload --out PACKAGE [--name NAME] [--revision REV]\n\
-cargo xtask boot --assets DIST --out BUNDLE [--name NAME] [--release-seq N] [--recovery] [--sysext PACKAGE] [--confext PACKAGE]\n\
-cargo xtask recovery-media --bundle BUNDLE --trust PUBLIC_TRUST_JSON --out RECOVERY_DIR [--expected-trust-sha384 HEX] [--now SECS]\n\
-cargo xtask verify --bundle BUNDLE --trust PUBLIC_TRUST_JSON [--expected-trust-sha384 HEX] [--now SECS]\n\
-cargo xtask verify --bundle BUNDLE --unsigned-development\n\
-cargo xtask keygen --alg ml-dsa-87|slh-dsa-sha2-256s --out PRIVATE_KEY_FILE\n\
-cargo xtask sign --bundle BUNDLE --key-file RELEASE_MLDSA_SEED --slh-key-file RELEASE_SLH_SK (--trust-in PUBLIC_TRUST_JSON | --root-mldsa-key-file FILE --root-slh-key-file FILE [--min-release-seq N]) [--now SECS]\n\
-cargo xtask delegate --delegation-id ID --publisher-key-id KEY_ID [--key-epoch N] (--delegate-mldsa-key-file FILE --delegate-slh-key-file FILE | --delegate-mldsa-pk-b64 B64 --delegate-slh-pk-b64 B64) --root-mldsa-key-file FILE --root-slh-key-file FILE --not-before SECS --expires-at SECS --revocation-seq N [--scope official_public] [--publisher root] [--trust FILE] [--now SECS] --out FILE\n\
-cargo xtask rotate --current-trust FILE --next-trust FILE --root-mldsa-key-file FILE --root-slh-key-file FILE [--bundle BUNDLE] [--out-payload FILE --out-sig FILE]\n\
-Signing is explicit, mandatory dual-signature v4 (CNSA 2.0): ML-DSA-87 (32-byte seed) + SLH-DSA-SHA2-256s (128-byte raw secret key).\n\
-Build/assembly do not deploy, create keys, or modify production data.";
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn ensure_rotatable_trust(trust: &Trust) -> Result<()> {
-    let has_mldsa = trust
-        .root_mldsa_keys
-        .keys()
-        .any(|k| !trust.revoked.contains(k));
-    if !has_mldsa {
-        return Err(
-            "trust anchor must include at least one non-revoked root_mldsa_keys entry (pass --root-mldsa-key-file or a rotatable --trust-in)"
-                .into(),
-        );
+#[derive(Parser)]
+#[command(
+    name = "cargo xtask",
+    about = "Unified build, dev, deploy, packaging, signing, and verification CLI for OS",
+    long_about = "Unified build, dev, deploy, packaging, signing, and verification CLI for OS.\nAll build/worker/wrangler/dev/cache outputs resolve under `<TARGET_DIR>/os/`."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Build OS WASI/WASM binaries, dash shell, web bundles, and optionally the Cloudflare Worker
+    Build(BuildCmd),
+    /// One-command local dev runtime (secrets, dev signing keys, build, Wrangler + Podman)
+    Dev(DevCmd),
+    /// Guided or strict offline-key deployment to Cloudflare Workers
+    Deploy(DeployCmd),
+    /// Remove `<TARGET_DIR>/os/` build outputs (or full Cargo target directory with `--all`)
+    Clean(CleanCmd),
+    /// Print resolved `<TARGET_DIR>/os/*` output paths
+    Paths(PathsCmd),
+    /// Run ABI, browser isolation/size, and target-dir isolation verification gates
+    Check(CheckCmd),
+    /// Run Node.js unit/integration test suites against `<TARGET_DIR>/os/`
+    TestJs(TestJsCmd),
+    /// Run Chromium CDP browser E2E suites
+    #[command(disable_help_flag = true)]
+    E2e(PassThroughArgs),
+    /// Run Linux vs OS conformance harness
+    #[command(disable_help_flag = true)]
+    Conformance(PassThroughArgs),
+    /// Assemble offline `FROM scratch` OCI container build context for `os-native`
+    #[command(disable_help_flag = true)]
+    Container(PassThroughArgs),
+    /// Host-native OCI Distribution v1.1 CLI
+    #[command(disable_help_flag = true)]
+    Oci(PassThroughArgs),
+    /// Package a directory tree into a verified `os.image`
+    Image(ImageCmd),
+    /// Assemble a release bundle from verified build assets
+    Boot(BootCmd),
+    /// Stage verified offline recovery media
+    RecoveryMedia(RecoveryMediaCmd),
+    /// Verify a release bundle against an external public trust anchor or unsigned dev mode
+    Verify(VerifyCmd),
+    /// Generate Pure-PQC signing keys (`ml-dsa-87` / `slh-dsa-sha2-256s` or full dual keyset)
+    Keygen(KeygenCmd),
+    /// Dual-sign a release bundle (`ML-DSA-87` + `SLH-DSA-SHA2-256s`)
+    Sign(SignCmd),
+    /// Issue a cold-root delegation certificate
+    Delegate(DelegateCmd),
+    /// Sign a dual-signature trust anchor rotation
+    Rotate(RotateCmd),
+}
+
+#[derive(Args)]
+struct PassThroughArgs {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<String>,
+}
+
+#[derive(Args)]
+struct BuildCmd {
+    /// Override dist output directory (default: `<TARGET_DIR>/os/dist`)
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+    /// Optional content branding/assets JSON file
+    #[arg(long)]
+    content: Option<PathBuf>,
+    /// Fast web-only rebuild reusing verified prebuilt native artifacts
+    #[arg(long)]
+    web_only: bool,
+    /// Also build the Cloudflare Worker into `<TARGET_DIR>/os/worker/`
+    #[arg(long)]
+    worker: bool,
+    /// Build ONLY the Cloudflare Worker into `<TARGET_DIR>/os/worker/`
+    #[arg(long)]
+    worker_only: bool,
+    /// Skip regenerating `<TARGET_DIR>/os/wrangler/wrangler.toml` (used by Wrangler custom `[build]`)
+    #[arg(long)]
+    no_wrangler_config: bool,
+    /// Parallel Cargo job cap forwarded to inner `cargo build` invocations
+    #[arg(short = 'j', long)]
+    jobs: Option<usize>,
+}
+
+#[derive(Args)]
+struct DevCmd {
+    /// Local bind IP address
+    #[arg(long, default_value = "127.0.0.1")]
+    ip: String,
+    /// Local Worker HTTP port
+    #[arg(long, default_value_t = 8787)]
+    port: u16,
+    /// Expose local dev server via `cloudflared` quick tunnel
+    #[arg(long)]
+    tunnel: bool,
+    /// Expose local dev server via an existing named `cloudflared` tunnel
+    #[arg(long)]
+    tunnel_name: Option<String>,
+    /// Skip building assets and Worker before starting Wrangler
+    #[arg(long)]
+    no_build: bool,
+    /// Run a fast `--web-only` rebuild before starting Wrangler
+    #[arg(long)]
+    web_only: bool,
+    /// Clean `<TARGET_DIR>/os/dist` before rebuilding
+    #[arg(long)]
+    clean: bool,
+    /// Override dev dual-PQC signing key directory (default: `<TARGET_DIR>/os/dev/dev-signing-keys`)
+    #[arg(long)]
+    key_dir: Option<PathBuf>,
+    /// Optional content branding/assets JSON file
+    #[arg(long)]
+    content: Option<PathBuf>,
+    /// Parallel Cargo job cap forwarded to inner builds
+    #[arg(short = 'j', long)]
+    jobs: Option<usize>,
+    /// Local container engine mode (`auto`, `on`, or `off`)
+    #[arg(long, default_value = "auto")]
+    containers: String,
+}
+
+#[derive(Args)]
+struct DeployCmd {
+    /// Wrangler environment name
+    #[arg(long)]
+    env: Option<String>,
+    /// Override Cloudflare Worker name
+    #[arg(long)]
+    name: Option<String>,
+    /// Production signing key directory strictly outside the repository
+    #[arg(long)]
+    key_dir: Option<PathBuf>,
+    /// Strict airgapped mode: zero private signing keys on this host
+    #[arg(long)]
+    offline_keys: bool,
+    /// Pre-signed boot bundle directory (required with `--offline-keys`)
+    #[arg(long)]
+    signed_bundle: Option<PathBuf>,
+    /// External public `trust.json` (required with `--offline-keys`)
+    #[arg(long)]
+    trust: Option<PathBuf>,
+    /// Independently supplied 96-hex SHA-384 trust pin (required with `--offline-keys`)
+    #[arg(long)]
+    expected_trust_sha384: Option<String>,
+    /// Explicit monotonic release sequence number
+    #[arg(long)]
+    release_seq: Option<u64>,
+    /// Cloud registration mode (`closed`, `invite`, or `open`)
+    #[arg(long, default_value = "closed")]
+    registration: String,
+    /// Reuse verified `<TARGET_DIR>/os/{dist,worker}` without rebuilding
+    #[arg(long)]
+    skip_build: bool,
+    /// Optional content branding/assets JSON file
+    #[arg(long)]
+    content: Option<PathBuf>,
+    /// Build, sign, verify, and run `wrangler deploy --dry-run` without mutating Cloudflare
+    #[arg(long)]
+    dry_run: bool,
+    /// Parallel Cargo job cap forwarded to inner builds
+    #[arg(short = 'j', long)]
+    jobs: Option<usize>,
+    /// Extra arguments passed directly to `wrangler deploy`
+    #[arg(last = true)]
+    wrangler_args: Vec<String>,
+}
+
+#[derive(Args)]
+struct CleanCmd {
+    /// Also run `cargo clean` to remove the entire Cargo target directory
+    #[arg(long)]
+    all: bool,
+}
+
+#[derive(Args)]
+struct PathsCmd {
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct CheckCmd {
+    /// Require built dist WASM assets when running browser size gate
+    #[arg(long)]
+    require_dist: bool,
+    /// Skip `scripts/conformance/check-abi.mjs`
+    #[arg(long)]
+    skip_abi: bool,
+    /// Skip `scripts/conformance/check-browser.mjs`
+    #[arg(long)]
+    skip_browser: bool,
+    /// Skip `tests/target-dir-isolation.test.mjs`
+    #[arg(long)]
+    skip_isolation: bool,
+    /// Skip the Chromium drop integration portion of `check-browser.mjs` (runs isolation + WASM size checks only)
+    #[arg(long)]
+    no_chromium: bool,
+}
+
+#[derive(Args)]
+struct TestJsCmd {
+    /// Specific test files to run (defaults to `tests/*.test.mjs`)
+    files: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ImageKindArg {
+    Initramfs,
+    #[value(name = "root-template", alias = "roottemplate")]
+    RootTemplate,
+    Base,
+    Sysext,
+    Confext,
+    Workload,
+}
+
+impl From<ImageKindArg> for os_image::Kind {
+    fn from(kind: ImageKindArg) -> Self {
+        match kind {
+            ImageKindArg::Initramfs => Self::Initramfs,
+            ImageKindArg::RootTemplate => Self::RootTemplate,
+            ImageKindArg::Base => Self::Base,
+            ImageKindArg::Sysext => Self::Sysext,
+            ImageKindArg::Confext => Self::Confext,
+            ImageKindArg::Workload => Self::Workload,
+        }
     }
-    let has_slh = trust
-        .root_slh_keys
-        .keys()
-        .any(|k| !trust.revoked.contains(k));
-    if !has_slh {
-        return Err(
-            "trust anchor must include at least one non-revoked root_slh_keys entry (pass --root-slh-key-file or a rotatable --trust-in)"
-                .into(),
-        );
+}
+
+#[derive(Args)]
+struct ImageCmd {
+    #[arg(long)]
+    root: PathBuf,
+    #[arg(long)]
+    kind: ImageKindArg,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long, default_value = "local")]
+    name: String,
+    #[arg(long, default_value = "1")]
+    revision: String,
+}
+
+#[derive(Args)]
+struct BootCmd {
+    /// Verified build assets directory (default: `<TARGET_DIR>/os/dist`)
+    #[arg(long)]
+    assets: Option<PathBuf>,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long, default_value = "local")]
+    name: String,
+    #[arg(long)]
+    release_seq: Option<u64>,
+    #[arg(long)]
+    recovery: bool,
+    #[arg(long)]
+    sysext: Vec<PathBuf>,
+    #[arg(long)]
+    confext: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+struct RecoveryMediaCmd {
+    #[arg(long)]
+    bundle: PathBuf,
+    #[arg(long)]
+    trust: PathBuf,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long)]
+    expected_trust_sha384: Option<String>,
+    #[arg(long)]
+    now: Option<u64>,
+}
+
+#[derive(Args)]
+struct VerifyCmd {
+    #[arg(long)]
+    bundle: PathBuf,
+    #[arg(long)]
+    trust: Option<PathBuf>,
+    #[arg(long)]
+    expected_trust_sha384: Option<String>,
+    #[arg(long)]
+    now: Option<u64>,
+    #[arg(long)]
+    unsigned_development: bool,
+}
+
+#[derive(Args)]
+struct KeygenCmd {
+    /// Algorithm (`ml-dsa-87` or `slh-dsa-sha2-256s`); omit when using `--bundle-dir`
+    #[arg(long)]
+    alg: Option<String>,
+    /// Output private key path (`0600`); omit when using `--bundle-dir`
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Generate a complete 4-key root+release dual-PQC keyset + `trust.json` inside DIR
+    #[arg(long)]
+    bundle_dir: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct SignCmd {
+    #[arg(long)]
+    bundle: PathBuf,
+    #[arg(long)]
+    key_file: PathBuf,
+    #[arg(long)]
+    slh_key_file: PathBuf,
+    #[arg(long)]
+    trust_in: Option<PathBuf>,
+    #[arg(long)]
+    root_mldsa_key_file: Option<PathBuf>,
+    #[arg(long)]
+    root_slh_key_file: Option<PathBuf>,
+    #[arg(long)]
+    min_release_seq: Option<u64>,
+    #[arg(long)]
+    now: Option<u64>,
+}
+
+#[derive(Args)]
+struct DelegateCmd {
+    #[arg(long)]
+    delegation_id: String,
+    #[arg(long)]
+    publisher_key_id: String,
+    #[arg(long, default_value_t = 1)]
+    key_epoch: u32,
+    #[arg(long, default_value = "official_public")]
+    scope: String,
+    #[arg(long, default_value = OFFICIAL_PUBLISHER)]
+    publisher: String,
+    #[arg(long)]
+    delegate_mldsa_key_file: Option<PathBuf>,
+    #[arg(long)]
+    delegate_slh_key_file: Option<PathBuf>,
+    #[arg(long)]
+    delegate_mldsa_pk_b64: Option<String>,
+    #[arg(long)]
+    delegate_slh_pk_b64: Option<String>,
+    #[arg(long)]
+    root_mldsa_key_file: PathBuf,
+    #[arg(long)]
+    root_slh_key_file: PathBuf,
+    #[arg(long)]
+    not_before: u64,
+    #[arg(long)]
+    expires_at: u64,
+    #[arg(long)]
+    revocation_seq: u64,
+    #[arg(long)]
+    trust: Option<PathBuf>,
+    #[arg(long)]
+    now: Option<u64>,
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Args)]
+struct RotateCmd {
+    #[arg(long)]
+    current_trust: PathBuf,
+    #[arg(long)]
+    next_trust: PathBuf,
+    #[arg(long)]
+    root_mldsa_key_file: PathBuf,
+    #[arg(long)]
+    root_slh_key_file: PathBuf,
+    #[arg(long)]
+    bundle: Option<PathBuf>,
+    #[arg(long)]
+    out_payload: Option<PathBuf>,
+    #[arg(long)]
+    out_sig: Option<PathBuf>,
+}
+
+fn run_clean(cmd: CleanCmd) -> Result<()> {
+    let os_root = paths::os_root()?;
+    if os_root.exists() {
+        fs::remove_dir_all(&os_root)?;
+        println!("Removed {}", os_root.display());
+    } else {
+        println!("Already clean: {}", os_root.display());
+    }
+    if cmd.all {
+        let status = Command::new(paths::cargo_bin())
+            .current_dir(paths::workspace_root())
+            .arg("clean")
+            .status()?;
+        if !status.success() {
+            return Err(format!("cargo clean failed with {status}").into());
+        }
     }
     Ok(())
 }
 
-/// Enforce `MANIFEST_MAX` (4 MiB) on BOTH the standalone `trust-rotations.json` file AND the
-/// combined `/boot/entries` JSON envelope (`{format, version, default, protocol, schema, trust,
-/// trust_b64, trust_rotations}`) so clients and the Worker never reject a published history.
-fn check_rotation_bundle_size(
-    records: &[TrustRotationRecord],
-    next_trust: &Trust,
-    raw_next: &[u8],
-) -> Result<Vec<u8>> {
-    let rotations_bytes = serde_json::to_vec(records)?;
-    if rotations_bytes.len() > os_image::MANIFEST_MAX {
-        return Err(format!(
-            "trust-rotations.json serialized size ({} bytes) exceeds MANIFEST_MAX ({} bytes); prune obsolete history before rotating",
-            rotations_bytes.len(),
-            os_image::MANIFEST_MAX
-        )
-        .into());
+fn run_check(cmd: CheckCmd) -> Result<()> {
+    let root = paths::workspace_root();
+    if !cmd.skip_abi {
+        let status = Command::new("node")
+            .current_dir(root)
+            .arg(root.join("scripts/conformance/check-abi.mjs"))
+            .status()?;
+        if !status.success() {
+            return Err(format!("check-abi.mjs failed with {status}").into());
+        }
     }
-    let entries_preview = serde_json::json!({
-        "format": "os.boot",
-        "version": os_image::RELEASE_VERSION,
-        "default": "0".repeat(96),
-        "protocol": os_image::PROTOCOL,
-        "schema": os_image::SCHEMA,
-        "trust": next_trust,
-        "trust_b64": b64url_encode(raw_next),
-        "trust_rotations": records,
-    });
-    let entries_bytes = serde_json::to_vec(&entries_preview)?;
-    if entries_bytes.len() > os_image::MANIFEST_MAX {
-        return Err(format!(
-            "/boot/entries serialized size with trust-rotations.json ({} bytes) exceeds MANIFEST_MAX ({} bytes); prune obsolete history before rotating",
-            entries_bytes.len(),
-            os_image::MANIFEST_MAX
-        )
-        .into());
-    }
-    Ok(rotations_bytes)
-}
-
-struct OsUrandomRng(fs::File);
-
-impl OsUrandomRng {
-    fn open() -> Result<Self> {
-        Ok(Self(fs::File::open("/dev/urandom")?))
-    }
-}
-
-impl TryRng for OsUrandomRng {
-    type Error = Infallible;
-
-    fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
-        let mut b = [0u8; 4];
-        self.try_fill_bytes(&mut b)?;
-        Ok(u32::from_le_bytes(b))
-    }
-
-    fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
-        let mut b = [0u8; 8];
-        self.try_fill_bytes(&mut b)?;
-        Ok(u64::from_le_bytes(b))
-    }
-
-    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> std::result::Result<(), Self::Error> {
-        self.0
-            .read_exact(dst)
-            .expect("failed to read cryptographic randomness from /dev/urandom");
-        Ok(())
-    }
-}
-
-impl TryCryptoRng for OsUrandomRng {}
-
-fn load_mldsa87_seed(path: &Path) -> Result<[u8; ML_DSA_87_SEED_LEN]> {
-    let mut bytes = fs::read(path)?;
-    let seed: [u8; ML_DSA_87_SEED_LEN] = if bytes.len() == ML_DSA_87_SEED_LEN {
-        bytes.as_slice().try_into()?
-    } else {
-        unhex(std::str::from_utf8(&bytes)?.trim())?
-    };
-    bytes.fill(0);
-    Ok(seed)
-}
-
-fn load_slh_dsa_sk(path: &Path) -> Result<[u8; SLH_DSA_SHA2_256S_SECRET_KEY_LEN]> {
-    let mut bytes = fs::read(path)?;
-    let sk: [u8; SLH_DSA_SHA2_256S_SECRET_KEY_LEN] =
-        if bytes.len() == SLH_DSA_SHA2_256S_SECRET_KEY_LEN {
-            bytes.as_slice().try_into()?
+    if !cmd.skip_browser {
+        if cmd.no_chromium {
+            let require_flag = if cmd.require_dist { "true" } else { "false" };
+            let status = Command::new("node")
+                .current_dir(root)
+                .args([
+                    "--input-type=module",
+                    "-e",
+                    &format!(
+                        "import {{ checkPqcDependencyIsolation, checkWasmAssetSizes }} from './scripts/conformance/check-browser.mjs'; await checkPqcDependencyIsolation(); await checkWasmAssetSizes({{ requireDist: {require_flag} }});"
+                    ),
+                ])
+                .status()?;
+            if !status.success() {
+                return Err(format!("check-browser.mjs static gates failed with {status}").into());
+            }
         } else {
-            unhex(std::str::from_utf8(&bytes)?.trim())?
-        };
-    bytes.fill(0);
-    Ok(sk)
+            let mut browser = Command::new("node");
+            browser
+                .current_dir(root)
+                .arg(root.join("scripts/conformance/check-browser.mjs"));
+            if cmd.require_dist {
+                browser.arg("--require-dist");
+            }
+            let status = browser.status()?;
+            if !status.success() {
+                return Err(format!("check-browser.mjs failed with {status}").into());
+            }
+        }
+    }
+    if !cmd.skip_isolation {
+        let status = Command::new("node")
+            .current_dir(root)
+            .args(["--test", "tests/target-dir-isolation.test.mjs"])
+            .status()?;
+        if !status.success() {
+            return Err(format!("target-dir-isolation.test.mjs failed with {status}").into());
+        }
+    }
+    Ok(())
 }
 
-fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+fn run_test_js(cmd: TestJsCmd) -> Result<()> {
+    let root = paths::workspace_root();
+    let files: Vec<PathBuf> = if cmd.files.is_empty() {
+        let mut all = Vec::new();
+        for entry in fs::read_dir(root.join("tests"))? {
+            let path = entry?.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".test.mjs"))
+            {
+                all.push(path);
+            }
+        }
+        all.sort();
+        all
+    } else {
+        cmd.files
+    };
+    let status = Command::new("node")
+        .current_dir(root)
+        .arg("--test")
+        .args(&files)
+        .status()?;
+    if !status.success() {
+        return Err(format!("node --test failed with {status}").into());
     }
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
     Ok(())
 }
 
@@ -187,188 +524,98 @@ fn main() {
         std::process::exit(1);
     }
 }
+
 fn run() -> Result<()> {
-    let mut args = env::args().skip(1);
-    let Some(command) = args.next() else {
-        println!("{HELP}");
-        return Ok(());
-    };
-    if matches!(command.as_str(), "help" | "--help" | "-h") {
-        println!("{HELP}");
-        return Ok(());
-    }
-    if command == "conformance" {
-        return conformance::run(args.collect());
-    }
-    if command == "build" {
-        return build::run(args.collect());
-    }
-    if command == "e2e" {
-        #[cfg(target_os = "linux")]
-        return e2e::run(args.collect());
-        #[cfg(not(target_os = "linux"))]
-        return Err("xtask e2e requires Linux Chromium".into());
-    }
-    if command == "container" {
-        return container::run(args.collect());
-    }
-    if command == "oci" {
-        return oci::run(args.collect());
-    }
-    let mut options: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    while let Some(key) = args.next() {
-        if matches!(key.as_str(), "--unsigned-development" | "--recovery") {
-            options.entry(key).or_default().push("true".into());
-            continue;
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Build(cmd) => build::run(build::BuildOptions {
+            out_dir: cmd.out_dir,
+            content: cmd.content,
+            web_only: cmd.web_only,
+            worker: cmd.worker,
+            worker_only: cmd.worker_only,
+            no_wrangler_config: cmd.no_wrangler_config,
+            jobs: cmd.jobs,
+        }),
+        Commands::Dev(cmd) => dev::run(dev::DevOptions {
+            ip: cmd.ip,
+            port: cmd.port,
+            tunnel: cmd.tunnel,
+            tunnel_name: cmd.tunnel_name,
+            no_build: cmd.no_build,
+            web_only: cmd.web_only,
+            clean: cmd.clean,
+            key_dir: cmd.key_dir,
+            content: cmd.content,
+            jobs: cmd.jobs,
+            containers: cmd.containers,
+        }),
+        Commands::Deploy(cmd) => deploy::run(deploy::DeployOptions {
+            env: cmd.env,
+            name: cmd.name,
+            key_dir: cmd.key_dir,
+            offline_keys: cmd.offline_keys,
+            signed_bundle: cmd.signed_bundle,
+            trust: cmd.trust,
+            expected_trust_sha384: cmd.expected_trust_sha384,
+            release_seq: cmd.release_seq,
+            registration: cmd.registration,
+            skip_build: cmd.skip_build,
+            content: cmd.content,
+            dry_run: cmd.dry_run,
+            jobs: cmd.jobs,
+            wrangler_args: cmd.wrangler_args,
+        }),
+        Commands::Clean(cmd) => run_clean(cmd),
+        Commands::Paths(cmd) => paths::print_paths(cmd.json),
+        Commands::Check(cmd) => run_check(cmd),
+        Commands::TestJs(cmd) => run_test_js(cmd),
+        Commands::E2e(cmd) => {
+            #[cfg(target_os = "linux")]
+            return e2e::run(cmd.args);
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = cmd;
+                Err("xtask e2e requires Linux Chromium".into())
+            }
         }
-        if !key.starts_with("--") {
-            return Err(format!("unexpected argument {key}").into());
-        }
-        options.entry(key.clone()).or_default().push(
-            args.next()
-                .ok_or_else(|| format!("missing value for {key}"))?,
-        );
-    }
-    let allowed: &[&str] = match command.as_str() {
-        "image" => &["--root", "--kind", "--out", "--name", "--revision"],
-        "boot" => &[
-            "--assets",
-            "--out",
-            "--name",
-            "--release-seq",
-            "--recovery",
-            "--sysext",
-            "--confext",
-        ],
-        "recovery-media" => &[
-            "--bundle",
-            "--trust",
-            "--out",
-            "--expected-trust-sha384",
-            "--now",
-        ],
-        "verify" => &[
-            "--bundle",
-            "--trust",
-            "--expected-trust-sha384",
-            "--now",
-            "--unsigned-development",
-        ],
-        "keygen" => &["--alg", "--out"],
-        "sign" => &[
-            "--bundle",
-            "--key-file",
-            "--slh-key-file",
-            "--trust-in",
-            "--root-mldsa-key-file",
-            "--root-slh-key-file",
-            "--min-release-seq",
-            "--now",
-        ],
-        "delegate" => &[
-            "--delegation-id",
-            "--publisher-key-id",
-            "--key-epoch",
-            "--scope",
-            "--publisher",
-            "--delegate-mldsa-key-file",
-            "--delegate-slh-key-file",
-            "--delegate-mldsa-pk-b64",
-            "--delegate-slh-pk-b64",
-            "--root-mldsa-key-file",
-            "--root-slh-key-file",
-            "--not-before",
-            "--expires-at",
-            "--revocation-seq",
-            "--trust",
-            "--now",
-            "--out",
-        ],
-        "rotate" => &[
-            "--current-trust",
-            "--next-trust",
-            "--root-mldsa-key-file",
-            "--root-slh-key-file",
-            "--bundle",
-            "--out-payload",
-            "--out-sig",
-        ],
-        _ => return Err(format!("unknown command {command}\n{HELP}").into()),
-    };
-    for (key, values) in &options {
-        if !allowed.contains(&key.as_str())
-            || (values.len() != 1 && !matches!(key.as_str(), "--sysext" | "--confext"))
-        {
-            return Err(format!("unknown/duplicate option {key}").into());
-        }
-    }
-    let get = |key: &str| options.get(key).and_then(|v| v.first()).map(String::as_str);
-    let required = |key: &str| get(key).ok_or_else(|| format!("missing {key}"));
-    match command.as_str() {
-        "image" => {
-            let kind = match required("--kind")? {
-                "initramfs" => Kind::Initramfs,
-                "root-template" | "roottemplate" => Kind::RootTemplate,
-                "base" => Kind::Base,
-                "sysext" => Kind::Sysext,
-                "confext" => Kind::Confext,
-                "workload" => Kind::Workload,
-                _ => return Err("invalid image kind".into()),
-            };
-            let image = package::tree(
-                Path::new(required("--root")?),
-                kind,
-                get("--name").unwrap_or("local"),
-                get("--revision").unwrap_or("1"),
-                Path::new(required("--out")?),
-            )?;
+        Commands::Conformance(cmd) => conformance::run(cmd.args),
+        Commands::Container(cmd) => container::run(cmd.args),
+        Commands::Oci(cmd) => oci::run(cmd.args),
+        Commands::Image(cmd) => {
+            let image = package::tree(&cmd.root, cmd.kind.into(), &cmd.name, &cmd.revision, &cmd.out)?;
             println!("{image}");
+            Ok(())
         }
-        "boot" => {
-            let paths = |key: &str| {
-                options
-                    .get(key)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(PathBuf::from)
-                    .collect::<Vec<_>>()
+        Commands::Boot(cmd) => {
+            if let Some(seq) = cmd.release_seq
+                && seq > 9_007_199_254_740_991
+            {
+                return Err(format!("--release-seq out of JS safe integer range: {seq}").into());
+            }
+            let assets = match cmd.assets {
+                Some(p) => p,
+                None => paths::dist_dir()?,
             };
-            let release_seq = get("--release-seq")
-                .map(|raw| -> Result<u64> {
-                    let seq: u64 = raw
-                        .parse()
-                        .map_err(|_| format!("invalid --release-seq value: {raw}"))?;
-                    if seq > 9_007_199_254_740_991 {
-                        return Err(
-                            format!("--release-seq out of JS safe integer range: {seq}").into(),
-                        );
-                    }
-                    Ok(seq)
-                })
-                .transpose()?;
-            let recovery = get("--recovery").is_some();
             let id = package::boot_with_options(
-                Path::new(required("--assets")?),
-                Path::new(required("--out")?),
-                get("--name").unwrap_or("local"),
-                &paths("--sysext"),
-                &paths("--confext"),
-                release_seq,
-                recovery,
+                &assets,
+                &cmd.out,
+                &cmd.name,
+                &cmd.sysext,
+                &cmd.confext,
+                cmd.release_seq,
+                cmd.recovery,
             )?;
             println!("{id}");
+            Ok(())
         }
-        "recovery-media" => {
-            let now = get("--now")
-                .map(|r| r.parse::<u64>())
-                .transpose()?;
+        Commands::RecoveryMedia(cmd) => {
             let (id, trust_sha384) = package::stage_recovery_media(
-                Path::new(required("--bundle")?),
-                Path::new(required("--trust")?),
-                Path::new(required("--out")?),
-                get("--expected-trust-sha384"),
-                now,
+                &cmd.bundle,
+                &cmd.trust,
+                &cmd.out,
+                cmd.expected_trust_sha384.as_deref(),
+                cmd.now,
             )?;
             println!(
                 "{}",
@@ -379,19 +626,18 @@ fn run() -> Result<()> {
                     "OS_IMAGE_TRUST_SHA384": trust_sha384,
                 }))?
             );
+            Ok(())
         }
-        "verify" => {
-            if get("--trust").is_some() == get("--unsigned-development").is_some() {
+        Commands::Verify(cmd) => {
+            if cmd.trust.is_some() == cmd.unsigned_development {
                 return Err("choose --trust or explicit --unsigned-development".into());
             }
-            let expected_pin = get("--expected-trust-sha384");
-            let now = get("--now")
-                .map(|r| r.parse::<u64>())
-                .transpose()?;
-            let trust: Option<Trust> = get("--trust")
+            let trust: Option<Trust> = cmd
+                .trust
+                .as_deref()
                 .map(|path| -> Result<Trust> {
                     let raw = fs::read(path)?;
-                    if let Some(pin) = expected_pin {
+                    if let Some(pin) = cmd.expected_trust_sha384.as_deref() {
                         unhex::<48>(pin)?;
                         let actual = sha384_hex(&raw);
                         if actual.as_bytes() != pin.as_bytes() {
@@ -404,45 +650,38 @@ fn run() -> Result<()> {
                     Ok(Trust::parse(&raw)?)
                 })
                 .transpose()?;
-            let id = package::verify_at(Path::new(required("--bundle")?), trust.as_ref(), now)?;
+            let id = package::verify_at(&cmd.bundle, trust.as_ref(), cmd.now)?;
             println!(
                 "verified {id} ({})",
                 if trust.is_some() {
-                    "dual-signed v4"
+                    "dual-signed"
                 } else {
                     "unsigned development; not approved for shared activation"
                 }
             );
+            Ok(())
         }
-        "keygen" => {
-            let alg = required("--alg")?;
-            let out = Path::new(required("--out")?);
-            let mut rng = OsUrandomRng::open()?;
-            let (pk, kid) = match alg {
-                ALG_ML_DSA_87 => {
-                    let mut seed = [0u8; ML_DSA_87_SEED_LEN];
-                    rng.try_fill_bytes(&mut seed).unwrap();
-                    write_secret_file(out, &seed)?;
-                    let pk = mldsa87_public_key_from_seed(&seed);
-                    seed.fill(0);
-                    let kid = key_id_hex(ALG_ML_DSA_87, &pk);
-                    (pk, kid)
-                }
-                ALG_SLH_DSA_SHA2_256S => {
-                    let mut sk = slh_dsa_keygen(&mut rng);
-                    write_secret_file(out, &sk)?;
-                    let pk = slh_dsa_public_key_from_secret(&sk)?;
-                    sk.fill(0);
-                    let kid = key_id_hex(ALG_SLH_DSA_SHA2_256S, &pk);
-                    (pk, kid)
-                }
-                other => {
-                    return Err(format!(
-                        "unsupported --alg {other} (expected {ALG_ML_DSA_87} or {ALG_SLH_DSA_SHA2_256S})"
-                    )
-                    .into());
-                }
-            };
+        Commands::Keygen(cmd) => {
+            if let Some(dir) = cmd.bundle_dir {
+                let ks = signing::ensure_dual_keyset(&dir)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "dir": dir,
+                        "root_mldsa": ks.root_mldsa,
+                        "root_slh": ks.root_slh,
+                        "release_mldsa": ks.release_mldsa,
+                        "release_slh": ks.release_slh,
+                        "trust_json": ks.trust_json,
+                        "OS_IMAGE_TRUST_SHA384": ks.trust_sha384,
+                        "newly_generated": ks.newly_generated,
+                    }))?
+                );
+                return Ok(());
+            }
+            let alg = cmd.alg.ok_or("missing --alg (or pass --bundle-dir DIR)")?;
+            let out = cmd.out.ok_or("missing --out (or pass --bundle-dir DIR)")?;
+            let (pk, kid) = signing::generate_key_file(&alg, &out)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -451,253 +690,55 @@ fn run() -> Result<()> {
                     "public_key": b64url_encode(&pk),
                 }))?
             );
+            Ok(())
         }
-        "sign" => {
-            if get("--trust-in").is_some()
-                && (get("--root-mldsa-key-file").is_some()
-                    || get("--root-slh-key-file").is_some()
-                    || get("--min-release-seq").is_some())
-            {
-                return Err(
-                    "--trust-in is strictly read-only and cannot be combined with --root-mldsa-key-file, --root-slh-key-file, or --min-release-seq (use `xtask rotate` for key or floor updates)"
-                        .into(),
-                );
-            }
-            let bundle = Path::new(required("--bundle")?);
-            let id = package::verify(bundle, None)?;
-            let now = get("--now").map(|r| r.parse::<u64>()).transpose()?;
-            let mut release_seed = load_mldsa87_seed(Path::new(required("--key-file")?))?;
-            let slh_key_path = match get("--slh-key-file") {
-                Some(p) => p,
-                None => {
-                    release_seed.fill(0);
-                    return Err(
-                        "missing required --slh-key-file (v4 requires mandatory dual ML-DSA-87 + SLH-DSA-SHA2-256s release signatures)"
-                            .into(),
-                    );
-                }
-            };
-            let mut release_slh_sk = match load_slh_dsa_sk(Path::new(slh_key_path)) {
-                Ok(sk) => sk,
-                Err(e) => {
-                    release_seed.fill(0);
-                    return Err(e);
-                }
-            };
-            let release_pk = mldsa87_public_key_from_seed(&release_seed);
-            let release_slh_pk = match slh_dsa_public_key_from_secret(&release_slh_sk) {
-                Ok(pk) => pk,
-                Err(e) => {
-                    release_seed.fill(0);
-                    release_slh_sk.fill(0);
-                    return Err(e.into());
-                }
-            };
-            let release_bytes = fs::read(bundle.join("release.json"))?;
-            let release = Release::parse(&release_bytes)?;
-            let (rel_kid, rel_entry) = TrustKeyEntry::new(ALG_ML_DSA_87, &release_pk)?;
-            let (rel_slh_kid, rel_slh_entry) =
-                TrustKeyEntry::new(ALG_SLH_DSA_SHA2_256S, &release_slh_pk)?;
-
-            let (trust, trust_bytes) = if let Some(trust_in_path) = get("--trust-in") {
-                let orig_bytes = match fs::read(trust_in_path) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        release_seed.fill(0);
-                        release_slh_sk.fill(0);
-                        return Err(e.into());
-                    }
-                };
-                let orig_trust = match Trust::parse(&orig_bytes) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        release_seed.fill(0);
-                        release_slh_sk.fill(0);
-                        return Err(e.into());
-                    }
-                };
-                if orig_trust.revoked.contains(&rel_kid)
-                    || orig_trust.revoked.contains(&rel_slh_kid)
-                {
-                    release_seed.fill(0);
-                    release_slh_sk.fill(0);
-                    return Err("release signing key is revoked in --trust-in".into());
-                }
-                let direct_pair = orig_trust.release_keys.get(&rel_kid) == Some(&rel_entry)
-                    && orig_trust.release_slh_keys.get(&rel_slh_kid) == Some(&rel_slh_entry);
-                let delegated_pair = if !direct_pair {
-                    let ts = now.unwrap_or_else(|| {
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0)
-                    });
-                    orig_trust.delegations.iter().any(|d| {
-                        d.delegation.dsa_kid_hex == rel_kid
-                            && d.delegation.slh_kid_hex == rel_slh_kid
-                            && d.verify_cold_root_delegation_v4(&orig_trust, ts).is_ok()
-                    })
-                } else {
-                    false
-                };
-                if !direct_pair && !delegated_pair {
-                    release_seed.fill(0);
-                    release_slh_sk.fill(0);
-                    return Err(
-                        "release dual signing keypair (ML-DSA-87 + SLH-DSA-SHA2-256s) is not provisioned in --trust-in release_keys/release_slh_keys or active delegations (add keys via `xtask rotate`)"
-                            .into(),
-                    );
-                }
-                if let Err(err) = ensure_rotatable_trust(&orig_trust) {
-                    release_seed.fill(0);
-                    release_slh_sk.fill(0);
-                    return Err(err);
-                }
-                (orig_trust, orig_bytes)
-            } else {
-                let requested_min_seq = match get("--min-release-seq")
-                    .map(|raw| raw.parse::<u64>())
-                    .transpose()
-                {
-                    Ok(seq) => seq,
-                    Err(e) => {
-                        release_seed.fill(0);
-                        release_slh_sk.fill(0);
-                        return Err(e.into());
-                    }
-                };
-                let Some(root_mldsa_path) = get("--root-mldsa-key-file") else {
-                    release_seed.fill(0);
-                    release_slh_sk.fill(0);
-                    return Err(
-                        "creating a fresh rotatable trust anchor requires --root-mldsa-key-file and --root-slh-key-file (or pass --trust-in PUBLIC_TRUST_JSON)"
-                            .into(),
-                    );
-                };
-                let Some(root_slh_path) = get("--root-slh-key-file") else {
-                    release_seed.fill(0);
-                    release_slh_sk.fill(0);
-                    return Err(
-                        "creating a fresh rotatable trust anchor requires --root-mldsa-key-file and --root-slh-key-file (or pass --trust-in PUBLIC_TRUST_JSON)"
-                            .into(),
-                    );
-                };
-                let mut trust = Trust {
-                    min_release_seq: requested_min_seq.unwrap_or(0),
-                    ..Trust::default()
-                };
-                trust.release_keys.insert(rel_kid, rel_entry);
-                trust.release_slh_keys.insert(rel_slh_kid, rel_slh_entry);
-                let mut root_seed = load_mldsa87_seed(Path::new(root_mldsa_path))?;
-                let root_pk = mldsa87_public_key_from_seed(&root_seed);
-                root_seed.fill(0);
-                let (kid, entry) = TrustKeyEntry::new(ALG_ML_DSA_87, &root_pk)?;
-                trust.root_mldsa_keys.insert(kid, entry);
-                let mut root_sk = load_slh_dsa_sk(Path::new(root_slh_path))?;
-                let root_pk = slh_dsa_public_key_from_secret(&root_sk)?;
-                root_sk.fill(0);
-                let (kid, entry) = TrustKeyEntry::new(ALG_SLH_DSA_SHA2_256S, &root_pk)?;
-                trust.root_slh_keys.insert(kid, entry);
-                if let Err(err) = ensure_rotatable_trust(&trust) {
-                    release_seed.fill(0);
-                    release_slh_sk.fill(0);
-                    return Err(err);
-                }
-                let bytes = serde_json::to_vec(&trust)?;
-                (trust, bytes)
-            };
-
-            if let Err(err) = trust.check_release_seq(&release) {
-                release_seed.fill(0);
-                release_slh_sk.fill(0);
-                return Err(err.into());
-            }
-
-            let sign_fn = |domain: &str, data: &[u8]| -> Result<Vec<u8>> {
-                Ok(serde_json::to_vec(&sign_dual_v4(
-                    domain,
-                    data,
-                    &release_seed,
-                    &release_slh_sk,
-                )?)?)
-            };
-            let sign_all: Result<()> = (|| {
-                for image in release.images() {
-                    let data = fs::read(bundle.join(format!("images/{image}.json")))?;
-                    Image::parse(&data)?;
-                    package::replace(
-                        &bundle.join(format!("images/{image}.sig")),
-                        &sign_fn(SIGNING_DOMAIN_IMAGE_V4, &data)?,
-                    )?;
-                }
-                package::replace(
-                    &bundle.join(format!("releases/{id}/signature.json")),
-                    &sign_fn(SIGNING_DOMAIN_RELEASE_V4, &release_bytes)?,
-                )?;
-                let kernel_bytes = fs::read(bundle.join(format!("releases/{id}/kernel.json")))?;
-                package::replace(
-                    &bundle.join(format!("releases/{id}/kernel.sig")),
-                    &sign_fn(SIGNING_DOMAIN_KERNEL_V4, &kernel_bytes)?,
-                )?;
-                let initramfs_desc_bytes =
-                    fs::read(bundle.join(format!("releases/{id}/initramfs.json")))?;
-                package::replace(
-                    &bundle.join(format!("releases/{id}/initramfs.sig")),
-                    &sign_fn(SIGNING_DOMAIN_KERNEL_V4, &initramfs_desc_bytes)?,
-                )?;
-                Ok(())
-            })();
-            release_seed.fill(0);
-            release_slh_sk.fill(0);
-            sign_all?;
-
-            let trust_sha384 = sha384_hex(&trust_bytes);
-            package::replace(&bundle.join("publisher.json"), &trust_bytes)?;
-            package::verify_at(bundle, Some(&trust), now)?;
+        Commands::Sign(cmd) => {
+            let outcome = signing::sign_bundle(
+                &cmd.bundle,
+                &cmd.key_file,
+                &cmd.slh_key_file,
+                cmd.trust_in.as_deref(),
+                cmd.root_mldsa_key_file.as_deref(),
+                cmd.root_slh_key_file.as_deref(),
+                cmd.min_release_seq,
+                cmd.now,
+            )?;
             println!(
-                "signed {id} (dual-sig v4); publisher.json contains public key material only; OS_IMAGE_TRUST_SHA384={trust_sha384}"
+                "signed {} (dual-sig); publisher.json contains public key material only; OS_IMAGE_TRUST_SHA384={}",
+                outcome.release_id, outcome.trust_sha384
             );
+            Ok(())
         }
-        "delegate" => {
-            let scope = get("--scope").unwrap_or("official_public");
-            if scope != "official_public" {
+        Commands::Delegate(cmd) => {
+            if cmd.scope != "official_public" {
                 return Err(format!(
-                    "cold-root delegation is strictly restricted to scope 'official_public' (got '{scope}')"
+                    "cold-root delegation is strictly restricted to scope 'official_public' (got '{}')",
+                    cmd.scope
                 )
                 .into());
             }
-            let publisher = get("--publisher").unwrap_or(OFFICIAL_PUBLISHER);
-            if publisher != OFFICIAL_PUBLISHER {
+            if cmd.publisher != OFFICIAL_PUBLISHER {
                 return Err(format!(
-                    "cold-root delegation is strictly restricted to publisher 'root' (got '{publisher}')"
+                    "cold-root delegation is strictly restricted to publisher 'root' (got '{}')",
+                    cmd.publisher
                 )
                 .into());
             }
-            let delegation_id = required("--delegation-id")?.to_owned();
-            let publisher_key_id = required("--publisher-key-id")?.to_owned();
-            let key_epoch = get("--key-epoch")
-                .map(|r| r.parse::<u32>())
-                .transpose()?
-                .unwrap_or(1);
-            let not_before: u64 = required("--not-before")?.parse()?;
-            let expires_at: u64 = required("--expires-at")?.parse()?;
-            let revocation_seq: u64 = required("--revocation-seq")?.parse()?;
-
             let (del_ml_pk, del_slh_pk) = match (
-                get("--delegate-mldsa-pk-b64"),
-                get("--delegate-slh-pk-b64"),
-                get("--delegate-mldsa-key-file"),
-                get("--delegate-slh-key-file"),
+                cmd.delegate_mldsa_pk_b64.as_deref(),
+                cmd.delegate_slh_pk_b64.as_deref(),
+                cmd.delegate_mldsa_key_file.as_deref(),
+                cmd.delegate_slh_key_file.as_deref(),
             ) {
                 (Some(ml_b64), Some(slh_b64), None, None) => (
                     b64url_decode_exact(ml_b64, ML_DSA_87_PUBLIC_KEY_LEN)?,
                     b64url_decode_exact(slh_b64, SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN)?,
                 ),
                 (None, None, Some(ml_file), Some(slh_file)) => {
-                    let mut ml_seed = load_mldsa87_seed(Path::new(ml_file))?;
+                    let mut ml_seed = signing::load_mldsa87_seed(ml_file)?;
                     let ml_pk = mldsa87_public_key_from_seed(&ml_seed);
                     ml_seed.fill(0);
-                    let mut slh_sk = load_slh_dsa_sk(Path::new(slh_file))?;
+                    let mut slh_sk = signing::load_slh_dsa_sk(slh_file)?;
                     let slh_pk = slh_dsa_public_key_from_secret(&slh_sk);
                     slh_sk.fill(0);
                     (ml_pk, slh_pk?)
@@ -713,23 +754,21 @@ fn run() -> Result<()> {
             let slh_kid_hex = key_id_hex(ALG_SLH_DSA_SHA2_256S, &del_slh_pk);
             let delegation = ColdRootDelegationV4 {
                 version: DELEGATION_VERSION,
-                delegation_id: delegation_id.clone(),
-                scope: scope.to_owned(),
-                publisher: publisher.to_owned(),
-                publisher_key_id: publisher_key_id.clone(),
-                key_epoch,
+                delegation_id: cmd.delegation_id.clone(),
+                scope: cmd.scope.clone(),
+                publisher: cmd.publisher.clone(),
+                publisher_key_id: cmd.publisher_key_id.clone(),
+                key_epoch: cmd.key_epoch,
                 ml_dsa_87_pk_b64: b64url_encode(&del_ml_pk),
                 dsa_kid_hex: dsa_kid_hex.clone(),
                 slh_dsa_sha2_256s_pk_b64: b64url_encode(&del_slh_pk),
                 slh_kid_hex: slh_kid_hex.clone(),
-                not_before,
-                expires_at,
-                revocation_seq,
+                not_before: cmd.not_before,
+                expires_at: cmd.expires_at,
+                revocation_seq: cmd.revocation_seq,
             };
-            let mut root_mldsa_seed =
-                load_mldsa87_seed(Path::new(required("--root-mldsa-key-file")?))?;
-            let mut root_slh_sk = match load_slh_dsa_sk(Path::new(required("--root-slh-key-file")?))
-            {
+            let mut root_mldsa_seed = signing::load_mldsa87_seed(&cmd.root_mldsa_key_file)?;
+            let mut root_slh_sk = match signing::load_slh_dsa_sk(&cmd.root_slh_key_file) {
                 Ok(sk) => sk,
                 Err(e) => {
                     root_mldsa_seed.fill(0);
@@ -741,60 +780,49 @@ fn run() -> Result<()> {
             root_mldsa_seed.fill(0);
             root_slh_sk.fill(0);
             let signed = signed_res?;
-            if let Some(trust_path) = get("--trust") {
+            if let Some(trust_path) = cmd.trust.as_deref() {
                 let trust = Trust::parse(&fs::read(trust_path)?)?;
-                let check_now = get("--now")
-                    .map(|r| r.parse::<u64>())
-                    .transpose()?
-                    .unwrap_or(not_before);
+                let check_now = cmd.now.unwrap_or(cmd.not_before);
                 signed.verify_cold_root_delegation_v4(&trust, check_now)?;
             }
             let out_bytes = serde_json::to_vec_pretty(&signed)?;
-            package::replace(Path::new(required("--out")?), &out_bytes)?;
+            package::replace(&cmd.out, &out_bytes)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "delegation_id": delegation_id,
-                    "scope": scope,
-                    "publisher": publisher,
-                    "publisher_key_id": publisher_key_id,
-                    "key_epoch": key_epoch,
+                    "delegation_id": cmd.delegation_id,
+                    "scope": cmd.scope,
+                    "publisher": cmd.publisher,
+                    "publisher_key_id": cmd.publisher_key_id,
+                    "key_epoch": cmd.key_epoch,
                     "dsa_kid_hex": dsa_kid_hex,
                     "slh_kid_hex": slh_kid_hex,
-                    "not_before": not_before,
-                    "expires_at": expires_at,
-                    "revocation_seq": revocation_seq,
+                    "not_before": cmd.not_before,
+                    "expires_at": cmd.expires_at,
+                    "revocation_seq": cmd.revocation_seq,
                 }))?
             );
+            Ok(())
         }
-        "rotate" => {
-            let out_payload = get("--out-payload");
-            let out_sig = get("--out-sig");
-            let out_bundle = get("--bundle");
-            if out_payload.is_some() != out_sig.is_some() {
+        Commands::Rotate(cmd) => {
+            if cmd.out_payload.is_some() != cmd.out_sig.is_some() {
                 return Err("specify both --out-payload and --out-sig together".into());
             }
-            if out_bundle.is_none() && out_payload.is_none() {
+            if cmd.bundle.is_none() && cmd.out_payload.is_none() {
                 return Err(
                     "specify --bundle DIR and/or both --out-payload FILE and --out-sig FILE".into(),
                 );
             }
-            let raw_current = fs::read(required("--current-trust")?)?;
-            let raw_next = fs::read(required("--next-trust")?)?;
-            let mut root_mldsa_seed =
-                load_mldsa87_seed(Path::new(required("--root-mldsa-key-file")?))?;
-            let mut root_slh_sk = load_slh_dsa_sk(Path::new(required("--root-slh-key-file")?))?;
-            let res = sign_trust_rotation(
-                &raw_current,
-                &raw_next,
-                &root_mldsa_seed,
-                &root_slh_sk,
-            );
+            let raw_current = fs::read(&cmd.current_trust)?;
+            let raw_next = fs::read(&cmd.next_trust)?;
+            let mut root_mldsa_seed = signing::load_mldsa87_seed(&cmd.root_mldsa_key_file)?;
+            let mut root_slh_sk = signing::load_slh_dsa_sk(&cmd.root_slh_key_file)?;
+            let res = sign_trust_rotation(&raw_current, &raw_next, &root_mldsa_seed, &root_slh_sk);
             root_mldsa_seed.fill(0);
             root_slh_sk.fill(0);
             let (rot_payload, rot_sig) = res?;
             let (_, verified_next) = Trust::verify_rotation(&raw_current, &rot_payload, &rot_sig)?;
-            let bundle_update = if let Some(bundle_dir) = out_bundle {
+            let bundle_update = if let Some(bundle_dir) = cmd.bundle.as_deref() {
                 let rotations_path = Path::new(bundle_dir).join("trust-rotations.json");
                 let sig_obj: RotationSignatures = os_image::parse(&rot_sig)?;
                 let record = TrustRotationRecord {
@@ -833,14 +861,16 @@ fn run() -> Result<()> {
                     records.push(record);
                 }
                 let rotations_bytes =
-                    check_rotation_bundle_size(&records, &verified_next, &raw_next)?;
+                    signing::check_rotation_bundle_size(&records, &verified_next, &raw_next)?;
                 Some((rotations_path, rotations_bytes))
             } else {
                 None
             };
-            if let (Some(payload_path), Some(sig_path)) = (out_payload, out_sig) {
-                package::replace(Path::new(payload_path), &rot_payload)?;
-                package::replace(Path::new(sig_path), &rot_sig)?;
+            if let (Some(payload_path), Some(sig_path)) =
+                (cmd.out_payload.as_deref(), cmd.out_sig.as_deref())
+            {
+                package::replace(payload_path, &rot_payload)?;
+                package::replace(sig_path, &rot_sig)?;
             }
             if let Some((rotations_path, rotations_bytes)) = bundle_update {
                 package::replace(&rotations_path, &rotations_bytes)?;
@@ -854,15 +884,14 @@ fn run() -> Result<()> {
                     "next_trust_sha384": sha384_hex(&raw_next),
                 }))?
             );
+            Ok(())
         }
-        _ => unreachable!(),
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::check_rotation_bundle_size;
+    use super::signing::check_rotation_bundle_size;
     use os_image::{
         ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, Detached, MANIFEST_MAX, ML_DSA_87_SIGNATURE_LEN,
         ROTATION_VERSION, RotationSignatures, SIGNATURE_VERSION, SLH_DSA_SHA2_256S_SIGNATURE_LEN,
@@ -910,9 +939,6 @@ mod tests {
             epoch: 2,
             ..Trust::default()
         };
-        // 16 ML-DSA-87 release keys (~55 KiB raw, ~130 KiB across `trust` + `trust_b64`),
-        // guaranteeing that a history just under MANIFEST_MAX standalone still exceeds
-        // MANIFEST_MAX once wrapped in `/boot/entries`.
         for i in 0u8..16 {
             let pk = mldsa87_public_key_from_seed(&[i.wrapping_add(1); 32]);
             trust.add_release_key(&pk).unwrap();
@@ -920,12 +946,14 @@ mod tests {
         let raw_next = serde_json::to_vec(&trust).unwrap();
         let rec = synthetic_record(&raw_next, 2);
 
-        // Single record fits well under MANIFEST_MAX.
         assert!(check_rotation_bundle_size(std::slice::from_ref(&rec), &trust, &raw_next).is_ok());
 
-        let single_len = serde_json::to_vec(std::slice::from_ref(&rec)).unwrap().len();
-        let mut records: Vec<TrustRotationRecord> =
-            (0..(MANIFEST_MAX / single_len) - 1).map(|_| rec.clone()).collect();
+        let single_len = serde_json::to_vec(std::slice::from_ref(&rec))
+            .unwrap()
+            .len();
+        let mut records: Vec<TrustRotationRecord> = (0..(MANIFEST_MAX / single_len) - 1)
+            .map(|_| rec.clone())
+            .collect();
         while serde_json::to_vec(&records).unwrap().len() + single_len <= MANIFEST_MAX {
             records.push(rec.clone());
         }
@@ -934,8 +962,6 @@ mod tests {
             standalone_len <= MANIFEST_MAX,
             "standalone len {standalone_len} should be <= {MANIFEST_MAX}"
         );
-        // Combined `/boot/entries` envelope exceeds MANIFEST_MAX even while standalone
-        // `trust-rotations.json` is still <= MANIFEST_MAX.
         let combined_msg = check_rotation_bundle_size(&records, &trust, &raw_next)
             .unwrap_err()
             .to_string();
@@ -944,7 +970,6 @@ mod tests {
             "expected /boot/entries envelope cap error, got: {combined_msg}"
         );
 
-        // Adding one more record exceeds standalone `trust-rotations.json` MANIFEST_MAX too.
         records.push(rec);
         let standalone_msg = check_rotation_bundle_size(&records, &trust, &raw_next)
             .unwrap_err()

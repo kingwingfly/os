@@ -337,7 +337,8 @@ async function resolveRuntimePqcPins(cryptoApi = globalThis.crypto) {
         dynamicImport('node:' + 'path'),
         dynamicImport('node:' + 'url'),
       ]);
-      const distDir = pathMod.resolve(pathMod.dirname(urlMod.fileURLToPath(import.meta.url)), '../../dist');
+      const pathsMod = await dynamicImport(urlMod.pathToFileURL(pathMod.resolve(pathMod.dirname(urlMod.fileURLToPath(import.meta.url)), '../../scripts/paths.mjs')).href);
+      const distDir = pathsMod.defaultDistDir();
       const [jsBytes, wasmBytes] = await Promise.all([
         fsMod.readFile(pathMod.join(distDir, 'pqc-verify.js')).then(b => new Uint8Array(b)),
         fsMod.readFile(pathMod.join(distDir, 'pqc_verify_bg.wasm')).then(b => new Uint8Array(b)),
@@ -553,7 +554,8 @@ export async function ensurePqcVerify(options = {}) {
         dynamicImport('node:' + 'path'),
         dynamicImport('node:' + 'url'),
       ]);
-      const distDir = pathMod.resolve(pathMod.dirname(urlMod.fileURLToPath(import.meta.url)), '../../dist');
+      const pathsMod = await dynamicImport(urlMod.pathToFileURL(pathMod.resolve(pathMod.dirname(urlMod.fileURLToPath(import.meta.url)), '../../scripts/paths.mjs')).href);
+      const distDir = pathsMod.defaultDistDir();
       const [jsBytes, wasmBytes] = await Promise.all([
         fsMod.readFile(pathMod.join(distDir, 'pqc-verify.js')).then(b => new Uint8Array(b)),
         fsMod.readFile(pathMod.join(distDir, 'pqc_verify_bg.wasm')).then(b => new Uint8Array(b)),

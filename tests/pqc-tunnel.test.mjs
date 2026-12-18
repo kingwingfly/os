@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { defaultDistDir } from '../scripts/paths.mjs';
 import { loadPqcTunnel, resetPqcTunnelLoaderForTests } from '../web/pqc-tunnel-client.js';
 
 const enc = new TextEncoder();
@@ -247,7 +248,7 @@ test('pqc-tunnel WASM: pinned, TOFU, piggybacked ClientFinished, replay cache, P
 
 test('loadPqcTunnel browser fetch path enforces SHA-384 integrity pins', async () => {
   resetPqcTunnelLoaderForTests();
-  const distDir = resolve(process.cwd(), 'dist');
+  const distDir = defaultDistDir();
   const [jsBytes, wasmBytes] = await Promise.all([
     readFile(resolve(distDir, 'pqc-tunnel.js')),
     readFile(resolve(distDir, 'pqc_tunnel_bg.wasm')),

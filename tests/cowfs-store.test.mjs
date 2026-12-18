@@ -14,77 +14,10 @@
 import test from 'node:test';
 import { beginStorageTransfer } from '../web/wasi/exec.mjs';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { accessSync, constants as fsConstants, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
 import { createCowfsStore, COWFS_FORMAT_VERSION } from '../web/kernel/cowfs-store.js';
+import { loadClientKernelWasm } from './wasm-helper.mjs';
 
-const repoRoot = fileURLToPath(new URL('..', import.meta.url));
-function resolveCargoTargetDir() {
-  if (process.env.CARGO_TARGET_DIR) return process.env.CARGO_TARGET_DIR;
-  try {
-    const dir = JSON.parse(
-      execFileSync('cargo', ['metadata', '--no-deps', '--format-version=1'], {
-        cwd: repoRoot,
-        encoding: 'utf8',
-      }),
-    ).target_directory;
-    mkdirSync(dir, { recursive: true });
-    accessSync(dir, fsConstants.W_OK);
-    return dir;
-  } catch {
-    return '/home/ai/target';
-  }
-}
-
-const targetDir = resolveCargoTargetDir();
-const wasmOutDir = mkdtempSync(join(tmpdir(), 'os-l25a-cowfs-wasm-'));
-writeFileSync(join(wasmOutDir, 'package.json'), '{"type":"commonjs"}\n');
-process.on('exit', () => {
-  try {
-    rmSync(wasmOutDir, { recursive: true, force: true });
-  } catch {}
-});
-
-execFileSync(
-  'cargo',
-  [
-    'build',
-    '--quiet',
-    '--locked',
-    '--offline',
-    '-p',
-    'os-client-kernel',
-    '--target',
-    'wasm32-unknown-unknown',
-    '--target-dir',
-    targetDir,
-  ],
-  {
-    cwd: repoRoot,
-    stdio: 'inherit',
-    env: { ...process.env, CARGO_PROFILE_DEV_DEBUG: process.env.CARGO_PROFILE_DEV_DEBUG ?? '0' },
-  },
-);
-execFileSync(
-  'wasm-bindgen',
-  [
-    '--target',
-    'nodejs',
-    '--no-typescript',
-    '--out-dir',
-    wasmOutDir,
-    '--out-name',
-    'client_kernel',
-    join(targetDir, 'wasm32-unknown-unknown/debug/os_client_kernel.wasm'),
-  ],
-  { cwd: repoRoot, stdio: 'inherit' },
-);
-const require = createRequire(import.meta.url);
-const wasm = require(join(wasmOutDir, 'client_kernel.js'));
+const wasm = loadClientKernelWasm();
 
 const COWFS_IOC_SNAPSHOT = 0x5457_0201;
 const COWFS_IOC_FORK = 0x5457_0202;

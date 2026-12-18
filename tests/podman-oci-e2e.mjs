@@ -1,13 +1,14 @@
 // OCI-08 host E2E: isolated local `wrangler dev --local` on port 18880 + disposable host `podman`
 // (`--root`/`--runroot`, zero host pollution, offline `FROM scratch` 2-layer build/login/push/rmi/pull
 // + `cargo xtask oci push-tar` pulled and verified by host `podman`).
-// Build crates/worker with `worker-build --release` first.
+// Build the Worker via `cargo xtask build --worker-only` first.
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
+import {workerOutDir} from '../scripts/paths.mjs';
 
 const REPO = resolve('.');
 const PORT = Number(process.env.OCI_E2E_PORT || 18880);
@@ -61,9 +62,10 @@ function inspectOciDirFiles(ociDir) {
 }
 
 async function main() {
+  const workerDir = workerOutDir();
   assert.ok(
-    existsSync(join(REPO, 'crates/worker/build/index.js')),
-    'Build crates/worker with `worker-build --release` before running tests/podman-oci-e2e.mjs',
+    existsSync(join(workerDir, 'index.js')) && existsSync(join(workerDir, 'entry.js')),
+    'Build the Worker with `cargo xtask build --worker-only` before running tests/podman-oci-e2e.mjs',
   );
 
   const work = mkdtempSync(join(tmpdir(), 'os-podman-oci-e2e-'));
@@ -84,7 +86,7 @@ async function main() {
   writeFileSync(
     wranglerCfg,
     `name = "os-oci-e2e"
-main = ${JSON.stringify(join(REPO, 'crates/worker/entry.js'))}
+main = ${JSON.stringify(join(workerDir, 'entry.js'))}
 compatibility_date = "2026-10-24"
 
 [assets]

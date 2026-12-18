@@ -77,16 +77,16 @@ test('server and inspector ports are reserved together and then released',async(
 
 test('temporary configuration uses absolute paths, removes build/archive sections and rejects drift',async()=>{
   const source=await readFile('wrangler.toml','utf8');
-  const config=conformanceConfig(source,'/tmp/repository');
-  assert.match(config,/main = "\/tmp\/repository\/crates\/worker\/entry.js"/);
-  assert.match(config,/directory = "\/tmp\/repository\/dist"/);
-  assert(!config.includes('[build]'));assert(!config.includes('command = "worker-build'));
+  const config=conformanceConfig(source,'/tmp/repository',{distDir:'/tmp/target/os/dist',workerEntry:'/tmp/target/os/worker/entry.js'});
+  assert.match(config,/main = "\/tmp\/target\/os\/worker\/entry.js"/);
+  assert.match(config,/directory = "\/tmp\/target\/os\/dist"/);
+  assert(!config.includes('[build]'));assert(!config.includes('command = "cargo xtask'));
   assert(!config.includes('containers/jobs'));assert(!config.includes('watch_dir ='));
   assert.equal((config.match(/image_build_context/g)||[]).length,1);
-  assert.doesNotThrow(()=>conformanceConfig(source.replace('"crates/worker/entry.js"','"./crates/worker/entry.js"'),'/tmp/repository'));
+  assert.doesNotThrow(()=>conformanceConfig(source.replace('"crates/worker/entry.js"','"./crates/worker/entry.js"'),'/tmp/repository',{distDir:'/tmp/target/os/dist',workerEntry:'/tmp/target/os/worker/entry.js'}));
   const build=source.match(/\[build\][\s\S]*?(?=\n\[)/)[0];
-  assert(!conformanceConfig(source.replace(build,'')+'\n'+build,'/tmp/repository').includes('watch_dir'));
-  for(const bad of [source.replace('class_name = "JobRunner"\nimage','image'),source.replace('directory = "./dist"','directory = "other"'),source.replaceAll('image_build_context = "."','image_build_context = "other"')])assert.throws(()=>conformanceConfig(bad,'/tmp/repository'),/conformance config/);
+  assert(!conformanceConfig(source.replace(build,'')+'\n'+build,'/tmp/repository',{distDir:'/tmp/target/os/dist',workerEntry:'/tmp/target/os/worker/entry.js'}).includes('watch_dir'));
+  for(const bad of [source.replace('class_name = "JobRunner"\nimage','image'),source.replace('directory = "./dist"','directory = "other"'),source.replaceAll('image_build_context = "."','image_build_context = "other"')])assert.throws(()=>conformanceConfig(bad,'/tmp/repository',{distDir:'/tmp/target/os/dist',workerEntry:'/tmp/target/os/worker/entry.js'}),/conformance config/);
 });
 
 test('fixture writes use provider chunk sizes and integer indices beyond 64 KiB',async()=>{
@@ -172,9 +172,11 @@ test('replacement paths preserve dollar replacement tokens for regex and string 
   const root="/tmp/$&-$1-$$-$`-$'/repository";
   assert.equal(replaceExactly('x',/x/,root,'test'),root);
   assert.equal(replaceExactly('x','x',root,'test'),root);
-  const config=conformanceConfig(await readFile('wrangler.toml','utf8'),root);
-  assert(config.includes('directory = '+JSON.stringify(root+'/dist')));
-  assert(config.includes('main = '+JSON.stringify(root+'/crates/worker/entry.js')));
+  const distDir="/tmp/$&-$1-$$-$`-$'/os/dist";
+  const workerEntry="/tmp/$&-$1-$$-$`-$'/os/worker/entry.js";
+  const config=conformanceConfig(await readFile('wrangler.toml','utf8'),root,{distDir,workerEntry});
+  assert(config.includes('directory = '+JSON.stringify(distDir)));
+  assert(config.includes('main = '+JSON.stringify(workerEntry)));
 });
 
 test('directory-handle attaches reuse the registered source_id for alias and re-attach',async()=>{

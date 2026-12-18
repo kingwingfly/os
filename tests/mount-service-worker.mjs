@@ -5,8 +5,10 @@ import { resolveObjectURL } from 'node:buffer';
 import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { runInThisContext, constants } from 'node:vm';
+import { pathToFileURL } from 'node:url';
+import { defaultDistDir } from '../scripts/paths.mjs';
 
-const root = new URL('../dist/', import.meta.url);
+const root = pathToFileURL(defaultDistDir() + '/');
 const asset = path => new URL(path.slice(1), root);
 registerHooks({ resolve(specifier, context, next) {
   return next(specifier.startsWith('/') ? asset(specifier).href : specifier, context);

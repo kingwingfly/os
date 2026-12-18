@@ -185,10 +185,10 @@ pub fn run(args: Vec<String>) -> crate::Result<()> {
         .parent()
         .ok_or("cannot determine repository root")?
         .to_path_buf();
-    let dist_dir = options
-        .dist
-        .clone()
-        .unwrap_or_else(|| repo_root.join("dist"));
+    let dist_dir = match options.dist.clone() {
+        Some(dir) => dir,
+        None => crate::paths::dist_dir()?,
+    };
     let _server = match &options.dist {
         Some(dir) => {
             let server = StaticServer::start(dir, None)?;

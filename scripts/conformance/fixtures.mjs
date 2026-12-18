@@ -1,6 +1,8 @@
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { validRow } from './common.mjs';
 import { writeDirectoryPermissionsPrefs } from './cdp.mjs';
+import { defaultDistDir, workerOutDir } from '../paths.mjs';
 
 export function compilerImage(image) {
   if(!/^[a-zA-Z0-9][a-zA-Z0-9_./:@-]*$/.test(image))throw new Error('invalid compiler image reference');
@@ -48,11 +50,11 @@ export function replaceExactly(text,pattern,replacement,label,count=1) {
   if(matches!==count)throw new Error(`conformance config: ${label}: expected ${count} matches, found ${matches}`);
   return regex?text.replace(regex,()=>replacement):text.replaceAll(pattern,()=>replacement);
 }
-export function conformanceConfig(source,root) {
-  let text=replaceExactly(source,/^main = "(?:\.\/)?crates\/worker\/entry\.js"$/m,`main = ${JSON.stringify(root+'/crates/worker/entry.js')}`,'Worker entry');
+export function conformanceConfig(source,root,{distDir=defaultDistDir(),workerEntry=join(workerOutDir(),'entry.js')}={}) {
+  let text=replaceExactly(source,/^main = "(?:\.\/)?crates\/worker\/entry\.js"$/m,`main = ${JSON.stringify(workerEntry)}`,'Worker entry');
   text=replaceExactly(text,/^\[build\][\s\S]*?(?=\n\[|(?![\s\S]))/m,'','build section');
   text=replaceExactly(text,/^\[\[containers\]\]\nclass_name = "JobRunner"[\s\S]*?(?=\n\[|(?![\s\S]))/m,'','unused JobRunner container');
-  text=replaceExactly(text,'directory = "./dist"',`directory = ${JSON.stringify(root+'/dist')}`,'assets directory');
+  text=replaceExactly(text,'directory = "./dist"',`directory = ${JSON.stringify(distDir)}`,'assets directory');
   text=replaceExactly(text,'image_build_context = "."',`image_build_context = ${JSON.stringify(root)}`,'compiler build context');
   return replaceExactly(text,'image = "./containers/compiler/Dockerfile"',`image = ${JSON.stringify(root+'/containers/compiler/Dockerfile')}`,'compiler Dockerfile');
 }

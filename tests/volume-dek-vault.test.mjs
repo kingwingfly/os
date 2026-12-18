@@ -17,14 +17,14 @@ import {
   VOLUME_DEK_BYTES,
 } from '../web/kernel/vault-host.js';
 import {
-  REPO_ROOT,
   createMockBroadcastChannelFactory,
   createMockIdbFactory,
   loadDistPqcAuth as loadRealPqcAuth,
   loadDistPqcVerify as loadRealPqcVerify,
 } from './support/browser-mocks.mjs';
+import { defaultDistDir, REPO_ROOT } from '../scripts/paths.mjs';
 
-const DIST_DIR = join(REPO_ROOT, 'dist');
+const DIST_DIR = defaultDistDir();
 const cryptoApi = globalThis.crypto ?? webcrypto;
 
 function b64urlDecode(str) {

@@ -8424,7 +8424,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
- "ml-dsa",
+ "clap",
  "os-abi",
  "os-core",
  "os-cowfs",
@@ -8434,7 +8434,6 @@ dependencies = [
  "os-services",
  "os-vfs",
  "pqc-auth",
- "pqc-common",
  "pqc-tunnel",
  "rustls",
  "rustls-pki-types",
@@ -8443,6 +8442,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "slh-dsa",
+ "url",
  "webpki-roots",
 ]
 

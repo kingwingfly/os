@@ -1,7 +1,7 @@
 //! Assemble a minimal, 100% offline `FROM scratch` OCI container build context for `os-native`
 //! (`cargo xtask container --bundle <BUNDLE> --out <STAGE_DIR> [--bin <BIN>] [--tag <TAG>] [--build]`).
 
-use crate::{Result, package};
+use crate::{Result, package, paths};
 use os_image::{Release, Trust};
 use std::collections::BTreeSet;
 use std::fs;
@@ -131,7 +131,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
     let binary = match bin_path {
         Some(p) => p,
         None => {
-            let status = Command::new("cargo")
+            let status = Command::new(paths::cargo_bin())
                 .current_dir(&repo_root)
                 .args([
                     "build",
@@ -147,9 +147,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             if !status.success() {
                 return Err("failed to build release os-native binary".into());
             }
-            let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| repo_root.join("target"));
+            let target_dir = paths::cargo_target_dir()?;
             target_dir.join("release/os-native")
         }
     };

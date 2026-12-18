@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { defaultDistDir } from '../scripts/paths.mjs';
 import { reservedShortcut, documentSource, documentFrame } from '../web/gui/document-frame.js';
 import { HostPresentationAdapter, gestureRect, dragStatistics } from '../web/gui/host-adapter.js';
 import { enqueueSeat } from '../web/gui/seat-queue.js';
@@ -424,65 +426,66 @@ test('G-08 a lost GPU context receives a fresh software canvas and stale loss is
 });
 
 test('packaged service modules expose only their own GUI entry points', async () => {
-  const guests = (await readdir(new URL('../dist/usr/bin/', import.meta.url))).filter(name => name.endsWith('.wasm')).map(name => name.slice(0, -5));
+  const distDir = defaultDistDir();
+  const guests = (await readdir(join(distDir, 'usr/bin'))).filter(name => name.endsWith('.wasm')).map(name => name.slice(0, -5));
   for (const required of ['init','supervise','mountd','exportd','compositor','desktop-shell','greeter','terminal','files','mounts','settings','sysmon','editor','preview','present-app','osh','gui-sample-doc','gui-sample-pixel']) assert.ok(guests.includes(required), required);
   for (const name of guests) {
-    const module = await WebAssembly.compile(await readFile(new URL('../dist/usr/bin/' + name + '.wasm', import.meta.url)));
+    const module = await WebAssembly.compile(await readFile(join(distDir, 'usr/bin', name + '.wasm')));
     const imports = WebAssembly.Module.imports(module).filter(i => i.name.startsWith('gui_') || i.module.startsWith('gui')).map(i => i.module + '.' + i.name).sort();
     const exports = WebAssembly.Module.exports(module).filter(e => e.name.startsWith('gui_')).map(e => e.name);
     assert.deepEqual(imports, name === 'gui-sample-pixel' ? ['os.gui_dispatch','os.gui_paint','os.gui_resize'] : name === 'gui-sample-doc' ? ['os.gui_dispatch'] : [], name);
     assert.deepEqual(exports, name.startsWith('gui-sample-') ? ['gui_client_tick'] : [], name);
   }
-  const bundleRaw = await readFile(new URL('../dist/usr/share/gui/terminal/terminal.json', import.meta.url));
+  const bundleRaw = await readFile(join(distDir, 'usr/share/gui/terminal/terminal.json'));
   const bundle = JSON.parse(bundleRaw.toString('utf8'));
   assert.equal(typeof bundle.html, 'string');
   assert.equal(typeof bundle.css, 'string');
   assert.equal(typeof bundle.js, 'string');
   const html = await documentSource({ bundle, script_sha384: sha(bundle.js), style_sha384: sha(bundle.css) }, '42'.repeat(16));
   assert.ok(html.includes('term-input'));
-  const filesBundleRaw = await readFile(new URL('../dist/usr/share/gui/files/files.json', import.meta.url));
+  const filesBundleRaw = await readFile(join(distDir, 'usr/share/gui/files/files.json'));
   const filesBundle = JSON.parse(filesBundleRaw.toString('utf8'));
   assert.equal(typeof filesBundle.html, 'string');
   assert.equal(typeof filesBundle.css, 'string');
   assert.equal(typeof filesBundle.js, 'string');
   const filesHtml = await documentSource({ bundle: filesBundle, script_sha384: sha(filesBundle.js), style_sha384: sha(filesBundle.css) }, '43'.repeat(16));
   assert.ok(filesHtml.includes('files-refresh'));
-  const mountsBundleRaw = await readFile(new URL('../dist/usr/share/gui/mounts/mounts.json', import.meta.url));
+  const mountsBundleRaw = await readFile(join(distDir, 'usr/share/gui/mounts/mounts.json'));
   const mountsBundle = JSON.parse(mountsBundleRaw.toString('utf8'));
   assert.equal(typeof mountsBundle.html, 'string');
   assert.equal(typeof mountsBundle.css, 'string');
   assert.equal(typeof mountsBundle.js, 'string');
   const mountsHtml = await documentSource({ bundle: mountsBundle, script_sha384: sha(mountsBundle.js), style_sha384: sha(mountsBundle.css) }, '44'.repeat(16));
   assert.ok(mountsHtml.includes('mount-manager'));
-  const settingsBundleRaw = await readFile(new URL('../dist/usr/share/gui/settings/settings.json', import.meta.url));
+  const settingsBundleRaw = await readFile(join(distDir, 'usr/share/gui/settings/settings.json'));
   const settingsBundle = JSON.parse(settingsBundleRaw.toString('utf8'));
   assert.equal(typeof settingsBundle.html, 'string');
   assert.equal(typeof settingsBundle.css, 'string');
   assert.equal(typeof settingsBundle.js, 'string');
   const settingsHtml = await documentSource({ bundle: settingsBundle, script_sha384: sha(settingsBundle.js), style_sha384: sha(settingsBundle.css) }, '47'.repeat(16));
   assert.ok(settingsHtml.includes('settings-app'));
-  const editorBundleRaw = await readFile(new URL('../dist/usr/share/gui/editor/editor.json', import.meta.url));
+  const editorBundleRaw = await readFile(join(distDir, 'usr/share/gui/editor/editor.json'));
   const editorBundle = JSON.parse(editorBundleRaw.toString('utf8'));
   assert.equal(typeof editorBundle.html, 'string');
   assert.equal(typeof editorBundle.css, 'string');
   assert.equal(typeof editorBundle.js, 'string');
   const editorHtml = await documentSource({ bundle: editorBundle, script_sha384: sha(editorBundle.js), style_sha384: sha(editorBundle.css) }, '45'.repeat(16));
   assert.ok(editorHtml.includes('editor-save'));
-  const previewBundleRaw = await readFile(new URL('../dist/usr/share/gui/preview/preview.json', import.meta.url));
+  const previewBundleRaw = await readFile(join(distDir, 'usr/share/gui/preview/preview.json'));
   const previewBundle = JSON.parse(previewBundleRaw.toString('utf8'));
   assert.equal(typeof previewBundle.html, 'string');
   assert.equal(typeof previewBundle.css, 'string');
   assert.equal(typeof previewBundle.js, 'string');
   const previewHtml = await documentSource({ bundle: previewBundle, script_sha384: sha(previewBundle.js), style_sha384: sha(previewBundle.css) }, '46'.repeat(16));
   assert.ok(previewHtml.includes('viewer-surface'));
-  const presentBundleRaw = await readFile(new URL('../dist/usr/share/gui/present/present.json', import.meta.url));
+  const presentBundleRaw = await readFile(join(distDir, 'usr/share/gui/present/present.json'));
   const presentBundle = JSON.parse(presentBundleRaw.toString('utf8'));
   assert.equal(typeof presentBundle.html, 'string');
   assert.equal(typeof presentBundle.css, 'string');
   assert.equal(typeof presentBundle.js, 'string');
   const presentHtml = await documentSource({ bundle: presentBundle, script_sha384: sha(presentBundle.js), style_sha384: sha(presentBundle.css) }, '48'.repeat(16));
   assert.ok(presentHtml.includes('present-app'));
-  const sysmonBundleRaw = await readFile(new URL('../dist/usr/share/gui/sysmon/sysmon.json', import.meta.url));
+  const sysmonBundleRaw = await readFile(join(distDir, 'usr/share/gui/sysmon/sysmon.json'));
   const sysmonBundle = JSON.parse(sysmonBundleRaw.toString('utf8'));
   assert.equal(typeof sysmonBundle.html, 'string');
   assert.equal(typeof sysmonBundle.css, 'string');
@@ -552,7 +555,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
   await call('test_gui_bundle', { hold: false });
   const doc = await launch('gui-sample-doc');
   const a = await display('map', c => c.owner_pid === doc), b = await display('map', c => c.owner_pid === pixel);
-  assert.equal(a.document.content_sha384, sha(await readFile(new URL('../dist/usr/share/gui/samples/doc-view.json', import.meta.url))));
+  assert.equal(a.document.content_sha384, sha(await readFile(join(defaultDistDir(), 'usr/share/gui/samples/doc-view.json'))));
   assert.equal(b.document, null); assert.notEqual(a.surface_id, b.surface_id);
   await t.test('G-06 packaged Worker drag latency in both modes', async () => {
     const bounds = { x: 0, y: 0, width: 1280, height: 800 }, id = a.surface_id;
@@ -706,7 +709,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     assert.equal('compat_app' in termMap, false);
     assert.equal(
       termMap.document.content_sha384,
-      sha(await readFile(new URL('../dist/usr/share/gui/terminal/terminal.json', import.meta.url))),
+      sha(await readFile(join(defaultDistDir(), 'usr/share/gui/terminal/terminal.json'))),
     );
     const ports = new MessageChannel();
     t.after(() => ports.port1.close());
@@ -775,7 +778,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     assert.equal(filesMap.app_id, 'files');
     assert.equal(
       filesMap.document.content_sha384,
-      sha(await readFile(new URL('../dist/usr/share/gui/files/files.json', import.meta.url))),
+      sha(await readFile(join(defaultDistDir(), 'usr/share/gui/files/files.json'))),
     );
     const ports = new MessageChannel();
     st.after(() => ports.port1.close());
@@ -865,7 +868,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     assert.equal(mountsMap.app_id, 'mounts');
     assert.equal(
       mountsMap.document.content_sha384,
-      sha(await readFile(new URL('../dist/usr/share/gui/mounts/mounts.json', import.meta.url))),
+      sha(await readFile(join(defaultDistDir(), 'usr/share/gui/mounts/mounts.json'))),
     );
     const ports = new MessageChannel();
     st.after(() => ports.port1.close());
@@ -983,7 +986,7 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
     assert.equal(settingsMap.app_id, 'settings');
     assert.equal(
       settingsMap.document.content_sha384,
-      sha(await readFile(new URL('../dist/usr/share/gui/settings/settings.json', import.meta.url))),
+      sha(await readFile(join(defaultDistDir(), 'usr/share/gui/settings/settings.json'))),
     );
     const ports = new MessageChannel();
     st.after(() => ports.port1.close());

@@ -15,9 +15,10 @@ import {
   ensurePqcVerify,
 } from '../../web/kernel/offline-installer.js';
 import { REPO_ROOT, loadEsbuild as loadEsbuildFromRoot } from './browser-mocks.mjs';
+import { defaultDistDir } from '../../scripts/paths.mjs';
 
 export const ROOT = REPO_ROOT;
-export const DIST_DIR = join(ROOT, 'dist');
+export const DIST_DIR = defaultDistDir();
 export const PQC_JS_BYTES = await readFile(join(DIST_DIR, 'pqc-verify.js'));
 export const PQC_WASM_BYTES = await readFile(join(DIST_DIR, 'pqc_verify_bg.wasm'));
 export const pqc = await ensurePqcVerify();

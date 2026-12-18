@@ -1,9 +1,13 @@
+# Canonical Cloudflare Worker configuration template.
+# `cargo xtask build --worker-only`, `cargo xtask dev`, and `cargo xtask deploy` render a resolved
+# config into `<TARGET_DIR>/os/wrangler/wrangler.toml` pointing at `<TARGET_DIR>/os/{worker,dist}`
+# so zero compiled outputs or `.wrangler/` state are ever written inside this repository.
 name = "os"
 main = "crates/worker/entry.js"
 compatibility_date = "2026-10-24"
-# Served at os.<subdomain>.workers.dev. No preview URLs: a preview would share the
-# live R2 bucket and Durable Objects, so it would be no sandbox.
-workers_dev = true
+# Disable *.workers.dev and preview URLs: attach explicit custom domains/routes for production
+# so no unguarded default or preview endpoint ever shares the live R2 bucket and Durable Objects.
+workers_dev = false
 preview_urls = false
 
 [vars]
@@ -20,8 +24,7 @@ class_name = "MountRelay"
 
 
 [build]
-command = "worker-build --release"
-cwd = "crates/worker"
+command = "cargo xtask build --worker-only"
 watch_dir = [
   "crates/abi/src", "crates/cloud-iam/src", "crates/cluster-state/src",
   "crates/core/src", "crates/cowtree/src", "crates/gui-proto/src",

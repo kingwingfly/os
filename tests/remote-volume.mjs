@@ -1,10 +1,12 @@
-// Build crates/worker with worker-build --release first. Every account, DO and bucket here
+// Build the Worker via `cargo xtask build --worker-only` first. Every account, DO and bucket here
 // belongs to this disposable Miniflare. Only the test wrappers expose storage inspection.
 import {after, before, test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash, randomBytes, randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
+import {join} from 'node:path';
 import {Miniflare} from 'miniflare';
+import {workerOutDir} from '../scripts/paths.mjs';
 
 const origin = 'http://localhost';
 const workerName = 'remote-volume-test';
@@ -267,9 +269,9 @@ before(async () => {
         }`
             },
             'index.js':
-                {type: 'esm', contents: readFileSync('crates/worker/build/index.js', 'utf8')},
+                {type: 'esm', contents: readFileSync(join(workerOutDir(), 'index.js'), 'utf8')},
             'index_bg.wasm':
-                {type: 'wasm', contents: readFileSync('crates/worker/build/index_bg.wasm')},
+                {type: 'wasm', contents: readFileSync(join(workerOutDir(), 'index_bg.wasm'))},
           }
         },
         exports:

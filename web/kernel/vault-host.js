@@ -1110,7 +1110,7 @@ export function createVaultHost(options = {}) {
           const here = pathMod.dirname(urlMod.fileURLToPath(import.meta.url));
           const distDir = options.distDir
             ? pathMod.resolve(options.distDir)
-            : pathMod.resolve(here, '..', '..', 'dist');
+            : (await dynamicImport(urlMod.pathToFileURL(pathMod.resolve(here, '..', '..', 'scripts', 'paths.mjs')).href)).defaultDistDir();
           const jsPath = pathMod.join(distDir, 'pqc-auth.js');
           const wasmPath = pathMod.join(distDir, 'pqc_auth_bg.wasm');
           const [wasmBytes, mod] = await Promise.all([
