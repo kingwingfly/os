@@ -5,8 +5,9 @@
 //! - `mkdir` / `rmdir` create and remove sub-cgroups with owner delegation checks
 //! - `cgroup.controllers`, `cgroup.subtree_control`, `cgroup.procs`, `cgroup.threads`,
 //!   `cgroup.events`, `cgroup.stat`, `cgroup.kill` (non-root), `cgroup.freeze` (non-root)
-//! - `pids.current`, `pids.max`, `memory.current`, `memory.max`, `io.max`, `cpu.max`,
-//!   `cpu.weight`, `devices.allow`, `devices.deny`, `devices.list`
+//! - `pids.current`, `pids.max`, `pids.events`, `memory.current`, `memory.max`, `memory.peak`,
+//!   `memory.events`, `io.max`, `io.stat`, `cpu.max`, `cpu.weight`, `cpu.stat`,
+//!   `devices.allow`, `devices.deny`, `devices.list`
 
 use crate::{
     Access, BoxFuture, Conflict, Cred, DirEntry, Entry, FILE_MAX, FileType, Filesystem, FsId,
@@ -25,6 +26,40 @@ const ROOT_INO: u64 = 1;
 const KNOWN_CONTROLLERS: [&str; 5] = ["cpu", "io", "memory", "pids", "devices"];
 const DEFAULT_IO_DEVICE: &str = "0:0";
 
+/// Cumulative CPU counters rendered in `cpu.stat`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CgroupCpuStat {
+    pub usage_usec: u64,
+    pub user_usec: u64,
+    pub system_usec: u64,
+    pub nr_periods: u64,
+    pub nr_throttled: u64,
+    pub throttled_usec: u64,
+}
+
+/// Memory event counters rendered in `memory.events`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CgroupMemoryEvents {
+    pub max: u64,
+    pub oom: u64,
+    pub oom_kill: u64,
+}
+
+/// PIDs event counters rendered in `pids.events`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CgroupPidsEvents {
+    pub max: u64,
+}
+
+/// Per-device byte and IOPS counters rendered in `io.stat`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CgroupIoDeviceStat {
+    pub rbytes: u64,
+    pub wbytes: u64,
+    pub rios: u64,
+    pub wios: u64,
+}
+
 /// Live metadata snapshot of one cgroup v2 directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CgroupDirInfo {
@@ -34,11 +69,19 @@ pub struct CgroupDirInfo {
     pub controllers: String,
     pub pids_current: u64,
     pub pids_max: Option<u32>,
+    pub pids_events: CgroupPidsEvents,
     pub memory_current: u64,
     pub memory_max: Option<u64>,
+    pub memory_peak: u64,
+    pub memory_events: CgroupMemoryEvents,
     pub io_max: Option<String>,
+    pub io_stat: BTreeMap<String, CgroupIoDeviceStat>,
     pub cpu_max: Option<String>,
     pub cpu_weight: u32,
+    pub cpu_stat: CgroupCpuStat,
+    /// Local requested freeze state written to `cgroup.freeze` (`0` or `1`).
+    pub requested_freeze: bool,
+    /// Effective acknowledged freeze state reported in `cgroup.events frozen`.
     pub frozen: bool,
     pub devices_allow: Vec<String>,
     pub devices_deny: Vec<String>,
@@ -92,45 +135,72 @@ fn parse_io_dev(tok: &str) -> Option<(u32, u32)> {
     Some((maj_s.parse().ok()?, min_s.parse().ok()?))
 }
 
-fn format_io_limits(limits: &BTreeMap<String, (Option<u64>, Option<u64>)>) -> Option<String> {
+#[derive(Clone, Copy, Debug, Default)]
+struct InMemoryIoLimit {
+    rbps: Option<u64>,
+    wbps: Option<u64>,
+    riops: Option<u64>,
+    wiops: Option<u64>,
+}
+
+impl InMemoryIoLimit {
+    fn is_empty(&self) -> bool {
+        self.rbps.is_none() && self.wbps.is_none() && self.riops.is_none() && self.wiops.is_none()
+    }
+}
+
+fn format_io_limits(limits: &BTreeMap<String, InMemoryIoLimit>) -> Option<String> {
     struct IoLimitEntry<'a> {
         key: (u32, u32),
         dev: &'a str,
-        rbps: Option<u64>,
-        wbps: Option<u64>,
+        lim: InMemoryIoLimit,
     }
     let mut entries: Vec<IoLimitEntry<'_>> = limits
         .iter()
-        .filter(|(_, (r, w))| r.is_some() || w.is_some())
-        .map(|(dev, &(rbps, wbps))| IoLimitEntry {
+        .filter(|(_, lim)| !lim.is_empty())
+        .map(|(dev, &lim)| IoLimitEntry {
             key: parse_io_dev(dev).unwrap_or((u32::MAX, u32::MAX)),
             dev: dev.as_str(),
-            rbps,
-            wbps,
+            lim,
         })
         .collect();
     if entries.is_empty() {
         return None;
     }
     entries.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.dev.cmp(b.dev)));
+    let fmt = |v: Option<u64>| v.map_or_else(|| "max".into(), |n| n.to_string());
     let lines: Vec<String> = entries
         .into_iter()
         .map(|entry| {
             format!(
-                "{} rbps={} wbps={}",
+                "{} rbps={} wbps={} riops={} wiops={}",
                 entry.dev,
-                entry.rbps.map_or_else(|| "max".into(), |v| v.to_string()),
-                entry.wbps.map_or_else(|| "max".into(), |v| v.to_string()),
+                fmt(entry.lim.rbps),
+                fmt(entry.lim.wbps),
+                fmt(entry.lim.riops),
+                fmt(entry.lim.wiops),
             )
         })
         .collect();
     Some(lines.join("\n"))
 }
 
+fn is_root_or_builtin(path: &str) -> bool {
+    matches!(path, "/" | "/init" | "/user" | "/system" | "/cluster")
+}
+
+fn in_cg_subtree(path: &str, root: &str) -> bool {
+    root == "/"
+        || path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|tail| tail.starts_with('/'))
+}
+
 struct InMemoryGroup {
     info: CgroupDirInfo,
     subtree_control: String,
-    io_limits: BTreeMap<String, (Option<u64>, Option<u64>)>,
+    io_limits: BTreeMap<String, InMemoryIoLimit>,
 }
 
 /// Standalone in-memory [`CgroupBridge`] used by [`crate::DefaultFilesystemFactory`] when no
@@ -159,11 +229,17 @@ impl InMemoryCgroupBridge {
                         controllers: all.clone(),
                         pids_current: 0,
                         pids_max: None,
+                        pids_events: CgroupPidsEvents::default(),
                         memory_current: 0,
                         memory_max: None,
+                        memory_peak: 0,
+                        memory_events: CgroupMemoryEvents::default(),
                         io_max: None,
+                        io_stat: BTreeMap::new(),
                         cpu_max: None,
                         cpu_weight: 100,
+                        cpu_stat: CgroupCpuStat::default(),
+                        requested_freeze: false,
                         frozen: false,
                         devices_allow: Vec::new(),
                         devices_deny: Vec::new(),
@@ -226,9 +302,13 @@ impl CgroupBridge for InMemoryCgroupBridge {
             return Err(Errno::EEXIST);
         }
         let parent = parent_cgroup_path(path).ok_or(Errno::EINVAL)?;
-        let (parent_owner, available) = {
+        let (parent_owner, available, parent_frozen) = {
             let parent_group = groups.get(parent).ok_or(Errno::ENOENT)?;
-            (parent_group.info.owner_uid, parent_group.subtree_control.clone())
+            (
+                parent_group.info.owner_uid,
+                parent_group.subtree_control.clone(),
+                parent_group.info.frozen,
+            )
         };
         if cred.identity.id != 0
             && !(path.starts_with("/user/") && (parent == "/user" || parent_owner == cred.identity.id))
@@ -244,12 +324,18 @@ impl CgroupBridge for InMemoryCgroupBridge {
                     controllers: available,
                     pids_current: 0,
                     pids_max: None,
+                    pids_events: CgroupPidsEvents::default(),
                     memory_current: 0,
                     memory_max: None,
+                    memory_peak: 0,
+                    memory_events: CgroupMemoryEvents::default(),
                     io_max: None,
+                    io_stat: BTreeMap::new(),
                     cpu_max: None,
                     cpu_weight: 100,
-                    frozen: false,
+                    cpu_stat: CgroupCpuStat::default(),
+                    requested_freeze: false,
+                    frozen: parent_frozen,
                     devices_allow: Vec::new(),
                     devices_deny: Vec::new(),
                     direct_pids: Vec::new(),
@@ -332,12 +418,16 @@ impl CgroupBridge for InMemoryCgroupBridge {
                 }
                 let mut next_r: Option<Option<u64>> = None;
                 let mut next_w: Option<Option<u64>> = None;
+                let mut next_ri: Option<Option<u64>> = None;
+                let mut next_wi: Option<Option<u64>> = None;
                 let mut seen = 0u8;
                 for part in fields {
                     let (name, raw) = part.split_once('=').ok_or(Errno::EINVAL)?;
                     let (slot, bit) = match name {
                         "rbps" => (&mut next_r, 1u8),
                         "wbps" => (&mut next_w, 2u8),
+                        "riops" => (&mut next_ri, 4u8),
+                        "wiops" => (&mut next_wi, 8u8),
                         _ => return Err(Errno::EINVAL),
                     };
                     if seen & bit != 0 {
@@ -357,45 +447,134 @@ impl CgroupBridge for InMemoryCgroupBridge {
                 if seen == 0 {
                     return Err(Errno::EINVAL);
                 }
-                let (mut cur_r, mut cur_w) =
-                    group.io_limits.get(&device).copied().unwrap_or((None, None));
+                let mut cur = group.io_limits.get(&device).copied().unwrap_or_default();
                 if let Some(r) = next_r {
-                    cur_r = r;
+                    cur.rbps = r;
                 }
                 if let Some(w) = next_w {
-                    cur_w = w;
+                    cur.wbps = w;
                 }
-                if cur_r.is_none() && cur_w.is_none() {
+                if let Some(ri) = next_ri {
+                    cur.riops = ri;
+                }
+                if let Some(wi) = next_wi {
+                    cur.wiops = wi;
+                }
+                if cur.is_empty() {
                     group.io_limits.remove(&device);
                 } else {
-                    group.io_limits.insert(device, (cur_r, cur_w));
+                    group.io_limits.insert(device, cur);
                 }
                 group.info.io_max = format_io_limits(&group.io_limits);
                 Ok(())
             }
-            "cpu.max" | "cpu.weight" => Err(Errno::EOPNOTSUPP),
-            "cgroup.freeze" => {
+            "cpu.max" => {
+                let trimmed = value.trim();
                 let info = &mut groups.get_mut(path).unwrap().info;
-                if value == "0" {
-                    info.frozen = false;
-                    Ok(())
-                } else if value == "1" {
-                    Err(Errno::EOPNOTSUPP)
-                } else {
-                    Err(Errno::EINVAL)
+                if trimmed == "max" {
+                    info.cpu_max = None;
+                    return Ok(());
                 }
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                if parts.len() != 2 {
+                    return Err(Errno::EINVAL);
+                }
+                let quota = if parts[0] == "max" {
+                    None
+                } else {
+                    if parts[0].is_empty() || !parts[0].bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(Errno::EINVAL);
+                    }
+                    let q = parts[0].parse::<u64>().map_err(|_| Errno::EINVAL)?;
+                    if q == 0 {
+                        return Err(Errno::EINVAL);
+                    }
+                    Some(q)
+                };
+                if parts[1].is_empty() || !parts[1].bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Errno::EINVAL);
+                }
+                let period = parts[1].parse::<u64>().map_err(|_| Errno::EINVAL)?;
+                if !(1_000..=1_000_000).contains(&period) {
+                    return Err(Errno::EINVAL);
+                }
+                info.cpu_max = match quota {
+                    Some(q) => Some(format!("{q} {period}")),
+                    None if period != 100_000 => Some(format!("max {period}")),
+                    None => None,
+                };
+                Ok(())
+            }
+            "cpu.weight" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Errno::EINVAL);
+                }
+                let weight = trimmed.parse::<u32>().map_err(|_| Errno::EINVAL)?;
+                if !(1..=10_000).contains(&weight) {
+                    return Err(Errno::EINVAL);
+                }
+                groups.get_mut(path).unwrap().info.cpu_weight = weight;
+                Ok(())
+            }
+            "cgroup.freeze" => {
+                if path == "/" {
+                    return Err(Errno::EINVAL);
+                }
+                let requested = match value.trim() {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(Errno::EINVAL),
+                };
+                groups.get_mut(path).unwrap().info.requested_freeze = requested;
+                let mut sub_paths: Vec<String> = groups
+                    .keys()
+                    .filter(|p| in_cg_subtree(p, path))
+                    .cloned()
+                    .collect();
+                sub_paths.sort_by_key(|p| p.len());
+                for sp in sub_paths {
+                    let mut inherited = false;
+                    let mut cur = parent_cgroup_path(&sp);
+                    while let Some(anc) = cur {
+                        if groups.get(anc).is_some_and(|g| g.info.requested_freeze) {
+                            inherited = true;
+                            break;
+                        }
+                        cur = parent_cgroup_path(anc);
+                    }
+                    let g = groups.get_mut(&sp).unwrap();
+                    g.info.frozen = g.info.requested_freeze || inherited;
+                }
+                Ok(())
             }
             "cgroup.kill" => {
                 if path == "/" || value != "1" {
                     Err(Errno::EINVAL)
                 } else {
+                    let sub_paths: Vec<String> = groups
+                        .keys()
+                        .filter(|p| in_cg_subtree(p, path))
+                        .cloned()
+                        .collect();
+                    for sp in sub_paths {
+                        if let Some(g) = groups.get_mut(&sp) {
+                            g.info.direct_pids.clear();
+                            g.info.pids_current = 0;
+                            g.info.subtree_populated = false;
+                        }
+                    }
                     Ok(())
                 }
             }
             "cgroup.subtree_control" => {
-                let (avail_str, cur_str) = {
+                let (avail_str, cur_str, has_direct_procs) = {
                     let g = groups.get(path).unwrap();
-                    (g.info.controllers.clone(), g.subtree_control.clone())
+                    (
+                        g.info.controllers.clone(),
+                        g.subtree_control.clone(),
+                        !g.info.direct_pids.is_empty(),
+                    )
                 };
                 let avail = parse_ctrl_set(&avail_str);
                 let mut next = parse_ctrl_set(&cur_str);
@@ -413,11 +592,17 @@ impl CgroupBridge for InMemoryCgroupBridge {
                 if to_enable.intersection(&to_disable).next().is_some() {
                     return Err(Errno::EINVAL);
                 }
+                let mut newly_enabled = false;
                 for &ctrl in &to_enable {
                     if !avail.contains(ctrl) {
                         return Err(Errno::ENOENT);
                     }
-                    next.insert(ctrl);
+                    if next.insert(ctrl) {
+                        newly_enabled = true;
+                    }
+                }
+                if newly_enabled && !is_root_or_builtin(path) && has_direct_procs {
+                    return Err(Errno::EBUSY);
                 }
                 let mut disabled = Vec::new();
                 for &ctrl in &to_disable {
@@ -473,9 +658,23 @@ impl CgroupBridge for InMemoryCgroupBridge {
 
     fn attach_pid(&self, cred: &Cred, pid: u32, path: &str) -> Result<()> {
         let mut groups = self.groups.borrow_mut();
-        let info = &mut groups.get_mut(path).ok_or(Errno::ENOENT)?.info;
-        if cred.identity.id != 0 && info.owner_uid != cred.identity.id {
+        let (owner_uid, has_subtree_ctrl) = {
+            let g = groups.get(path).ok_or(Errno::ENOENT)?;
+            (g.info.owner_uid, !g.subtree_control.is_empty())
+        };
+        if cred.identity.id != 0 && owner_uid != cred.identity.id {
             return Err(Errno::EACCES);
+        }
+        if !is_root_or_builtin(path) && has_subtree_ctrl {
+            return Err(Errno::EBUSY);
+        }
+        let info = &mut groups.get_mut(path).unwrap().info;
+        if let Some(limit) = info.pids_max
+            && !info.direct_pids.contains(&pid)
+            && info.direct_pids.len() >= limit as usize
+        {
+            info.pids_events.max = info.pids_events.max.saturating_add(1);
+            return Err(Errno::EAGAIN);
         }
         if !info.direct_pids.contains(&pid) {
             info.direct_pids.push(pid);
@@ -547,6 +746,11 @@ const CONTROLS: &[ControlSpec] = &[
         non_root_only: false,
     },
     ControlSpec {
+        name: "cpu.stat",
+        access: ControlAccess::ReadOnly,
+        non_root_only: false,
+    },
+    ControlSpec {
         name: "cpu.weight",
         access: ControlAccess::ReadWrite,
         non_root_only: false,
@@ -572,7 +776,17 @@ const CONTROLS: &[ControlSpec] = &[
         non_root_only: false,
     },
     ControlSpec {
+        name: "io.stat",
+        access: ControlAccess::ReadOnly,
+        non_root_only: false,
+    },
+    ControlSpec {
         name: "memory.current",
+        access: ControlAccess::ReadOnly,
+        non_root_only: false,
+    },
+    ControlSpec {
+        name: "memory.events",
         access: ControlAccess::ReadOnly,
         non_root_only: false,
     },
@@ -582,7 +796,17 @@ const CONTROLS: &[ControlSpec] = &[
         non_root_only: false,
     },
     ControlSpec {
+        name: "memory.peak",
+        access: ControlAccess::ReadOnly,
+        non_root_only: false,
+    },
+    ControlSpec {
         name: "pids.current",
+        access: ControlAccess::ReadOnly,
+        non_root_only: false,
+    },
+    ControlSpec {
+        name: "pids.events",
         access: ControlAccess::ReadOnly,
         non_root_only: false,
     },
@@ -768,7 +992,7 @@ impl CgroupFs {
                     .unwrap_or(0);
                 format!("nr_descendants {nr}\n")
             }
-            "cgroup.freeze" => format!("{}\n", if info.frozen { 1 } else { 0 }),
+            "cgroup.freeze" => format!("{}\n", if info.requested_freeze { 1 } else { 0 }),
             "cgroup.procs" | "cgroup.threads" => {
                 let mut pids = info.direct_pids.clone();
                 pids.sort_unstable();
@@ -783,19 +1007,54 @@ impl CgroupFs {
                 Some(n) => format!("{n}\n"),
                 None => "max\n".into(),
             },
+            "pids.events" => format!("max {}\n", info.pids_events.max),
             "memory.current" => format!("{}\n", info.memory_current),
             "memory.max" => match info.memory_max {
                 Some(n) => format!("{n}\n"),
                 None => "max\n".into(),
             },
+            "memory.peak" => format!("{}\n", info.memory_peak),
+            "memory.events" => format!(
+                "max {}\noom {}\noom_kill {}\n",
+                info.memory_events.max, info.memory_events.oom, info.memory_events.oom_kill
+            ),
             "io.max" => match &info.io_max {
                 Some(v) => format!("{v}\n"),
                 None => String::new(),
             },
+            "io.stat" => {
+                let mut entries: Vec<((u32, u32), &str, CgroupIoDeviceStat)> = info
+                    .io_stat
+                    .iter()
+                    .filter(|(_, st)| st.rbytes > 0 || st.wbytes > 0 || st.rios > 0 || st.wios > 0)
+                    .map(|(dev, &st)| {
+                        let key = parse_io_dev(dev).unwrap_or((u32::MAX, u32::MAX));
+                        (key, dev.as_str(), st)
+                    })
+                    .collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+                let mut out = String::new();
+                for (_, dev, st) in entries {
+                    out.push_str(&format!(
+                        "{dev} rbytes={} wbytes={} rios={} wios={}\n",
+                        st.rbytes, st.wbytes, st.rios, st.wios
+                    ));
+                }
+                out
+            }
             "cpu.max" => match &info.cpu_max {
                 Some(v) => format!("{v}\n"),
                 None => "max 100000\n".into(),
             },
+            "cpu.stat" => format!(
+                "usage_usec {}\nuser_usec {}\nsystem_usec {}\nnr_periods {}\nnr_throttled {}\nthrottled_usec {}\n",
+                info.cpu_stat.usage_usec,
+                info.cpu_stat.user_usec,
+                info.cpu_stat.system_usec,
+                info.cpu_stat.nr_periods,
+                info.cpu_stat.nr_throttled,
+                info.cpu_stat.throttled_usec,
+            ),
             "cpu.weight" => format!("{}\n", info.cpu_weight),
             "devices.list" => {
                 let mut out = String::new();

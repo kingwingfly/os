@@ -4,7 +4,11 @@ import { isReleaseId, releaseId } from '../release.js';
 // All filesystem resolution, mount namespaces, `chroot`, handle-backed `cwd`, and open file
 // descriptions are owned by `os_vfs::Vfs` inside `crates/client-kernel`, reached over the
 // shared-memory host channel (`vfsCall`).
-import { Signals, bit, valid, ignoredByDefault, stoppedByDefault, SA_RESTART, SA_NODEFER, SA_RESETHAND } from './signals.mjs';
+import {
+  Signals, bit, valid, ignoredByDefault, stoppedByDefault, SA_RESTART, SA_NODEFER, SA_RESETHAND,
+  WORD_EXEC_FLAGS, WORD_SCHED_GEN, WORD_WAKE_SEQ, WORD_FREEZE_ACK_GEN, WORD_THREAD_STATE,
+  EXEC_THROTTLED, EXEC_FREEZE_REQ, EXEC_KILLED,
+} from './signals.mjs';
 import { Pipe, ArenaPipe, pipeBuffer, PIPE_ATOMIC } from './pipe.js';
 import { ArenaRing, HDR_CHANGES, RING_CAPACITY } from './sock-arena.js';
 import { Engine } from './fork.js';
@@ -520,12 +524,19 @@ function* uninstall(fd, kernelClosed = false) {
   yield* closeFd(found);
 }
 
+function syncHostCriticalDepth() {
+  if (!control || control.length <= WORD_THREAD_STATE) return;
+  Atomics.store(control, WORD_THREAD_STATE, locked + (inHost ? 1 : 0));
+}
+
 function* exclusive(found, work) {
   if (found.share == null || !shares) return yield* work();
   shares.lock(found.share, process.pid, pause);
   locked++;
+  syncHostCriticalDepth();
   let result;
-  try { result = yield* work(); } finally { locked--; shares.unlock(found.share); }
+  try { result = yield* work(); } finally { locked--; shares.unlock(found.share); syncHostCriticalDepth(); }
+  checkCgroupGate();
   dispatchSignals();
   return result;
 }
@@ -2394,10 +2405,114 @@ function dispatchSignals(interruptible = false) {
   return handled;
 }
 
+let freezeAckedGen = 0;
+let freezeParked = false;
+let lastCpuSliceMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+let reservedCpuSliceUsec = 0;
+let inCpuSliceGate = false;
+
+function nowMonoMs() {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+function checkCgroupGate() {
+  if (!control || exiting || control.length <= WORD_THREAD_STATE) return;
+  const sigWord = Atomics.load(control, 0);
+  if (sigWord & KILLED) { flush(); throw killedBy(sigWord & 0xff); }
+  // Deadlock-free critical-section guard: NEVER park while holding shared file locks or host RPCs!
+  if (locked > 0 || inHost || inCpuSliceGate) return;
+  let flags = Atomics.load(control, WORD_EXEC_FLAGS);
+  if (flags & EXEC_KILLED) {
+    const w = Atomics.load(control, 0);
+    flush();
+    throw killedBy((w & 0xff) || 9);
+  }
+  if (flags & EXEC_FREEZE_REQ) {
+    flush();
+    while ((flags = Atomics.load(control, WORD_EXEC_FLAGS)) & EXEC_FREEZE_REQ) {
+      const w = Atomics.load(control, 0);
+      if (w & KILLED) {
+        if (freezeParked) {
+          freezeParked = false;
+          postMessage({ cgroupFreezeAck: { gen: Atomics.load(control, WORD_SCHED_GEN), parked: false } });
+        }
+        throw killedBy(w & 0xff);
+      }
+      const fgen = Atomics.load(control, WORD_SCHED_GEN);
+      if (!freezeParked || freezeAckedGen !== fgen) {
+        freezeParked = true;
+        freezeAckedGen = fgen;
+        Atomics.store(control, WORD_FREEZE_ACK_GEN, fgen);
+        postMessage({ cgroupFreezeAck: { gen: fgen, parked: true } });
+      }
+      const seen = Atomics.load(control, WORD_WAKE_SEQ);
+      Atomics.wait(control, WORD_WAKE_SEQ, seen, 20);
+    }
+    if (freezeParked) {
+      freezeParked = false;
+      const fgen = Atomics.load(control, WORD_SCHED_GEN);
+      Atomics.store(control, WORD_FREEZE_ACK_GEN, fgen);
+      postMessage({ cgroupFreezeAck: { gen: fgen, parked: false } });
+    }
+    // Never bill frozen park duration as CPU execution.
+    lastCpuSliceMs = nowMonoMs();
+  }
+  // Cooperative browser CPU quota/weight slice gate (runs at execution checkpoints & syscall
+  // boundaries whenever a slice expires or EXEC_THROTTLED is latched).
+  const elapsedMs = nowMonoMs() - lastCpuSliceMs;
+  flags = Atomics.load(control, WORD_EXEC_FLAGS);
+  if (channel && (elapsedMs >= 4 || (flags & EXEC_THROTTLED))) {
+    inCpuSliceGate = true;
+    try {
+      let userUsec = Math.min(100_000, Math.max(0, Math.round(elapsedMs * 1000)));
+      let reserved = reservedCpuSliceUsec;
+      reservedCpuSliceUsec = 0;
+      for (;;) {
+        const w = Atomics.load(control, 0);
+        if (w & KILLED) { flush(); throw killedBy(w & 0xff); }
+        const curFlags = Atomics.load(control, WORD_EXEC_FLAGS);
+        if (curFlags & EXEC_FREEZE_REQ) {
+          inCpuSliceGate = false;
+          checkCgroupGate();
+          return;
+        }
+        const slice = host('cgroup_slice', {
+          user_usec: userUsec,
+          system_usec: 0,
+          reserved_slice_usec: reserved,
+          quantum_usec: 4000,
+        });
+        userUsec = 0;
+        reserved = 0;
+        if (!slice || slice.granted !== false) {
+          reservedCpuSliceUsec = Number(slice?.slice_usec ?? 4000);
+          lastCpuSliceMs = nowMonoMs();
+          break;
+        }
+        const waitMs = Math.max(1, Math.min(50, Math.ceil(Number(slice.wait_usec ?? 4000) / 1000)));
+        const seen = Atomics.load(control, WORD_WAKE_SEQ);
+        Atomics.wait(control, WORD_WAKE_SEQ, seen, waitMs);
+      }
+    } finally {
+      inCpuSliceGate = false;
+    }
+  } else {
+    while ((flags = Atomics.load(control, WORD_EXEC_FLAGS)) & EXEC_THROTTLED) {
+      const w = Atomics.load(control, 0);
+      if (w & KILLED) { flush(); throw killedBy(w & 0xff); }
+      if (flags & EXEC_FREEZE_REQ) { checkCgroupGate(); return; }
+      const seen = Atomics.load(control, WORD_WAKE_SEQ);
+      Atomics.wait(control, WORD_WAKE_SEQ, seen, 10);
+    }
+  }
+}
+
 function pause(interruptible = false) {
   if (!control || exiting) return;
   let word = Atomics.load(control, 0);
   if (word & KILLED) { flush(); throw killedBy(word & 0xff); }
+  checkCgroupGate();
+  word = Atomics.load(control, 0);
   if (word === 0) { dispatchSignals(interruptible); word = Atomics.load(control, 0); if (word === 0) return; }
   if (word & KILLED) { flush(); throw killedBy(word & 0xff); }
   flush();
@@ -2408,6 +2523,7 @@ function pause(interruptible = false) {
     Atomics.wait(control, 0, word);
   }
   postMessage({ continued: true });
+  checkCgroupGate();
   dispatchSignals(interruptible);
 }
 
@@ -2438,12 +2554,13 @@ function host(type, args, response = channel, transfer) {
     postMessage(message);
   }
   inHost = true;
+  syncHostCriticalDepth();
   try {
     while (Atomics.load(response.state, 0) === 0) {
       if (Atomics.wait(response.state, 0, 0, 200) === 'timed-out') pause();
     }
     return decodeChannelReply(response);
-  } finally { inHost = false; }
+  } finally { inHost = false; syncHostCriticalDepth(); }
 }
 const hostErrno = reply => { if (reply?.errno) throw new Errno(ERRNO[reply.errno] ?? EIO); return reply; };
 
@@ -3116,6 +3233,10 @@ const resourceImports = {
   memory_grow_post: (_, result) => {
     if (result === -1 && growReserved) reserveMemory(linearBytes - growReserved);
     growReserved = 0; return result;
+  },
+  execution_checkpoint: () => {
+    checkCgroupGate();
+    pause();
   },
 };
 

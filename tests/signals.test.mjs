@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Signals, bit, CONTROL_WORDS } from '../web/wasi/signals.mjs';
+import {
+  Signals, bit, CONTROL_WORDS,
+  WORD_EXEC_FLAGS, WORD_SCHED_GEN, WORD_WAKE_SEQ, WORD_FREEZE_ACK_GEN, WORD_THREAD_STATE,
+  EXEC_THROTTLED, EXEC_FREEZE_REQ, EXEC_KILLED,
+} from '../web/wasi/signals.mjs';
 import { Pipe, pipeBuffer } from '../web/wasi/pipe.js';
 const fresh = state => new Signals(new Int32Array(new SharedArrayBuffer(4 * CONTROL_WORDS)), state);
 
@@ -66,4 +70,23 @@ test('an interrupted pipe write reports bytes already transferred without duplic
   assert.deepEqual(pipe.read(64), data.slice(0, 64));
   pipe.closeReader();
   assert.deepEqual(pipe.write(data), { written: 0, broken: true });
+});
+
+test('cgroup v2 execution gate words coexist cleanly with signal control words 0..4', () => {
+  assert.equal(CONTROL_WORDS, 12);
+  const words = new Int32Array(new SharedArrayBuffer(4 * CONTROL_WORDS));
+  const signals = new Signals(words);
+  signals.queue(15);
+  Atomics.store(words, WORD_SCHED_GEN, 7);
+  Atomics.or(words, WORD_EXEC_FLAGS, EXEC_FREEZE_REQ | EXEC_THROTTLED);
+  Atomics.store(words, WORD_FREEZE_ACK_GEN, 7);
+  Atomics.store(words, WORD_THREAD_STATE, 1);
+  Atomics.add(words, WORD_WAKE_SEQ, 1);
+  assert.equal(signals.take().n, 15);
+  assert.equal(Atomics.load(words, WORD_EXEC_FLAGS), EXEC_FREEZE_REQ | EXEC_THROTTLED);
+  assert.equal(Atomics.load(words, WORD_SCHED_GEN), 7);
+  assert.equal(Atomics.load(words, WORD_FREEZE_ACK_GEN), 7);
+  assert.equal(Atomics.load(words, WORD_THREAD_STATE), 1);
+  assert.equal(Atomics.load(words, WORD_WAKE_SEQ), 1);
+  assert.equal(EXEC_KILLED, 4);
 });

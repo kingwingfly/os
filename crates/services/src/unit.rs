@@ -101,6 +101,8 @@ pub struct ResourceLimits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_max: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_weight: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_max: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pids_max: Option<u32>,
@@ -108,15 +110,19 @@ pub struct ResourceLimits {
     pub io_read_bps: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_write_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub io_max: Vec<String>,
 }
 
 impl ResourceLimits {
     pub fn is_empty(&self) -> bool {
         self.cpu_max.is_none()
+            && self.cpu_weight.is_none()
             && self.memory_max.is_none()
             && self.pids_max.is_none()
             && self.io_read_bps.is_none()
             && self.io_write_bps.is_none()
+            && self.io_max.is_empty()
     }
 }
 
@@ -742,6 +748,14 @@ impl UnitSpec {
                     self.name
                 ));
             }
+            if let Some(cpu_weight) = limits.cpu_weight
+                && !(1..=10_000).contains(&cpu_weight)
+            {
+                return Err(format!(
+                    "{}: grant.limits.cpu_weight must be within 1..=10000",
+                    self.name
+                ));
+            }
             if limits.memory_max == Some(0) {
                 return Err(format!(
                     "{}: grant.limits.memory_max must be greater than 0",
@@ -753,6 +767,23 @@ impl UnitSpec {
                     "{}: grant.limits io bps limits must be greater than 0",
                     self.name
                 ));
+            }
+            if limits.io_max.len() > 16 {
+                return Err(format!(
+                    "{}: grant.limits.io_max supports at most 16 entries",
+                    self.name
+                ));
+            }
+            for rule in &limits.io_max {
+                if rule.trim().is_empty()
+                    || rule.contains('\0')
+                    || rule.bytes().any(|b| b.is_ascii_control())
+                {
+                    return Err(format!(
+                        "{}: invalid grant.limits.io_max rule '{rule}'",
+                        self.name
+                    ));
+                }
             }
         }
         match self.kind {
@@ -876,10 +907,12 @@ mod tests {
         ok.grant.devices = vec!["null".into(), "zero".into()];
         ok.grant.limits = Some(ResourceLimits {
             cpu_max: Some("max 100000".into()),
+            cpu_weight: Some(250),
             memory_max: Some(16 * 1024 * 1024),
             pids_max: Some(32),
             io_read_bps: Some(1024),
             io_write_bps: None,
+            io_max: vec!["254:0 rbps=2048 riops=100".into()],
         });
         assert!(ok.validate().is_ok());
         assert!(ok.authorize_for_manager(0).is_ok());

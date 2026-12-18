@@ -2625,6 +2625,23 @@ function boot(bootOverride = null) {
       }
     }
     self.kernel = kernel;
+    if (typeof kernel.set_cgroup_effect_handler === 'function') {
+      kernel.set_cgroup_effect_handler(payload => {
+        try {
+          const effects = JSON.parse(payload);
+          if (typeof guiExecutor?.applyCgroupEffects === 'function') {
+            guiExecutor.applyCgroupEffects(effects);
+          } else if (typeof globalThis.onKernelCgroupEffects === 'function') {
+            globalThis.onKernelCgroupEffects(effects);
+          } else {
+            void import(asset('/executor-host.js'))
+              .then(exec => exec?.applyCgroupEffects?.(effects))
+              .catch(() => {});
+          }
+          if (effects?.signals?.length) scheduleKillReconcile();
+        } catch { /* ignore malformed effect payload */ }
+      });
+    }
     if (!self.kernelRequest) {
       self.kernelRequest = async (type, args) => {
         const run = () => dispatch({ type, args }, kernelId, '', true);
@@ -8120,6 +8137,9 @@ async function dispatch(message, host, tab, internal = false) {
     case 'cgroup_remove': return JSON.parse(await kernel.cgroup_remove(args.path));
     case 'cgroup_stat': return JSON.parse(await kernel.cgroup_stat(args.path));
     case 'cgroup_list': return JSON.parse(await kernel.cgroup_list(args.path ?? '/'));
+    case 'ack_freeze': await kernel.ack_freeze(args.pid, BigInt(args.freeze_gen ?? 0), !!args.parked); return null;
+    case 'request_cpu_slice': return JSON.parse(kernel.request_cpu_slice(args.pid, BigInt(args.quantum_usec ?? 4000)));
+    case 'account_cpu_execution': kernel.account_cpu_execution(args.pid, BigInt(args.user_usec ?? 0), BigInt(args.system_usec ?? 0), BigInt(args.reserved_slice_usec ?? 0)); return null;
     case 'cloud_renew': await kernel.cloud_renew(); return null;
     case 'boot_vfs': {
       // B2: Check committed IDB trust/install state LIVE both BEFORE and AFTER async host resets

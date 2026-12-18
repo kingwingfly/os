@@ -617,13 +617,29 @@ fn cgroup2_supports_mkdir_rmdir_controls_pid_attach_and_delegation() {
         read_text(&vfs, 10, "/sys/fs/cgroup/user/work/memory.max").unwrap(),
         "67108864\n"
     );
+    write_text(&vfs, 10, "/sys/fs/cgroup/user/work/cpu.max", "50000 100000\n").unwrap();
     assert_eq!(
-        write_text(&vfs, 10, "/sys/fs/cgroup/user/work/cpu.max", "50000 100000\n"),
-        Err(Errno::EOPNOTSUPP)
+        read_text(&vfs, 10, "/sys/fs/cgroup/user/work/cpu.max").unwrap(),
+        "50000 100000\n"
+    );
+    write_text(&vfs, 10, "/sys/fs/cgroup/user/work/cpu.weight", "250\n").unwrap();
+    assert_eq!(
+        read_text(&vfs, 10, "/sys/fs/cgroup/user/work/cpu.weight").unwrap(),
+        "250\n"
+    );
+    write_text(&vfs, 10, "/sys/fs/cgroup/user/work/cgroup.freeze", "1\n").unwrap();
+    assert_eq!(
+        read_text(&vfs, 10, "/sys/fs/cgroup/user/work/cgroup.freeze").unwrap(),
+        "1\n"
     );
     assert_eq!(
-        write_text(&vfs, 10, "/sys/fs/cgroup/user/work/cgroup.freeze", "1\n"),
-        Err(Errno::EOPNOTSUPP)
+        read_text(&vfs, 10, "/sys/fs/cgroup/user/work/cgroup.events").unwrap(),
+        "populated 0\nfrozen 1\n"
+    );
+    write_text(&vfs, 10, "/sys/fs/cgroup/user/work/cgroup.freeze", "0\n").unwrap();
+    assert_eq!(
+        read_text(&vfs, 10, "/sys/fs/cgroup/user/work/cgroup.events").unwrap(),
+        "populated 0\nfrozen 0\n"
     );
 
     write_text(&vfs, 10, "/sys/fs/cgroup/user/work/cgroup.procs", "10\n").unwrap();
@@ -762,17 +778,17 @@ fn cgroup2_separates_controllers_from_subtree_control_and_tracks_per_device_io_m
     .unwrap();
     assert_eq!(
         read_text(&vfs, 1, "/sys/fs/cgroup/user/parent/io.max").unwrap(),
-        "8:0 rbps=4096 wbps=8192\n259:0 rbps=1024 wbps=max\n"
+        "8:0 rbps=4096 wbps=8192 riops=max wiops=max\n259:0 rbps=1024 wbps=max riops=max wiops=max\n"
     );
     write_text(&vfs, 1, "/sys/fs/cgroup/user/parent/io.max", "8:0 rbps=max\n").unwrap();
     assert_eq!(
         read_text(&vfs, 1, "/sys/fs/cgroup/user/parent/io.max").unwrap(),
-        "8:0 rbps=max wbps=8192\n259:0 rbps=1024 wbps=max\n"
+        "8:0 rbps=max wbps=8192 riops=max wiops=max\n259:0 rbps=1024 wbps=max riops=max wiops=max\n"
     );
     write_text(&vfs, 1, "/sys/fs/cgroup/user/parent/io.max", "8:0 wbps=max\n").unwrap();
     assert_eq!(
         read_text(&vfs, 1, "/sys/fs/cgroup/user/parent/io.max").unwrap(),
-        "259:0 rbps=1024 wbps=max\n"
+        "259:0 rbps=1024 wbps=max riops=max wiops=max\n"
     );
 }
 
@@ -951,4 +967,213 @@ fn kern_mount_pipefs_sockfs_nsfs_and_all_anon_inodefs_objects() {
     run(vfs.close(1, pfd)).unwrap();
 
     assert_eq!(vfs.kern_mounts().anon_inodefs.live_inodes(), 0);
+}
+
+#[test]
+fn cgroup2_full_control_files_and_vfs_io_hook_pacing_accounting() {
+    use os_vfs::VfsIoHook;
+    use std::cell::RefCell;
+
+    const O_NONBLOCK: u32 = 0o4000;
+
+    struct RecordingIoHook {
+        nonblock_throttle: Cell<bool>,
+        paced: RefCell<Vec<(u32, String, bool, u64, bool)>>,
+        recorded: RefCell<Vec<(u32, String, bool, u64)>>,
+    }
+
+    impl VfsIoHook for RecordingIoHook {
+        fn pace_io<'a>(
+            &'a self,
+            pid: u32,
+            dev_key: &'a str,
+            is_write: bool,
+            bytes: u64,
+            nonblock: bool,
+        ) -> os_vfs::BoxFuture<'a, ()> {
+            self.paced
+                .borrow_mut()
+                .push((pid, dev_key.to_owned(), is_write, bytes, nonblock));
+            let fail = nonblock && self.nonblock_throttle.get();
+            Box::pin(async move {
+                if fail {
+                    Err(Errno::EAGAIN)
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn record_io(&self, pid: u32, dev_key: &str, is_write: bool, bytes: u64) {
+            self.recorded
+                .borrow_mut()
+                .push((pid, dev_key.to_owned(), is_write, bytes));
+        }
+    }
+
+    let clock: Rc<dyn Fn() -> (u64, u32)> = Rc::new(|| (1_700_000_000, 0));
+    let factory = Rc::new(DefaultFilesystemFactory::new(Rc::clone(&clock)));
+    let root_fs = Rc::new(MemFs::new(
+        FsId("root".into()),
+        1,
+        0,
+        0,
+        0o755,
+        Box::new(|| (1_700_000_000, 0)),
+    ));
+    let vfs = run(Vfs::boot(
+        "inst-cg-io",
+        Rc::new(MountBacking::new(root_fs, FsType::TmpFs)),
+        "tmpfs",
+        factory,
+    ))
+    .unwrap();
+    run(vfs.mkdirat(1, StartAnchor::Root, "/proc", 0o555)).unwrap();
+    run(vfs.mkdirat(1, StartAnchor::Root, "/sys", 0o555)).unwrap();
+    run(vfs.mkdirat(1, StartAnchor::Root, "/tmp", 0o1777)).unwrap();
+    let sys_ns = vfs.system_namespace();
+    let cred = Cred::root();
+    let ts = Timespec {
+        sec: 1_700_000_000,
+        nsec: 0,
+    };
+    let proc_fs = Rc::new(ProcFs::new(FsId("proc".into()), ts, EmptyProcProvider));
+    proc_fs.bind_bridge(vfs.proc_bridge());
+    run(vfs.mount_on_namespace(
+        &sys_ns,
+        &cred,
+        Rc::new(MountBacking::new(proc_fs as Rc<dyn Filesystem>, FsType::Proc)),
+        None,
+        "proc",
+        "/proc",
+        MountFlags::default(),
+        0,
+        None,
+    ))
+    .unwrap();
+    let sys_fs = Rc::new(new_sysfs(FsId("sysfs".into()), ts, MockSysProvider));
+    run(vfs.mount_on_namespace(
+        &sys_ns,
+        &cred,
+        Rc::new(MountBacking::new(sys_fs as Rc<dyn Filesystem>, FsType::SysFs)),
+        None,
+        "sysfs",
+        "/sys",
+        MountFlags::default(),
+        0,
+        None,
+    ))
+    .unwrap();
+    let cg_fs = Rc::new(CgroupFs::new(
+        FsId("cgroup2".into()),
+        ts,
+        Rc::new(InMemoryCgroupBridge::new()),
+    ));
+    run(vfs.mount_on_namespace(
+        &sys_ns,
+        &cred,
+        Rc::new(MountBacking::new(cg_fs as Rc<dyn Filesystem>, FsType::Cgroup2)),
+        None,
+        "cgroup2",
+        "/sys/fs/cgroup",
+        MountFlags::default(),
+        0,
+        None,
+    ))
+    .unwrap();
+
+    let hook = Rc::new(RecordingIoHook {
+        nonblock_throttle: Cell::new(false),
+        paced: RefCell::new(Vec::new()),
+        recorded: RefCell::new(Vec::new()),
+    });
+    vfs.set_io_hook(Rc::clone(&hook) as Rc<dyn VfsIoHook>);
+
+    // 1. Verify all cgroup v2 control files exist and enforce real semantics via `/sys/fs/cgroup`.
+    run(vfs.mkdirat(1, StartAnchor::Root, "/sys/fs/cgroup/user/sub", 0o755)).unwrap();
+    write_text(&vfs, 1, "/sys/fs/cgroup/user/sub/cpu.max", "25000 100000\n").unwrap();
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/fs/cgroup/user/sub/cpu.max").unwrap(),
+        "25000 100000\n"
+    );
+    write_text(&vfs, 1, "/sys/fs/cgroup/user/sub/cpu.weight", "400\n").unwrap();
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/fs/cgroup/user/sub/cpu.weight").unwrap(),
+        "400\n"
+    );
+    let cpu_stat = read_text(&vfs, 1, "/sys/fs/cgroup/user/sub/cpu.stat").unwrap();
+    assert!(cpu_stat.contains("usage_usec 0\n") && cpu_stat.contains("nr_throttled 0\n"));
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/fs/cgroup/user/sub/memory.peak").unwrap(),
+        "0\n"
+    );
+    let mem_ev = read_text(&vfs, 1, "/sys/fs/cgroup/user/sub/memory.events").unwrap();
+    assert!(mem_ev.contains("max 0\n") && mem_ev.contains("oom_kill 0\n"));
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/fs/cgroup/user/sub/pids.events").unwrap(),
+        "max 0\n"
+    );
+    assert_eq!(read_text(&vfs, 1, "/sys/fs/cgroup/user/sub/io.stat").unwrap(), "");
+
+    // `cgroup.freeze` propagates to child cgroup and updates `cgroup.events frozen`.
+    run(vfs.mkdirat(1, StartAnchor::Root, "/sys/fs/cgroup/user/sub/leaf", 0o755)).unwrap();
+    write_text(&vfs, 1, "/sys/fs/cgroup/user/sub/cgroup.freeze", "1\n").unwrap();
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/fs/cgroup/user/sub/cgroup.freeze").unwrap(),
+        "1\n"
+    );
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/fs/cgroup/user/sub/cgroup.events").unwrap(),
+        "populated 0\nfrozen 1\n"
+    );
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/fs/cgroup/user/sub/leaf/cgroup.events").unwrap(),
+        "populated 0\nfrozen 1\n"
+    );
+
+    // `io.max` supports rbps, wbps, riops, wiops!
+    write_text(
+        &vfs,
+        1,
+        "/sys/fs/cgroup/user/sub/io.max",
+        "254:0 rbps=8192 wbps=4096 riops=20 wiops=10\n",
+    )
+    .unwrap();
+    assert_eq!(
+        read_text(&vfs, 1, "/sys/fs/cgroup/user/sub/io.max").unwrap(),
+        "254:0 rbps=8192 wbps=4096 riops=20 wiops=10\n"
+    );
+
+    // 2. Pseudo-FS (`/sys/fs/cgroup`, `/proc`) MUST NOT trigger `VfsIoHook`!
+    assert!(
+        hook.paced.borrow().is_empty() && hook.recorded.borrow().is_empty(),
+        "cgroupfs reads/writes must not be charged to VfsIoHook"
+    );
+    let _ = read_text(&vfs, 1, "/proc/uptime").unwrap();
+    assert!(hook.paced.borrow().is_empty());
+
+    // 3. Regular non-pseudo file I/O invokes `pace_io` + `record_io` and honors `O_NONBLOCK` `EAGAIN`!
+    let fd = run(vfs.openat(
+        1,
+        StartAnchor::Root,
+        "/tmp/io-hook-test.bin",
+        abi::O_CREAT | abi::O_RDWR | abi::O_TRUNC | O_NONBLOCK,
+        0o644,
+    ))
+    .unwrap();
+    assert_eq!(run(vfs.write(1, fd, b"payload-1234")).unwrap(), 12);
+    assert_eq!(hook.paced.borrow().len(), 1);
+    assert_eq!(hook.recorded.borrow().len(), 1);
+    assert_eq!(hook.recorded.borrow()[0].0, 1);
+    assert!(hook.recorded.borrow()[0].2); // is_write
+    assert_eq!(hook.recorded.borrow()[0].3, 12);
+
+    hook.nonblock_throttle.set(true);
+    assert_eq!(run(vfs.write(1, fd, b"blocked")), Err(Errno::EAGAIN));
+    assert_eq!(
+        hook.recorded.borrow().len(),
+        1,
+        "EAGAIN-throttled transfer must not charge record_io"
+    );
+    run(vfs.close(1, fd)).unwrap();
 }

@@ -340,6 +340,73 @@ pub struct SoftRebootCheckView {
     pub reason: Option<String>,
 }
 
+/// Live cgroup v2 telemetry attached to a managed unit (`UnitStatus.resources`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitResourcesView {
+    pub cpu_usage_usec: u64,
+    pub cpu_nr_throttled: u64,
+    pub cpu_throttled_usec: u64,
+    pub memory_current: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_max: Option<u64>,
+    pub memory_peak: u64,
+    pub pids_current: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids_max: Option<u64>,
+    pub io_rbytes: u64,
+    pub io_wbytes: u64,
+    pub frozen: bool,
+}
+
+/// Live cgroup v2 directory snapshot projected from `/sys/fs/cgroup`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CgroupNodeView {
+    pub path: String,
+    pub depth: usize,
+    pub populated: bool,
+    pub frozen: bool,
+    pub cpu_max: String,
+    pub cpu_weight: u32,
+    pub cpu_usage_usec: u64,
+    pub cpu_user_usec: u64,
+    pub cpu_system_usec: u64,
+    pub cpu_nr_periods: u64,
+    pub cpu_nr_throttled: u64,
+    pub cpu_throttled_usec: u64,
+    pub memory_current: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_max: Option<u64>,
+    pub memory_peak: u64,
+    pub memory_oom_kills: u64,
+    pub pids_current: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids_max: Option<u64>,
+    pub pids_events_max: u64,
+    pub io_rbytes: u64,
+    pub io_wbytes: u64,
+    pub io_rios: u64,
+    pub io_wios: u64,
+    pub direct_procs: Vec<u32>,
+}
+
+/// Summary of the live `/sys/fs/cgroup` v2 hierarchy surfaced in Overview.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CgroupsView {
+    pub available: bool,
+    pub total_groups: usize,
+    pub frozen_groups: usize,
+    pub root_memory_current: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_memory_max: Option<u64>,
+    pub root_pids_current: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_pids_max: Option<u64>,
+    pub root_cpu_usage_usec: u64,
+    pub root_io_rbytes: u64,
+    pub root_io_wbytes: u64,
+    pub nodes: Vec<CgroupNodeView>,
+}
+
 /// Tab 1 (Overview) state snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverviewView {
@@ -354,6 +421,8 @@ pub struct OverviewView {
     pub tpm2: Option<Tpm2StatusView>,
     pub tpm2_error: Option<SubsystemError>,
     pub last_soft_reboot_check: Option<SoftRebootCheckView>,
+    #[serde(default)]
+    pub cgroups: CgroupsView,
 }
 
 /// Single unit row from `io.systemd.Manager.ListUnits`.
@@ -368,6 +437,10 @@ pub struct UnitRowView {
     pub status_text: Option<String>,
     pub last_error: Option<String>,
     pub critical_stop: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<UnitResourcesView>,
 }
 
 /// Tab 2 (Services) state snapshot.
@@ -710,6 +783,23 @@ pub fn parse_unit_row(val: &Value) -> Option<UnitRowView> {
     let status_text = opt_str_nonempty(val, "status_text");
     let last_error = opt_str_nonempty(val, "last_error");
     let critical_stop = is_critical_stop_unit(&name);
+    let cgroup = opt_str_nonempty(val, "cgroup");
+    let resources = val.get("resources").and_then(Value::as_object).map(|r| {
+        let g = |k: &str| r.get(k).and_then(Value::as_u64).unwrap_or(0);
+        UnitResourcesView {
+            cpu_usage_usec: g("cpu_usage_usec"),
+            cpu_nr_throttled: g("cpu_nr_throttled"),
+            cpu_throttled_usec: g("cpu_throttled_usec"),
+            memory_current: g("memory_current"),
+            memory_max: r.get("memory_max").and_then(Value::as_u64),
+            memory_peak: g("memory_peak"),
+            pids_current: g("pids_current"),
+            pids_max: r.get("pids_max").and_then(Value::as_u64),
+            io_rbytes: g("io_rbytes"),
+            io_wbytes: g("io_wbytes"),
+            frozen: r.get("frozen").and_then(Value::as_bool).unwrap_or(false),
+        }
+    });
     Some(UnitRowView {
         name,
         kind,
@@ -720,6 +810,8 @@ pub fn parse_unit_row(val: &Value) -> Option<UnitRowView> {
         status_text,
         last_error,
         critical_stop,
+        cgroup,
+        resources,
     })
 }
 
@@ -1251,6 +1343,187 @@ pub struct RefreshBatch {
     pub repart_list: Result<Vec<VolumeRowView>, SubsystemError>,
     pub home_list: Result<Vec<HomeRowView>, SubsystemError>,
     pub interface_probes: Vec<LiveInterfaceProbe>,
+    pub cgroups: CgroupsView,
+}
+
+const MAX_CGROUP_SCAN_DEPTH: usize = 6;
+const MAX_CGROUP_SCAN_NODES: usize = 128;
+
+fn parse_cg_kv_u64(text: &str, key: &str) -> u64 {
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        if it.next() == Some(key)
+            && let Some(raw) = it.next()
+            && let Ok(val) = raw.parse::<u64>()
+        {
+            return val;
+        }
+    }
+    0
+}
+
+fn parse_cg_opt_limit(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "max" {
+        None
+    } else {
+        trimmed.parse::<u64>().ok()
+    }
+}
+
+/// Parse one cgroup v2 directory on disk into a [`CgroupNodeView`].
+pub fn parse_cgroup_dir(dir: &std::path::Path, rel_path: &str, depth: usize) -> CgroupNodeView {
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+    let cpu_stat = read("cpu.stat");
+    let mem_events = read("memory.events");
+    let pids_events = read("pids.events");
+    let cg_events = read("cgroup.events");
+    let io_stat = read("io.stat");
+    let mut io_rbytes = 0u64;
+    let mut io_wbytes = 0u64;
+    let mut io_rios = 0u64;
+    let mut io_wios = 0u64;
+    for line in io_stat.lines() {
+        for tok in line.split_whitespace().skip(1) {
+            if let Some(v) = tok.strip_prefix("rbytes=") {
+                io_rbytes = io_rbytes.saturating_add(v.parse::<u64>().unwrap_or(0));
+            } else if let Some(v) = tok.strip_prefix("wbytes=") {
+                io_wbytes = io_wbytes.saturating_add(v.parse::<u64>().unwrap_or(0));
+            } else if let Some(v) = tok.strip_prefix("rios=") {
+                io_rios = io_rios.saturating_add(v.parse::<u64>().unwrap_or(0));
+            } else if let Some(v) = tok.strip_prefix("wios=") {
+                io_wios = io_wios.saturating_add(v.parse::<u64>().unwrap_or(0));
+            }
+        }
+    }
+    let direct_procs: Vec<u32> = read("cgroup.procs")
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .collect();
+    let cpu_max = {
+        let s = read("cpu.max").trim().to_owned();
+        if s.is_empty() {
+            "max 100000".to_owned()
+        } else {
+            s
+        }
+    };
+    let cpu_weight = read("cpu.weight")
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(100);
+    CgroupNodeView {
+        path: rel_path.to_owned(),
+        depth,
+        populated: parse_cg_kv_u64(&cg_events, "populated") != 0 || !direct_procs.is_empty(),
+        frozen: parse_cg_kv_u64(&cg_events, "frozen") != 0,
+        cpu_max,
+        cpu_weight,
+        cpu_usage_usec: parse_cg_kv_u64(&cpu_stat, "usage_usec"),
+        cpu_user_usec: parse_cg_kv_u64(&cpu_stat, "user_usec"),
+        cpu_system_usec: parse_cg_kv_u64(&cpu_stat, "system_usec"),
+        cpu_nr_periods: parse_cg_kv_u64(&cpu_stat, "nr_periods"),
+        cpu_nr_throttled: parse_cg_kv_u64(&cpu_stat, "nr_throttled"),
+        cpu_throttled_usec: parse_cg_kv_u64(&cpu_stat, "throttled_usec"),
+        memory_current: read("memory.current").trim().parse::<u64>().unwrap_or(0),
+        memory_max: parse_cg_opt_limit(&read("memory.max")),
+        memory_peak: read("memory.peak").trim().parse::<u64>().unwrap_or(0),
+        memory_oom_kills: parse_cg_kv_u64(&mem_events, "oom_kill"),
+        pids_current: read("pids.current").trim().parse::<u64>().unwrap_or(0),
+        pids_max: parse_cg_opt_limit(&read("pids.max")),
+        pids_events_max: parse_cg_kv_u64(&pids_events, "max"),
+        io_rbytes,
+        io_wbytes,
+        io_rios,
+        io_wios,
+        direct_procs,
+    }
+}
+
+/// Recursively scan a cgroup v2 hierarchy root (`/sys/fs/cgroup`) with bounded depth and count,
+/// returning a deterministic sorted [`CgroupsView`] projection.
+pub fn scan_cgroup_hierarchy(root: &std::path::Path) -> CgroupsView {
+    if !root.is_dir() {
+        return CgroupsView::default();
+    }
+    let mut nodes = Vec::new();
+    fn visit(
+        dir: &std::path::Path,
+        rel_path: &str,
+        depth: usize,
+        out: &mut Vec<CgroupNodeView>,
+    ) {
+        if out.len() >= MAX_CGROUP_SCAN_NODES {
+            return;
+        }
+        out.push(parse_cgroup_dir(dir, rel_path, depth));
+        if depth >= MAX_CGROUP_SCAN_DEPTH {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut child_dirs: Vec<(String, std::path::PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let ft = e.file_type().ok()?;
+                if !ft.is_dir() {
+                    return None;
+                }
+                let name = e.file_name().to_str()?.to_owned();
+                if name.starts_with('.') {
+                    return None;
+                }
+                Some((name, e.path()))
+            })
+            .collect();
+        child_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in child_dirs {
+            if out.len() >= MAX_CGROUP_SCAN_NODES {
+                break;
+            }
+            let child_rel = if rel_path == "/" {
+                format!("/{name}")
+            } else {
+                format!("{rel_path}/{name}")
+            };
+            visit(&path, &child_rel, depth + 1, out);
+        }
+    }
+    visit(root, "/", 0, &mut nodes);
+    let frozen_groups = nodes.iter().filter(|n| n.frozen).count();
+    let (
+        root_memory_current,
+        root_memory_max,
+        root_pids_current,
+        root_pids_max,
+        root_cpu_usage_usec,
+        root_io_rbytes,
+        root_io_wbytes,
+    ) = nodes.first().map_or((0, None, 0, None, 0, 0, 0), |r| {
+        (
+            r.memory_current,
+            r.memory_max,
+            r.pids_current,
+            r.pids_max,
+            r.cpu_usage_usec,
+            r.io_rbytes,
+            r.io_wbytes,
+        )
+    });
+    CgroupsView {
+        available: true,
+        total_groups: nodes.len(),
+        frozen_groups,
+        root_memory_current,
+        root_memory_max,
+        root_pids_current,
+        root_pids_max,
+        root_cpu_usage_usec,
+        root_io_rbytes,
+        root_io_wbytes,
+        nodes,
+    }
 }
 
 /// Rendered OpenAPI 3.1.0 or `.varlink` IDL document plus summary counts.
@@ -1746,6 +2019,7 @@ impl SysmonCore {
             tpm2,
             tpm2_error,
             last_soft_reboot_check: prev_soft_reboot,
+            cgroups: batch.cgroups,
         };
         let (health, summary) =
             compute_overview_health(self.varlink_online, self.varlink_total, &overview, &self.services);
@@ -2133,6 +2407,7 @@ mod tests {
                 60001,
             ),
             interface_probes: sample_probes(ALL_SYSTEMD_INTERFACES.len()),
+            cgroups: CgroupsView::default(),
         }
     }
 
@@ -2288,6 +2563,8 @@ mod tests {
             status_text: None,
             last_error: Some("exit status 1".into()),
             critical_stop: false,
+            cgroup: None,
+            resources: None,
         });
         assert_eq!(core.overview.health, HealthLevel::Attention);
         assert_eq!(core.services.failed_count, 1);
@@ -2559,5 +2836,118 @@ mod tests {
             }
         }
         assert_eq!(reassembled.as_deref(), Some(wire.as_str()));
+    }
+
+    #[test]
+    fn sysmon_scans_cgroup_v2_hierarchy_and_projects_unit_resources() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-sysmon-cgroup-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let svc_dir = dir.join("services").join("varlinkd.service");
+        std::fs::create_dir_all(&svc_dir).unwrap();
+        std::fs::write(
+            dir.join("cpu.stat"),
+            "usage_usec 120000\nuser_usec 90000\nsystem_usec 30000\nnr_periods 10\nnr_throttled 2\nthrottled_usec 5000\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("cpu.max"), "max 100000\n").unwrap();
+        std::fs::write(dir.join("cpu.weight"), "100\n").unwrap();
+        std::fs::write(dir.join("memory.current"), "4194304\n").unwrap();
+        std::fs::write(dir.join("memory.max"), "max\n").unwrap();
+        std::fs::write(dir.join("memory.peak"), "8388608\n").unwrap();
+        std::fs::write(dir.join("memory.events"), "max 0\noom 0\noom_kill 0\n").unwrap();
+        std::fs::write(dir.join("pids.current"), "3\n").unwrap();
+        std::fs::write(dir.join("pids.max"), "max\n").unwrap();
+        std::fs::write(dir.join("pids.events"), "max 0\n").unwrap();
+        std::fs::write(dir.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        std::fs::write(dir.join("io.stat"), "254:0 rbytes=4096 wbytes=8192 rios=2 wios=4\n").unwrap();
+
+        std::fs::write(
+            svc_dir.join("cpu.stat"),
+            "usage_usec 45000\nuser_usec 40000\nsystem_usec 5000\nnr_periods 5\nnr_throttled 1\nthrottled_usec 2500\n",
+        )
+        .unwrap();
+        std::fs::write(svc_dir.join("cpu.max"), "50000 100000\n").unwrap();
+        std::fs::write(svc_dir.join("cpu.weight"), "250\n").unwrap();
+        std::fs::write(svc_dir.join("memory.current"), "1048576\n").unwrap();
+        std::fs::write(svc_dir.join("memory.max"), "16777216\n").unwrap();
+        std::fs::write(svc_dir.join("memory.peak"), "2097152\n").unwrap();
+        std::fs::write(svc_dir.join("memory.events"), "max 1\noom 1\noom_kill 1\n").unwrap();
+        std::fs::write(svc_dir.join("pids.current"), "1\n").unwrap();
+        std::fs::write(svc_dir.join("pids.max"), "16\n").unwrap();
+        std::fs::write(svc_dir.join("pids.events"), "max 2\n").unwrap();
+        std::fs::write(svc_dir.join("cgroup.events"), "populated 1\nfrozen 1\n").unwrap();
+        std::fs::write(svc_dir.join("cgroup.procs"), "42\n").unwrap();
+        std::fs::write(svc_dir.join("io.stat"), "254:0 rbytes=1024 wbytes=2048 rios=1 wios=1\n").unwrap();
+
+        let view = scan_cgroup_hierarchy(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(view.available);
+        assert_eq!(view.total_groups, 3);
+        assert_eq!(view.frozen_groups, 1);
+        assert_eq!(view.root_memory_current, 4_194_304);
+        assert_eq!(view.root_memory_max, None);
+        assert_eq!(view.root_pids_current, 3);
+        assert_eq!(view.root_cpu_usage_usec, 120_000);
+        assert_eq!(view.root_io_rbytes, 4096);
+        assert_eq!(view.root_io_wbytes, 8192);
+
+        let svc = view
+            .nodes
+            .iter()
+            .find(|n| n.path == "/services/varlinkd.service")
+            .expect("service cgroup node present");
+        assert!(svc.frozen);
+        assert!(svc.populated);
+        assert_eq!(svc.cpu_max, "50000 100000");
+        assert_eq!(svc.cpu_weight, 250);
+        assert_eq!(svc.cpu_nr_throttled, 1);
+        assert_eq!(svc.memory_current, 1_048_576);
+        assert_eq!(svc.memory_max, Some(16_777_216));
+        assert_eq!(svc.memory_peak, 2_097_152);
+        assert_eq!(svc.memory_oom_kills, 1);
+        assert_eq!(svc.pids_current, 1);
+        assert_eq!(svc.pids_max, Some(16));
+        assert_eq!(svc.pids_events_max, 2);
+        assert_eq!(svc.direct_procs, vec![42]);
+
+        // Also verify `parse_unit_row` extracts `cgroup` and `resources` from Varlink `UnitStatus`.
+        let unit = parse_unit_row(&json!({
+            "name": "varlinkd.service",
+            "kind": "service",
+            "state": "active",
+            "enabled": true,
+            "pid": 42,
+            "attempts": 1,
+            "status_text": "ready",
+            "last_error": null,
+            "cgroup": "/services/varlinkd.service",
+            "resources": {
+                "cpu_usage_usec": 45000,
+                "cpu_nr_throttled": 1,
+                "cpu_throttled_usec": 2500,
+                "memory_current": 1048576,
+                "memory_max": 16777216,
+                "memory_peak": 2097152,
+                "pids_current": 1,
+                "pids_max": 16,
+                "io_rbytes": 1024,
+                "io_wbytes": 2048,
+                "frozen": true
+            }
+        }))
+        .expect("parse UnitStatus with resources");
+        assert_eq!(unit.cgroup.as_deref(), Some("/services/varlinkd.service"));
+        let res = unit.resources.expect("unit resources");
+        assert_eq!(res.cpu_usage_usec, 45_000);
+        assert_eq!(res.memory_max, Some(16_777_216));
+        assert_eq!(res.pids_max, Some(16));
+        assert!(res.frozen);
     }
 }

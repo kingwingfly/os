@@ -11,10 +11,17 @@
 //! - Dropping local privilege via `set_cred` clears any ambient `RemoteCredRef` unless an explicit
 //!   lower-identity remote credential is passed, returning any token whose last live local holder
 //!   just dropped it so the host revokes it immediately over `ServiceAuth v2`.
+use crate::cgroup_accounting::{
+    CgroupEffectBatch, CgroupId, CpuStat, FreezeTransition, IoDirection, IoPaceDecision,
+    IoPolicyChange, IoStat, LocalIoPacer, MemoryEvents, OomKillEvent, PidsEvents,
+};
 use crate::local_cgroups::{
-    CgroupSetEffect, CgroupTable, align_memory, normalize_cgroup_path, runtime_enforces_memory,
+    CgroupSetEffect, CgroupTable, align_memory, ancestors, normalize_cgroup_path,
+    runtime_enforces_memory,
 };
 use crate::registry::{in_subtree, may_manage_process};
+use crate::scheduler::{CgroupSchedNode, CgroupScheduler, SliceDecision};
+use crate::watch::{IN_DELETE_SELF, IN_MODIFY, LocalWatchTable};
 use abi::auth_v2::RemoteScope;
 use abi::contract::InstanceIdentity;
 use abi::{
@@ -163,6 +170,12 @@ pub struct LocalProc {
     last_stop_seq: u64,
     reported_stop_seq: u64,
     last_cont_seq: u64,
+    /// Last cgroup freeze generation acknowledged by this process at a safe (non-critical) point.
+    pub freeze_ack_gen: u64,
+    /// True while this process is parked acknowledging its cgroup's effective freeze.
+    pub frozen_parked: bool,
+    /// Nesting depth inside host/kernel/VFS critical sections; MUST be 0 before parking on freeze.
+    pub host_critical_depth: u32,
 }
 
 impl LocalProc {
@@ -327,17 +340,27 @@ pub enum WaitOutcome {
 /// Live snapshot of a single cgroup v2 directory for `cgroup2` (`CgroupFs`) rendering.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CgroupSnapshot {
+    pub id: u64,
+    pub generation: u64,
     pub path: String,
     pub owner_uid: u32,
     pub controllers: String,
     pub subtree_control: String,
     pub pids_current: u64,
     pub pids_max: Option<u32>,
+    pub pids_events: PidsEvents,
     pub memory_current: u64,
     pub memory_max: Option<u64>,
+    pub memory_peak: u64,
+    pub memory_events: MemoryEvents,
     pub io_max: Option<String>,
+    pub io_stat: IoStat,
     pub cpu_max: Option<String>,
     pub cpu_weight: u32,
+    pub cpu_stat: CpuStat,
+    /// Local freeze state written to `cgroup.freeze` (`0` or `1`).
+    pub requested_freeze: bool,
+    /// Effective acknowledged freeze state reported in `cgroup.events frozen`.
     pub frozen: bool,
     pub devices_allow: Vec<String>,
     pub devices_deny: Vec<String>,
@@ -377,6 +400,9 @@ pub struct LocalProcessTable {
     procs: BTreeMap<u32, LocalProc>,
     host_wait_grace_until_ms: BTreeMap<u32, u64>,
     cgroups: CgroupTable,
+    scheduler: CgroupScheduler,
+    io_pacer: LocalIoPacer,
+    watches: LocalWatchTable,
     closed_scopes: BTreeSet<String>,
     /// PIDs whose cached remote bearer was cleared mid-refresh (`clear_remote_for_refresh`) while
     /// retaining `cloud_access = true` (or an affirmative `NetEgress`/`Overlay` table cap), mapped
@@ -428,6 +454,9 @@ impl LocalProcessTable {
             procs: BTreeMap::new(),
             host_wait_grace_until_ms: BTreeMap::new(),
             cgroups: CgroupTable::new(),
+            scheduler: CgroupScheduler::new(),
+            io_pacer: LocalIoPacer::new(),
+            watches: LocalWatchTable::new(),
             closed_scopes: BTreeSet::new(),
             refresh_pending_pids: BTreeMap::new(),
         }
@@ -456,6 +485,266 @@ impl LocalProcessTable {
 
     pub fn cgroups(&self) -> &CgroupTable {
         &self.cgroups
+    }
+
+    pub fn scheduler(&self) -> &CgroupScheduler {
+        &self.scheduler
+    }
+
+    pub fn scheduler_mut(&mut self) -> &mut CgroupScheduler {
+        &mut self.scheduler
+    }
+
+    pub fn io_pacer(&self) -> &LocalIoPacer {
+        &self.io_pacer
+    }
+
+    pub fn io_pacer_mut(&mut self) -> &mut LocalIoPacer {
+        &mut self.io_pacer
+    }
+
+    pub fn watches(&self) -> &LocalWatchTable {
+        &self.watches
+    }
+
+    pub fn watches_mut(&mut self) -> &mut LocalWatchTable {
+        &mut self.watches
+    }
+
+    /// Return `(effective_freeze_requested, freeze_gen)` for `pid`'s current cgroup.
+    pub fn proc_freeze_target(&self, pid: u32) -> Option<(bool, u64)> {
+        let p = self.procs.get(&pid)?;
+        if p.state == ProcState::Zombie {
+            return None;
+        }
+        let cg = self.cgroups.get(&p.cgroup)?;
+        Some((cg.effective_freeze_requested(), cg.freeze_gen))
+    }
+
+    /// Enter a host/kernel/VFS critical section for `pid`, preventing freeze/throttle parking
+    /// until the matching [`Self::exit_host_critical`] unwinds depth back to `0`.
+    pub fn enter_host_critical(&mut self, pid: u32) -> Result<u32, Error> {
+        let p = self.procs.get_mut(&pid).ok_or(Errno::ESRCH)?;
+        p.host_critical_depth = p.host_critical_depth.saturating_add(1);
+        Ok(p.host_critical_depth)
+    }
+
+    /// Exit a host/kernel/VFS critical section for `pid`. Returns `(remaining_depth, should_freeze_park)`.
+    pub fn exit_host_critical(&mut self, pid: u32) -> Result<(u32, bool), Error> {
+        let (depth, cg_path) = {
+            let p = self.procs.get_mut(&pid).ok_or(Errno::ESRCH)?;
+            p.host_critical_depth = p.host_critical_depth.saturating_sub(1);
+            (p.host_critical_depth, p.cgroup.clone())
+        };
+        let should_park = depth == 0
+            && self
+                .cgroups
+                .get(&cg_path)
+                .is_some_and(|g| g.effective_freeze_requested());
+        Ok((depth, should_park))
+    }
+
+    /// True iff `pid` is outside all host critical sections and may safely park on freeze/throttle.
+    pub fn can_park_for_freeze(&self, pid: u32) -> bool {
+        self.procs
+            .get(&pid)
+            .is_some_and(|p| p.state != ProcState::Zombie && p.host_critical_depth == 0)
+    }
+
+    /// True iff `path` is effectively frozen (freeze requested locally or by an ancestor AND every
+    /// live non-zombie process in `path`'s subtree has acknowledged quiescence).
+    pub fn is_cgroup_effectively_frozen(&self, path: &str) -> bool {
+        let Ok(norm) = normalize_cgroup_path(path) else {
+            return false;
+        };
+        let Some(cg) = self.cgroups.get(&norm) else {
+            return false;
+        };
+        if !cg.effective_freeze_requested() {
+            return false;
+        }
+        let req_gen = cg.freeze_gen;
+        self.procs
+            .values()
+            .filter(|p| p.state != ProcState::Zombie && in_subtree(&p.cgroup, &norm))
+            .all(|p| p.frozen_parked && p.freeze_ack_gen >= req_gen)
+    }
+
+    /// Record a guest thread/worker acknowledging quiescence (or resuming) for `cgroup.freeze`.
+    /// Fails with `EBUSY` if `parked == true` while `host_critical_depth > 0` (anti-deadlock guard).
+    pub fn ack_freeze(
+        &mut self,
+        pid: u32,
+        freeze_gen: u64,
+        parked: bool,
+    ) -> Result<CgroupEffectBatch, Error> {
+        let cg_path = {
+            let p = self.procs.get(&pid).ok_or(Errno::ESRCH)?;
+            if p.state == ProcState::Zombie {
+                return Err(Errno::ESRCH.into());
+            }
+            if parked && p.host_critical_depth > 0 {
+                return Err(Error::because(
+                    Errno::EBUSY,
+                    "cannot park on cgroup.freeze while inside host critical section",
+                ));
+            }
+            p.cgroup.clone()
+        };
+        let ancs = ancestors(&cg_path);
+        let before: Vec<bool> = ancs
+            .iter()
+            .map(|a| self.is_cgroup_effectively_frozen(a))
+            .collect();
+        if let Some(p) = self.procs.get_mut(&pid) {
+            p.frozen_parked = parked;
+            if freeze_gen >= p.freeze_ack_gen {
+                p.freeze_ack_gen = freeze_gen;
+            }
+        }
+        if parked {
+            let ids = self.cgroups.ancestors_ids(&cg_path);
+            self.scheduler.set_task_active(&ids, pid, false);
+        }
+        let mut batch = CgroupEffectBatch::default();
+        for (anc, was_frozen) in ancs.into_iter().zip(before) {
+            let now_frozen = self.is_cgroup_effectively_frozen(&anc);
+            if now_frozen != was_frozen {
+                batch.push_watch(anc.clone(), Some("cgroup.events"), IN_MODIFY);
+                self.watches
+                    .notify_cgroup_event(&anc, Some("cgroup.events"), IN_MODIFY);
+            }
+        }
+        Ok(batch)
+    }
+
+    /// Request a bounded CPU execution slice for `pid` from the hierarchical `CgroupScheduler`.
+    pub fn request_cpu_slice(
+        &mut self,
+        pid: u32,
+        now_usec: u64,
+        quantum_usec: u64,
+    ) -> Result<SliceDecision, Error> {
+        let cg_path = {
+            let p = self.procs.get(&pid).ok_or(Errno::ESRCH)?;
+            if p.state == ProcState::Zombie {
+                return Err(Errno::ESRCH.into());
+            }
+            p.cgroup.clone()
+        };
+        let nodes: Vec<CgroupSchedNode> = self.cgroups.ancestors_sched_nodes(&cg_path);
+        let decision = self
+            .scheduler
+            .request_slice(&nodes, pid, now_usec, quantum_usec);
+        self.sync_ancestor_cpu_stats(&cg_path, now_usec);
+        Ok(decision)
+    }
+
+    /// Account executed `(user_usec, system_usec)` for `pid` hierarchically into `cpu.stat` and
+    /// reconcile any unused slice time against its ancestor `cpu.max` buckets.
+    pub fn account_cpu_execution(
+        &mut self,
+        pid: u32,
+        user_usec: u64,
+        system_usec: u64,
+        reserved_slice_usec: u64,
+        now_usec: u64,
+    ) -> Result<(), Error> {
+        let cg_path = {
+            let p = self.procs.get(&pid).ok_or(Errno::ESRCH)?;
+            p.cgroup.clone()
+        };
+        let ids: Vec<CgroupId> = self.cgroups.ancestors_ids(&cg_path);
+        self.scheduler.account_execution_for_pid(
+            pid,
+            &ids,
+            user_usec,
+            system_usec,
+            reserved_slice_usec,
+            now_usec,
+        );
+        self.sync_ancestor_cpu_stats(&cg_path, now_usec);
+        Ok(())
+    }
+
+    /// Mark `pid` active or inactive (parked/sleeping/stopped) in the hierarchical CPU scheduler
+    /// so sleeping siblings never starve active peers under `cpu.weight`.
+    pub fn set_task_active(&mut self, pid: u32, active: bool) {
+        let ids = self
+            .procs
+            .get(&pid)
+            .map(|p| self.cgroups.ancestors_ids(&p.cgroup))
+            .unwrap_or_default();
+        self.scheduler.set_task_active(&ids, pid, active);
+    }
+
+    pub fn set_cgroup_cpu_stat(&mut self, path: &str, stat: CpuStat) {
+        self.cgroups.set_cpu_stat(path, stat);
+    }
+
+    fn sync_ancestor_cpu_stats(&mut self, cg_path: &str, now_usec: u64) {
+        for anc in ancestors(cg_path) {
+            if let Some(id) = self.cgroups.get(&anc).map(|g| g.id) {
+                let st = self.scheduler.cpu_stat(id, now_usec);
+                self.cgroups.set_cpu_stat(&anc, st);
+            }
+        }
+    }
+
+    /// Reserve local VFS I/O budget against all ancestor `io.max` limits for the submitting `pid`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pace_local_io(
+        &mut self,
+        pid: u32,
+        device: &str,
+        dir: IoDirection,
+        bytes: u64,
+        ops: u64,
+        now_ms: u64,
+        nonblock: bool,
+    ) -> Result<IoPaceDecision, Error> {
+        let cg_path = {
+            let p = self.procs.get(&pid).ok_or(Errno::ESRCH)?;
+            p.cgroup.clone()
+        };
+        let limits = self.cgroups.ancestors_io_limits(&cg_path, device);
+        self.io_pacer
+            .reserve(&limits, device, dir, bytes, ops, now_ms, nonblock)
+    }
+
+    /// Charge completed local VFS I/O bytes & IOPS hierarchically to `pid`'s cgroup `io.stat`.
+    pub fn record_local_io(
+        &mut self,
+        pid: u32,
+        device: &str,
+        dir: IoDirection,
+        bytes: u64,
+    ) -> Result<(), Error> {
+        let cg_path = {
+            let p = self.procs.get(&pid).ok_or(Errno::ESRCH)?;
+            p.cgroup.clone()
+        };
+        self.cgroups
+            .record_io_stat(&cg_path, device, dir == IoDirection::Write, bytes);
+        Ok(())
+    }
+
+    fn prune_retired_and_notify(&mut self) {
+        let proc_cgroups: Vec<String> = self.procs.values().map(|p| p.cgroup.clone()).collect();
+        let pruned = self
+            .cgroups
+            .prune_retired(|root| proc_cgroups.iter().any(|cg| in_subtree(cg, root)));
+        for path in pruned {
+            self.watches
+                .notify_cgroup_event(&path, None, IN_DELETE_SELF);
+        }
+        self.prune_cgroup_aux_state();
+    }
+
+    fn prune_cgroup_aux_state(&mut self) {
+        let live = self.cgroups.live_ids();
+        self.scheduler.prune_except(&live);
+        self.io_pacer.prune_except(&live);
     }
 
     pub fn proc(&self, pid: u32) -> Option<&LocalProc> {
@@ -770,6 +1059,9 @@ impl LocalProcessTable {
             last_stop_seq: 0,
             reported_stop_seq: 0,
             last_cont_seq: 0,
+            freeze_ack_gen: 0,
+            frozen_parked: false,
+            host_critical_depth: 0,
         };
         self.procs.insert(1, init);
         Ok(self.procs.get(&1).unwrap())
@@ -797,13 +1089,57 @@ impl LocalProcessTable {
             None => "/user".to_string(),
         };
         let runtime_tracked = runtime_enforces_memory(spec.runtime.as_deref());
+        // Linux cgroup v2 no-internal-process rule for non-root/non-builtin cgroups.
+        self.cgroups.check_no_internal_process_attach(&target_cg)?;
         // Count loading + running + stopped + zombies against `pids.max` BEFORE admitting guest code.
-        self.cgroups
-            .check_pids_admit(None, &target_cg, 1, |root| self.subtree_proc_count(root))?;
-        self.cgroups
-            .check_memory_admit(None, &target_cg, 0, runtime_tracked, |root| {
-                self.subtree_memory_bytes(root)
-            })?;
+        let subtree_counts: BTreeMap<String, usize> = ancestors(&target_cg)
+            .into_iter()
+            .map(|a| {
+                let c = self.subtree_proc_count(&a);
+                (a, c)
+            })
+            .collect();
+        if let Err((breached, err)) =
+            self.cgroups
+                .check_pids_admit_and_record(None, &target_cg, 1, |root| {
+                    subtree_counts.get(root).copied().unwrap_or(0)
+                })
+        {
+            if let Some(anc) = breached {
+                self.watches
+                    .notify_cgroup_event(&anc, Some("pids.events"), IN_MODIFY);
+            }
+            return Err(err);
+        }
+        let subtree_mems: BTreeMap<String, u64> = ancestors(&target_cg)
+            .into_iter()
+            .map(|a| {
+                let m = self.subtree_memory_bytes(&a);
+                (a, m)
+            })
+            .collect();
+        if let Err((breached, err)) = self.cgroups.check_memory_admit_and_record(
+            None,
+            &target_cg,
+            0,
+            runtime_tracked,
+            |root| subtree_mems.get(root).copied().unwrap_or(0),
+        ) {
+            if let Some(anc) = breached {
+                self.watches
+                    .notify_cgroup_event(&anc, Some("memory.events"), IN_MODIFY);
+            }
+            return Err(err);
+        }
+        let target_ancs = ancestors(&target_cg);
+        let was_populated: Vec<bool> = target_ancs
+            .iter()
+            .map(|a| {
+                self.procs
+                    .values()
+                    .any(|p| p.state != ProcState::Zombie && in_subtree(&p.cgroup, a))
+            })
+            .collect();
         let pid = self.alloc_pid()?;
         let started_ticks = self.monotonic_start_ticks(now);
         let ppid = spec.ppid.unwrap_or(1);
@@ -826,7 +1162,7 @@ impl LocalProcessTable {
             } else {
                 spec.cwd
             },
-            cgroup: target_cg,
+            cgroup: target_cg.clone(),
             ctty: None,
             tty_fds: Vec::new(),
             owner_host: spec.owner_host,
@@ -852,8 +1188,17 @@ impl LocalProcessTable {
             last_stop_seq: 0,
             reported_stop_seq: 0,
             last_cont_seq: 0,
+            freeze_ack_gen: 0,
+            frozen_parked: false,
+            host_critical_depth: 0,
         };
         self.procs.insert(pid, proc.clone());
+        for (anc, prev_pop) in target_ancs.iter().zip(was_populated) {
+            if !prev_pop {
+                self.watches
+                    .notify_cgroup_event(anc, Some("cgroup.events"), IN_MODIFY);
+            }
+        }
         // R7-H19 (#134): Propagate parent's refresh-pending marker on ordinary parented `spawn`
         // (matching `fork`) whenever the child inherits bearerless remote eligibility.
         if let Some(parent_pid) = spec.ppid
@@ -991,19 +1336,48 @@ impl LocalProcessTable {
             return Err(Errno::ESRCH.into());
         }
         let child_mem = if empty_memory { 0 } else { parent.memory_bytes };
-        self.cgroups
-            .check_pids_admit(None, &parent.cgroup, 1, |root| {
-                self.subtree_proc_count(root)
-            })?;
-        self.cgroups.check_memory_admit(
+        let subtree_counts: BTreeMap<String, usize> = ancestors(&parent.cgroup)
+            .into_iter()
+            .map(|a| {
+                let c = self.subtree_proc_count(&a);
+                (a, c)
+            })
+            .collect();
+        if let Err((breached, err)) =
+            self.cgroups
+                .check_pids_admit_and_record(None, &parent.cgroup, 1, |root| {
+                    subtree_counts.get(root).copied().unwrap_or(0)
+                })
+        {
+            if let Some(anc) = breached {
+                self.watches
+                    .notify_cgroup_event(&anc, Some("pids.events"), IN_MODIFY);
+            }
+            return Err(err);
+        }
+        let subtree_mems: BTreeMap<String, u64> = ancestors(&parent.cgroup)
+            .into_iter()
+            .map(|a| {
+                let m = self.subtree_memory_bytes(&a);
+                (a, m)
+            })
+            .collect();
+        if let Err((breached, err)) = self.cgroups.check_memory_admit_and_record(
             None,
             &parent.cgroup,
             child_mem,
             parent.runtime_tracked,
-            |root| self.subtree_memory_bytes(root),
-        )?;
+            |root| subtree_mems.get(root).copied().unwrap_or(0),
+        ) {
+            if let Some(anc) = breached {
+                self.watches
+                    .notify_cgroup_event(&anc, Some("memory.events"), IN_MODIFY);
+            }
+            return Err(err);
+        }
         let child_pid = self.alloc_pid()?;
         let started_ticks = self.monotonic_start_ticks(now);
+        let child_cg = parent.cgroup.clone();
         let child = LocalProc {
             pid: child_pid,
             birth: self.last_birth,
@@ -1044,8 +1418,20 @@ impl LocalProcessTable {
             last_stop_seq: 0,
             reported_stop_seq: 0,
             last_cont_seq: 0,
+            freeze_ack_gen: 0,
+            frozen_parked: false,
+            host_critical_depth: 0,
         };
         self.procs.insert(child_pid, child.clone());
+        let mem_by_anc: BTreeMap<String, u64> = ancestors(&child_cg)
+            .into_iter()
+            .map(|a| {
+                let m = self.subtree_memory_bytes(&a);
+                (a, m)
+            })
+            .collect();
+        self.cgroups
+            .update_memory_peak(&child_cg, |a| mem_by_anc.get(a).copied().unwrap_or(0));
         if let Some(tok) = self.refresh_pending_pids.get(&parent_pid).cloned() {
             self.refresh_pending_pids.insert(child_pid, tok);
         }
@@ -1126,10 +1512,31 @@ impl LocalProcessTable {
                 .collect();
             let was_orphaned = self.snapshot_pgroup_orphan_state(&candidate_pgroups);
 
+            let cur_cg = self
+                .procs
+                .get(&cur_pid)
+                .map(|p| p.cgroup.clone())
+                .unwrap_or_else(|| "/".to_string());
+            let cur_ancs = ancestors(&cur_cg);
+            let prev_pop: Vec<bool> = cur_ancs
+                .iter()
+                .map(|a| {
+                    self.procs
+                        .values()
+                        .any(|p| p.state != ProcState::Zombie && in_subtree(&p.cgroup, a))
+                })
+                .collect();
+            let prev_frozen: Vec<bool> = cur_ancs
+                .iter()
+                .map(|a| self.is_cgroup_effectively_frozen(a))
+                .collect();
+
             if let Some(cur) = self.procs.get_mut(&cur_pid) {
                 cur.state = ProcState::Zombie;
                 cur.loading = false;
                 cur.memory_bytes = 0;
+                cur.frozen_parked = false;
+                cur.host_critical_depth = 0;
                 cur.pending_signals.clear();
                 cur.exit_status = Some(cur_status);
                 cur.exit_signal = cur_sig;
@@ -1138,6 +1545,19 @@ impl LocalProcessTable {
                     status: cur_status,
                     signal: cur_sig,
                 });
+            }
+            self.scheduler.remove_task(cur_pid);
+            self.watches.remove_process(cur_pid);
+            for ((anc, was_pop), was_froz) in cur_ancs.iter().zip(prev_pop).zip(prev_frozen) {
+                let now_pop = self
+                    .procs
+                    .values()
+                    .any(|p| p.state != ProcState::Zombie && in_subtree(&p.cgroup, anc));
+                let now_froz = self.is_cgroup_effectively_frozen(anc);
+                if now_pop != was_pop || now_froz != was_froz {
+                    self.watches
+                        .notify_cgroup_event(anc, Some("cgroup.events"), IN_MODIFY);
+                }
             }
 
             // 1. Reparent any children of `cur_pid` to the nearest living subreaper ancestor, else PID 1.
@@ -1213,10 +1633,8 @@ impl LocalProcessTable {
             }
         }
 
-        // 4. Prune any retired cgroups that are now empty.
-        let proc_cgroups: Vec<String> = self.procs.values().map(|p| p.cgroup.clone()).collect();
-        self.cgroups
-            .prune_retired(|root| proc_cgroups.iter().any(|cg| in_subtree(cg, root)));
+        // 4. Prune any retired cgroups that are now empty and notify delete watchers.
+        self.prune_retired_and_notify();
 
         // 5. Compute remote tokens that now have ZERO live local holders.
         for tok in dropped_tokens {
@@ -1432,10 +1850,7 @@ impl LocalProcessTable {
                 let reaped = self.procs.remove(cpid).unwrap();
                 self.host_wait_grace_until_ms.remove(cpid);
                 self.refresh_pending_pids.remove(cpid);
-                let proc_cgroups: Vec<String> =
-                    self.procs.values().map(|p| p.cgroup.clone()).collect();
-                self.cgroups
-                    .prune_retired(|root| proc_cgroups.iter().any(|cg| in_subtree(cg, root)));
+                self.prune_retired_and_notify();
                 return Ok(WaitOutcome::Reaped(Box::new(reaped.to_abi_proc())));
             }
         }
@@ -1487,9 +1902,7 @@ impl LocalProcessTable {
         let reaped = self.procs.remove(&pid).unwrap();
         self.host_wait_grace_until_ms.remove(&pid);
         self.refresh_pending_pids.remove(&pid);
-        let proc_cgroups: Vec<String> = self.procs.values().map(|p| p.cgroup.clone()).collect();
-        self.cgroups
-            .prune_retired(|root| proc_cgroups.iter().any(|cg| in_subtree(cg, root)));
+        self.prune_retired_and_notify();
         Ok(reaped.to_abi_proc())
     }
 
@@ -2285,26 +2698,223 @@ impl LocalProcessTable {
 
     /// Local `memory.max` linear-memory reservation (`resources-v1`, 64 KiB aligned).
     pub fn reserve_memory(&mut self, caller_host: &str, pid: u32, bytes: u64) -> Result<(), Error> {
-        let aligned = align_memory(bytes)?;
-        let (cg, current_mem, runtime_tracked) = {
-            let proc = self.verify_owner(caller_host, pid)?;
-            if proc.state == ProcState::Zombie {
-                return Err(Errno::ESRCH.into());
-            }
-            (proc.cgroup.clone(), proc.memory_bytes, proc.runtime_tracked)
-        };
-        if aligned > current_mem {
-            let delta = aligned - current_mem;
-            self.cgroups
-                .check_memory_admit(None, &cg, delta, runtime_tracked, |root| {
-                    self.subtree_memory_bytes(root)
-                })?;
-        }
-        self.procs.get_mut(&pid).unwrap().memory_bytes = aligned;
+        let _ = self.reserve_memory_effects(caller_host, pid, bytes, false, 0)?;
         Ok(())
     }
 
-    // Local cgroup v2 policy (`pids.max`, `memory.max`, `io.max`, `devices.*`, `cgroup.kill`).
+    /// Local `memory.max` linear-memory reservation returning a unified [`CgroupEffectBatch`].
+    ///
+    /// - Updates `memory.peak` hierarchically across all ancestors on success.
+    /// - On breach: increments `memory.events max` and notifies `memory.events` watches.
+    /// - When `trigger_oom` is `true` and a hard limit is breached, triggers hierarchical OOM-kill
+    ///   enforcement via [`Self::enforce_memory_oom`], populating `CgroupEffectBatch` with
+    ///   `oom_kills`, `signals` (`SIGKILL`), `revoked_tokens`, and `watch_events`.
+    /// Reserve linear memory for `pid`, separating admission success/failure from all resulting
+    /// host-visible [`CgroupEffectBatch`] actions (watch notifications, OOM `SIGKILL`s, token
+    /// revocations) so callers NEVER confuse an OOM rejection with an admitted reservation and
+    /// NEVER drop watch/kill effects on error!
+    pub fn reserve_memory_with_effects(
+        &mut self,
+        caller_host: &str,
+        pid: u32,
+        bytes: u64,
+        trigger_oom: bool,
+        now: u64,
+    ) -> (Result<(), Error>, CgroupEffectBatch) {
+        let aligned = match align_memory(bytes) {
+            Ok(v) => v,
+            Err(e) => return (Err(e), CgroupEffectBatch::default()),
+        };
+        let (cg, current_mem, runtime_tracked) = {
+            let proc = match self.verify_owner(caller_host, pid) {
+                Ok(p) => p,
+                Err(e) => return (Err(e), CgroupEffectBatch::default()),
+            };
+            if proc.state == ProcState::Zombie {
+                return (Err(Errno::ESRCH.into()), CgroupEffectBatch::default());
+            }
+            (proc.cgroup.clone(), proc.memory_bytes, proc.runtime_tracked)
+        };
+        let mut batch = CgroupEffectBatch::default();
+        if aligned > current_mem {
+            let delta = aligned - current_mem;
+            let mem_by_anc: BTreeMap<String, u64> = ancestors(&cg)
+                .into_iter()
+                .map(|a| {
+                    let m = self.subtree_memory_bytes(&a);
+                    (a, m)
+                })
+                .collect();
+            if let Err((breached, err)) = self.cgroups.check_memory_admit_and_record(
+                None,
+                &cg,
+                delta,
+                runtime_tracked,
+                |root| mem_by_anc.get(root).copied().unwrap_or(0),
+            ) {
+                if let Some(anc) = breached {
+                    for ev_anc in ancestors(&anc) {
+                        batch.push_watch(ev_anc.clone(), Some("memory.events"), IN_MODIFY);
+                        self.watches
+                            .notify_cgroup_event(&ev_anc, Some("memory.events"), IN_MODIFY);
+                    }
+                    if trigger_oom {
+                        let oom_batch = self.enforce_memory_oom_target(&anc, Some(pid), now);
+                        batch.merge(oom_batch);
+                        // If the requesting process was killed or the growth STILL exceeds limits,
+                        // return the admission error (`EAGAIN`) while preserving all OOM effects in `batch`.
+                        let still_live = self
+                            .procs
+                            .get(&pid)
+                            .is_some_and(|p| p.state != ProcState::Zombie);
+                        if !still_live {
+                            return (Err(err), batch);
+                        }
+                        let post_mem: BTreeMap<String, u64> = ancestors(&cg)
+                            .into_iter()
+                            .map(|a| {
+                                let m = self.subtree_memory_bytes(&a);
+                                (a, m)
+                            })
+                            .collect();
+                        if self
+                            .cgroups
+                            .check_memory_admit(None, &cg, delta, runtime_tracked, |root| {
+                                post_mem.get(root).copied().unwrap_or(0)
+                            })
+                            .is_err()
+                        {
+                            return (Err(err), batch);
+                        }
+                    } else {
+                        return (Err(err), batch);
+                    }
+                } else {
+                    return (Err(err), batch);
+                }
+            }
+        }
+        self.procs.get_mut(&pid).unwrap().memory_bytes = aligned;
+        let mem_by_anc: BTreeMap<String, u64> = ancestors(&cg)
+            .into_iter()
+            .map(|a| {
+                let m = self.subtree_memory_bytes(&a);
+                (a, m)
+            })
+            .collect();
+        self.cgroups
+            .update_memory_peak(&cg, |root| mem_by_anc.get(root).copied().unwrap_or(0));
+        (Ok(()), batch)
+    }
+
+    pub fn reserve_memory_effects(
+        &mut self,
+        caller_host: &str,
+        pid: u32,
+        bytes: u64,
+        trigger_oom: bool,
+        now: u64,
+    ) -> Result<CgroupEffectBatch, Error> {
+        let (res, batch) =
+            self.reserve_memory_with_effects(caller_host, pid, bytes, trigger_oom, now);
+        res.map(|()| batch)
+    }
+
+    /// Enforce `memory.max` on `path` (and its subtree), killing the largest live non-PID-1
+    /// consumer(s) until subtree usage fits within `memory.max` and returning all resulting
+    /// `SIGKILL` deliveries, OOM events, remote token revocations, and watch events.
+    pub fn enforce_memory_oom(&mut self, path: &str, now: u64) -> CgroupEffectBatch {
+        self.enforce_memory_oom_target(path, None, now)
+    }
+
+    fn enforce_memory_oom_target(
+        &mut self,
+        path: &str,
+        fallback_victim: Option<u32>,
+        now: u64,
+    ) -> CgroupEffectBatch {
+        let mut batch = CgroupEffectBatch::default();
+        let Ok(norm) = normalize_cgroup_path(path) else {
+            return batch;
+        };
+        let Some(limit) = self.cgroups.get(&norm).and_then(|g| g.memory_max) else {
+            return batch;
+        };
+
+        let mut killed_any = false;
+        let mut guard = 0usize;
+        while guard < PROC_MAX {
+            guard += 1;
+            let usage = self.subtree_memory_bytes(&norm);
+            let need_kill = usage > limit || (!killed_any && fallback_victim.is_some());
+            if !need_kill {
+                break;
+            }
+            // Select largest live non-PID-1 memory consumer in subtree (tie-break: highest PID).
+            let victim = self
+                .procs
+                .values()
+                .filter(|p| {
+                    p.pid != 1 && p.state != ProcState::Zombie && in_subtree(&p.cgroup, &norm)
+                })
+                .max_by_key(|p| (p.memory_bytes, p.pid))
+                .map(|p| (p.pid, p.owner_host.clone()))
+                .or_else(|| {
+                    fallback_victim.and_then(|vpid| {
+                        self.procs
+                            .get(&vpid)
+                            .filter(|p| p.pid != 1 && p.state != ProcState::Zombie)
+                            .map(|p| (p.pid, p.owner_host.clone()))
+                    })
+                });
+            let Some((vpid, vhost)) = victim else {
+                if !killed_any {
+                    self.cgroups.record_memory_oom_event(&norm, false);
+                    batch.push_watch(norm.clone(), Some("memory.events"), IN_MODIFY);
+                    self.watches
+                        .notify_cgroup_event(&norm, Some("memory.events"), IN_MODIFY);
+                }
+                break;
+            };
+            killed_any = true;
+            self.cgroups.record_memory_oom_event(&norm, true);
+            batch.oom_kills.push(OomKillEvent {
+                cgroup_path: norm.clone(),
+                victim_pid: vpid,
+                limit_bytes: limit,
+                usage_bytes: usage,
+            });
+            self.next_signal_seq = self.next_signal_seq.saturating_add(1);
+            batch.signals.push(SignalDelivery {
+                pid: vpid,
+                owner_host: vhost,
+                signal: SIGKILL,
+                sequence: self.next_signal_seq,
+                killed: true,
+            });
+            if let Ok(out) = self.terminate_process(vpid, 0, Some(SIGKILL), now) {
+                batch.signals.extend(out.signals);
+                for tok in out.revoked_tokens {
+                    if !batch.revoked_tokens.contains(&tok) {
+                        batch.revoked_tokens.push(tok);
+                    }
+                }
+            }
+            batch.push_watch(norm.clone(), Some("memory.events"), IN_MODIFY);
+            self.watches
+                .notify_cgroup_event(&norm, Some("memory.events"), IN_MODIFY);
+            batch.push_watch(norm.clone(), Some("cgroup.events"), IN_MODIFY);
+            self.watches
+                .notify_cgroup_event(&norm, Some("cgroup.events"), IN_MODIFY);
+            if fallback_victim.is_some() && self.subtree_memory_bytes(&norm) <= limit {
+                break;
+            }
+        }
+        batch
+    }
+
+    // Local cgroup v2 policy (`pids.max`, `memory.max`, `io.max`, `cpu.max`, `cpu.weight`,
+    // `cgroup.freeze`, `devices.*`, `cgroup.kill`).
     pub fn cgroup_create(
         &mut self,
         cred: &Identity,
@@ -2314,14 +2924,41 @@ impl LocalProcessTable {
         lifetime: Option<CgroupLifetime>,
     ) -> Result<(), Error> {
         self.cgroups
-            .create(cred, owner_pid, path, controllers, lifetime)
+            .create(cred, owner_pid, path, controllers, lifetime)?;
+        if let Ok(norm) = normalize_cgroup_path(path) {
+            let nodes = self.cgroups.ancestors_sched_nodes(&norm);
+            if let Some(leaf) = nodes.into_iter().last() {
+                self.scheduler.sync_cgroup(leaf, 0);
+            }
+        }
+        Ok(())
     }
 
     pub fn cgroup_remove(&mut self, cred: &Identity, path: &str) -> Result<(), Error> {
+        let _ = self.cgroup_remove_effects(cred, path)?;
+        Ok(())
+    }
+
+    pub fn cgroup_remove_effects(
+        &mut self,
+        cred: &Identity,
+        path: &str,
+    ) -> Result<CgroupEffectBatch, Error> {
+        let norm = normalize_cgroup_path(path)?;
+        let old_id = self.cgroups.get(&norm).map(|g| g.id);
         let proc_cgroups: Vec<String> = self.procs.values().map(|p| p.cgroup.clone()).collect();
-        self.cgroups.remove(cred, path, |root| {
+        self.cgroups.remove(cred, &norm, |root| {
             proc_cgroups.iter().any(|cg| in_subtree(cg, root))
-        })
+        })?;
+        if let Some(id) = old_id {
+            self.scheduler.remove_cgroup(id);
+            self.io_pacer.remove_cgroup(id);
+        }
+        let mut batch = CgroupEffectBatch::default();
+        batch.push_watch(norm.clone(), None, IN_DELETE_SELF);
+        self.watches
+            .notify_cgroup_event(&norm, None, IN_DELETE_SELF);
+        Ok(batch)
     }
 
     pub fn cgroup_set(
@@ -2332,12 +2969,12 @@ impl LocalProcessTable {
         value: &str,
         now: u64,
     ) -> Result<Vec<SignalDelivery>, Error> {
-        let (deliveries, _) = self.cgroup_set_with_revocations(cred, path, key, value, now)?;
-        Ok(deliveries)
+        let batch = self.cgroup_set_effects(cred, path, key, value, now)?;
+        Ok(batch.signals)
     }
 
-    /// Same as `cgroup_set`, also returning revoked remote tokens if `cgroup.kill` terminated
-    /// the last holder of a remote credential.
+    /// Same as `cgroup_set`, also returning revoked remote tokens if `cgroup.kill` or OOM
+    /// terminated the last holder of a remote credential.
     pub fn cgroup_set_with_revocations(
         &mut self,
         cred: &Identity,
@@ -2346,50 +2983,198 @@ impl LocalProcessTable {
         value: &str,
         now: u64,
     ) -> Result<(Vec<SignalDelivery>, Vec<String>), Error> {
+        let batch = self.cgroup_set_effects(cred, path, key, value, now)?;
+        Ok((batch.signals, batch.revoked_tokens))
+    }
+
+    /// Unified cgroup control mutation returning a complete [`CgroupEffectBatch`] (signals,
+    /// remote token revocations, freeze/thaw transitions, scheduler invalidations, I/O policy
+    /// changes, OOM kills, and inotify watch events).
+    pub fn cgroup_set_effects(
+        &mut self,
+        cred: &Identity,
+        path: &str,
+        key: &str,
+        value: &str,
+        now: u64,
+    ) -> Result<CgroupEffectBatch, Error> {
         let untracked_cgroups: Vec<String> = self
             .procs
             .values()
             .filter(|p| p.state != ProcState::Zombie && !p.runtime_tracked)
             .map(|p| p.cgroup.clone())
             .collect();
-        let effect = self.cgroups.set_checked(cred, path, key, value, |root| {
-            untracked_cgroups.iter().any(|cg| in_subtree(cg, root))
-        })?;
-        let mut deliveries = Vec::new();
-        let mut revoked = Vec::new();
-        if let CgroupSetEffect::KillSubtree(root) = effect {
-            let victims: Vec<u32> = self
-                .procs
-                .values()
-                .filter(|p| {
-                    p.pid != 1 && p.state != ProcState::Zombie && in_subtree(&p.cgroup, &root)
-                })
-                .map(|p| p.pid)
-                .collect();
-            for vpid in victims {
-                if let Some(p) = self.procs.get(&vpid) {
-                    if p.state == ProcState::Zombie {
-                        continue;
+        let direct_live_cgroups: BTreeSet<String> = self
+            .procs
+            .values()
+            .filter(|p| p.state != ProcState::Zombie)
+            .map(|p| p.cgroup.clone())
+            .collect();
+        let norm_preview = normalize_cgroup_path(path).ok();
+        let prev_effective_frozen: BTreeMap<String, bool> = norm_preview
+            .as_deref()
+            .map(|root| {
+                self.cgroups
+                    .all_paths()
+                    .into_iter()
+                    .filter(|p| in_subtree(p, root))
+                    .map(|p| {
+                        let f = self.is_cgroup_effectively_frozen(&p);
+                        (p, f)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let effect = self.cgroups.set_checked_full(
+            cred,
+            path,
+            key,
+            value,
+            |root| untracked_cgroups.iter().any(|cg| in_subtree(cg, root)),
+            |cg| direct_live_cgroups.contains(cg),
+        )?;
+
+        let mut batch = CgroupEffectBatch::default();
+        match effect {
+            CgroupSetEffect::None => {}
+            CgroupSetEffect::KillSubtree(root) => {
+                let victims: Vec<u32> = self
+                    .procs
+                    .values()
+                    .filter(|p| {
+                        p.pid != 1 && p.state != ProcState::Zombie && in_subtree(&p.cgroup, &root)
+                    })
+                    .map(|p| p.pid)
+                    .collect();
+                for vpid in victims {
+                    if let Some(p) = self.procs.get(&vpid) {
+                        if p.state == ProcState::Zombie {
+                            continue;
+                        }
+                        let host = p.owner_host.clone();
+                        self.next_signal_seq = self.next_signal_seq.saturating_add(1);
+                        batch.signals.push(SignalDelivery {
+                            pid: vpid,
+                            owner_host: host,
+                            signal: SIGKILL,
+                            sequence: self.next_signal_seq,
+                            killed: true,
+                        });
+                        let out = self.terminate_process(vpid, 0, Some(SIGKILL), now)?;
+                        batch.signals.extend(out.signals);
+                        for tok in out.revoked_tokens {
+                            if !batch.revoked_tokens.contains(&tok) {
+                                batch.revoked_tokens.push(tok);
+                            }
+                        }
                     }
-                    let host = p.owner_host.clone();
-                    self.next_signal_seq = self.next_signal_seq.saturating_add(1);
-                    deliveries.push(SignalDelivery {
-                        pid: vpid,
-                        owner_host: host,
-                        signal: SIGKILL,
-                        sequence: self.next_signal_seq,
-                        killed: true,
-                    });
-                    let out = self.terminate_process(vpid, 0, Some(SIGKILL), now)?;
-                    deliveries.extend(out.signals);
-                    revoked.extend(out.revoked_tokens);
+                }
+                batch.push_watch(root.clone(), Some("cgroup.events"), IN_MODIFY);
+                self.watches
+                    .notify_cgroup_event(&root, Some("cgroup.events"), IN_MODIFY);
+            }
+            CgroupSetEffect::IoPolicyChanged {
+                path,
+                rbps,
+                wbps,
+                riops,
+                wiops,
+            } => {
+                batch.io_policy_changes.push(IoPolicyChange {
+                    path,
+                    rbps,
+                    wbps,
+                    riops,
+                    wiops,
+                });
+            }
+            CgroupSetEffect::CpuPolicyChanged { path } => {
+                let now_usec = now.saturating_mul(1_000_000);
+                let nodes = self.cgroups.ancestors_sched_nodes(&path);
+                if let Some(leaf) = nodes.into_iter().last() {
+                    self.scheduler.sync_cgroup(leaf, now_usec);
+                }
+                batch.mark_scheduler_dirty(path);
+            }
+            CgroupSetEffect::MemoryLimitChanged { path, limit } => {
+                if let Some(lim) = limit
+                    && self.subtree_memory_bytes(&path) > lim
+                {
+                    let oom = self.enforce_memory_oom(&path, now);
+                    batch.merge(oom);
                 }
             }
+            CgroupSetEffect::FreezeChanged {
+                path: _,
+                requested: _,
+                affected,
+            } => {
+                for (sub_path, eff_frozen, freeze_gen) in &affected {
+                    let members: Vec<(u32, String)> = self
+                        .procs
+                        .values()
+                        .filter(|p| p.state != ProcState::Zombie && p.cgroup == *sub_path)
+                        .map(|p| (p.pid, p.owner_host.clone()))
+                        .collect();
+                    for (mpid, mhost) in members {
+                        if let Some(p) = self.procs.get_mut(&mpid) {
+                            if !*eff_frozen {
+                                p.frozen_parked = false;
+                                p.freeze_ack_gen = *freeze_gen;
+                            } else if p.frozen_parked {
+                                // Already safely parked from an existing child/ancestor freeze:
+                                // advance ack generation immediately so nested parent freezes
+                                // complete without requiring a redundant wake/re-park cycle!
+                                p.freeze_ack_gen = p.freeze_ack_gen.max(*freeze_gen);
+                            } else if p.freeze_ack_gen < *freeze_gen {
+                                p.frozen_parked = false;
+                            }
+                        }
+                        batch.freeze_transitions.push(FreezeTransition {
+                            pid: mpid,
+                            owner_host: mhost,
+                            cgroup: sub_path.clone(),
+                            frozen: *eff_frozen,
+                            freeze_gen: *freeze_gen,
+                        });
+                    }
+                }
+                for (sub_path, _, _) in &affected {
+                    let was_frozen = prev_effective_frozen
+                        .get(sub_path)
+                        .copied()
+                        .unwrap_or(false);
+                    let now_frozen = self.is_cgroup_effectively_frozen(sub_path);
+                    if now_frozen != was_frozen {
+                        batch.push_watch(sub_path.clone(), Some("cgroup.events"), IN_MODIFY);
+                        self.watches.notify_cgroup_event(
+                            sub_path,
+                            Some("cgroup.events"),
+                            IN_MODIFY,
+                        );
+                    }
+                }
+                batch.scheduler_dirty = true;
+            }
         }
-        Ok((deliveries, revoked))
+        Ok(batch)
     }
 
     pub fn cgroup_attach(&mut self, cred: &Identity, pid: u32, path: &str) -> Result<(), Error> {
+        let _ = self.cgroup_attach_effects(cred, pid, path)?;
+        Ok(())
+    }
+
+    /// Attach/migrate `pid` to `path`, enforcing hierarchical `pids.max`, `memory.max`,
+    /// no-internal-process rules, and returning a unified [`CgroupEffectBatch`] (freeze/thaw
+    /// transitions, scheduler updates, I/O policy changes, and `cgroup.events` watch events).
+    pub fn cgroup_attach_effects(
+        &mut self,
+        cred: &Identity,
+        pid: u32,
+        path: &str,
+    ) -> Result<CgroupEffectBatch, Error> {
         if pid == 1 {
             return Err(Errno::EPERM.into());
         }
@@ -2404,25 +3189,134 @@ impl LocalProcessTable {
             path,
         )?;
         if dest == target_proc.cgroup {
-            return Ok(());
+            return Ok(CgroupEffectBatch::default());
         }
+        // Linux cgroup v2 no-internal-process rule.
+        self.cgroups.check_no_internal_process_attach(&dest)?;
+
         // Atomic hierarchical `pids.max` and `memory.max` admission on migration.
-        self.cgroups
-            .check_pids_admit(Some(&target_proc.cgroup), &dest, 1, |root| {
-                self.subtree_proc_count(root)
-            })?;
-        self.cgroups.check_memory_admit(
+        let dest_ancs = ancestors(&dest);
+        let src_ancs = ancestors(&target_proc.cgroup);
+        let counts: BTreeMap<String, usize> = dest_ancs
+            .iter()
+            .map(|a| (a.clone(), self.subtree_proc_count(a)))
+            .collect();
+        if let Err((breached, err)) =
+            self.cgroups
+                .check_pids_admit_and_record(Some(&target_proc.cgroup), &dest, 1, |root| {
+                    counts.get(root).copied().unwrap_or(0)
+                })
+        {
+            if let Some(anc) = breached {
+                self.watches
+                    .notify_cgroup_event(&anc, Some("pids.events"), IN_MODIFY);
+            }
+            return Err(err);
+        }
+        let mems: BTreeMap<String, u64> = dest_ancs
+            .iter()
+            .map(|a| (a.clone(), self.subtree_memory_bytes(a)))
+            .collect();
+        if let Err((breached, err)) = self.cgroups.check_memory_admit_and_record(
             Some(&target_proc.cgroup),
             &dest,
             target_proc.memory_bytes,
             target_proc.runtime_tracked,
-            |root| self.subtree_memory_bytes(root),
-        )?;
-        self.procs.get_mut(&pid).unwrap().cgroup = dest;
-        let proc_cgroups: Vec<String> = self.procs.values().map(|p| p.cgroup.clone()).collect();
+            |root| mems.get(root).copied().unwrap_or(0),
+        ) {
+            if let Some(anc) = breached {
+                self.watches
+                    .notify_cgroup_event(&anc, Some("memory.events"), IN_MODIFY);
+            }
+            return Err(err);
+        }
+
+        let mut watch_paths: BTreeSet<String> = BTreeSet::new();
+        for a in src_ancs.iter().chain(&dest_ancs) {
+            watch_paths.insert(a.clone());
+        }
+        let before_pop: BTreeMap<String, bool> = watch_paths
+            .iter()
+            .map(|a| {
+                let pop = self
+                    .procs
+                    .values()
+                    .any(|p| p.state != ProcState::Zombie && in_subtree(&p.cgroup, a));
+                (a.clone(), pop)
+            })
+            .collect();
+        let before_frozen: BTreeMap<String, bool> = watch_paths
+            .iter()
+            .map(|a| (a.clone(), self.is_cgroup_effectively_frozen(a)))
+            .collect();
+
+        let src_frozen = self
+            .cgroups
+            .get(&target_proc.cgroup)
+            .is_some_and(|g| g.effective_freeze_requested());
+        let (dest_frozen, dest_freeze_gen) = self
+            .cgroups
+            .get(&dest)
+            .map(|g| (g.effective_freeze_requested(), g.freeze_gen))
+            .unwrap_or((false, 0));
+
+        let old_ids = self.cgroups.ancestors_ids(&target_proc.cgroup);
+        let new_ids = self.cgroups.ancestors_ids(&dest);
+        {
+            let p = self.procs.get_mut(&pid).unwrap();
+            p.cgroup = dest.clone();
+            if !dest_frozen {
+                p.frozen_parked = false;
+                p.freeze_ack_gen = dest_freeze_gen;
+            } else {
+                p.frozen_parked = false;
+            }
+        }
+        self.scheduler.migrate_task(pid, &old_ids, &new_ids);
+
+        let dest_mems_after: BTreeMap<String, u64> = dest_ancs
+            .iter()
+            .map(|a| (a.clone(), self.subtree_memory_bytes(a)))
+            .collect();
         self.cgroups
-            .prune_retired(|root| proc_cgroups.iter().any(|cg| in_subtree(cg, root)));
-        Ok(())
+            .update_memory_peak(&dest, |root| dest_mems_after.get(root).copied().unwrap_or(0));
+
+        self.prune_retired_and_notify();
+
+        let mut batch = CgroupEffectBatch::default();
+        if src_frozen != dest_frozen || dest_frozen {
+            batch.freeze_transitions.push(FreezeTransition {
+                pid,
+                owner_host: target_proc.owner_host,
+                cgroup: dest.clone(),
+                frozen: dest_frozen,
+                freeze_gen: dest_freeze_gen,
+            });
+        }
+        batch.mark_scheduler_dirty(dest.clone());
+        let eff_io = self.cgroups.effective_io_limit(&dest);
+        batch.io_policy_changes.push(IoPolicyChange {
+            path: dest,
+            rbps: eff_io.read,
+            wbps: eff_io.write,
+            riops: eff_io.riops,
+            wiops: eff_io.wiops,
+        });
+        for anc in watch_paths {
+            let now_pop = self
+                .procs
+                .values()
+                .any(|p| p.state != ProcState::Zombie && in_subtree(&p.cgroup, &anc));
+            let now_frozen = self.is_cgroup_effectively_frozen(&anc);
+            if before_pop.get(&anc).copied().unwrap_or(false) != now_pop
+                || before_frozen.get(&anc).copied().unwrap_or(false) != now_frozen
+            {
+                batch.push_watch(anc.clone(), Some("cgroup.events"), IN_MODIFY);
+                self.watches
+                    .notify_cgroup_event(&anc, Some("cgroup.events"), IN_MODIFY);
+            }
+        }
+        Ok(batch)
     }
 
     pub fn cgroup_stat(&self, path: &str) -> Result<Value, Error> {
@@ -2447,7 +3341,22 @@ impl LocalProcessTable {
                 p.state != ProcState::Zombie && !p.runtime_tracked && in_subtree(&p.cgroup, &norm)
             })
             .count();
-        self.cgroups.stat(&norm, direct, subtree, mem, untracked)
+        let cg = self.cgroups.get(&norm).ok_or(Errno::ENOENT)?;
+        let effective_frozen = self.is_cgroup_effectively_frozen(&norm);
+        let populated = self
+            .procs
+            .values()
+            .any(|p| p.state != ProcState::Zombie && in_subtree(&p.cgroup, &norm));
+        self.cgroups.stat_with_accounting(
+            &norm,
+            direct,
+            subtree,
+            mem,
+            untracked,
+            cg.cpu_stat,
+            effective_frozen,
+            populated,
+        )
     }
 
     pub fn cgroup_list(&self, path: &str) -> Vec<String> {
@@ -2464,29 +3373,45 @@ impl LocalProcessTable {
             .filter(|p| p.state != ProcState::Zombie && p.cgroup == norm)
             .map(|p| p.pid)
             .collect();
-        let subtree_count = self
+        // Match Linux cgroup v2 and `cgroup_stat`: `pids.current` counts all non-reaped tasks
+        // (including zombies until reaped, consistent with `pids.max` admission), while
+        // `cgroup.events populated` reflects live non-zombie tasks in the subtree.
+        let pids_current = self
             .procs
             .values()
-            .filter(|p| p.state != ProcState::Zombie && in_subtree(&p.cgroup, &norm))
+            .filter(|p| in_subtree(&p.cgroup, &norm))
             .count() as u64;
+        let subtree_populated = self
+            .procs
+            .values()
+            .any(|p| p.state != ProcState::Zombie && in_subtree(&p.cgroup, &norm));
         let memory_current = self.subtree_memory_bytes(&norm);
+        let effective_frozen = self.is_cgroup_effectively_frozen(&norm);
         Ok(CgroupSnapshot {
+            id: cg.id.0,
+            generation: cg.generation,
             path: cg.path.clone(),
             owner_uid: cg.owner,
             controllers: cg.controllers.clone(),
             subtree_control: cg.subtree_control.clone(),
-            pids_current: subtree_count,
+            pids_current,
             pids_max: cg.pids_max,
+            pids_events: cg.pids_events,
             memory_current,
             memory_max: cg.memory_max,
+            memory_peak: cg.memory_peak.max(memory_current),
+            memory_events: cg.memory_events,
             io_max: cg.io_max.clone(),
+            io_stat: cg.io_stat.clone(),
             cpu_max: cg.cpu_max.clone(),
             cpu_weight: cg.cpu_weight,
-            frozen: cg.frozen,
+            cpu_stat: cg.cpu_stat,
+            requested_freeze: cg.requested_freeze,
+            frozen: effective_frozen,
             devices_allow: cg.devices_allow.clone(),
             devices_deny: cg.devices_deny.clone(),
             direct_pids,
-            subtree_populated: subtree_count > 0,
+            subtree_populated,
         })
     }
 
@@ -4336,5 +5261,365 @@ mod tests {
             !r.cred.cloud_access,
             "refresh-pending process must still lose cloud_access (R7-H18)"
         );
+    }
+
+    #[test]
+    fn cgroup_v2_hierarchical_pids_oom_cpu_freeze_no_internal_proc_and_io_pacer() {
+        let mut t = LocalProcessTable::new(
+            InstanceIdentity {
+                instance: "cg-v2-full".into(),
+                host: "host-a".into(),
+            },
+            1_000,
+        );
+        t.boot_init("host-a", 1_000).unwrap();
+
+        // 1. Create parent & child cgroups and verify no-internal-process rule.
+        t.cgroup_create(&id(0), None, "/user/team", None, None)
+            .unwrap();
+        let mut child_spec = SpawnSpec::new("/usr/bin/a", LocalCred::local_only(id(0), 0o022), "host-a");
+        child_spec.cgroup = Some("/user/team".into());
+        let p_in_team = t.spawn(child_spec, 1_001).unwrap().pid;
+
+        // Enabling subtree_control on non-builtin `/user/team` while it has a direct live process MUST fail EBUSY!
+        assert_eq!(
+            t.cgroup_set_effects(&id(0), "/user/team", "cgroup.subtree_control", "+cpu +pids", 1_001)
+                .unwrap_err()
+                .errno,
+            Errno::EBUSY
+        );
+        // Move process out, enable subtree_control, create child leaf, then verify direct attach into `/user/team` fails EBUSY.
+        t.cgroup_attach_effects(&id(0), p_in_team, "/user").unwrap();
+        t.cgroup_set_effects(
+            &id(0),
+            "/user/team",
+            "cgroup.subtree_control",
+            "+cpu +io +memory +pids",
+            1_002,
+        )
+        .unwrap();
+        assert_eq!(
+            t.cgroup_attach_effects(&id(0), p_in_team, "/user/team")
+                .unwrap_err()
+                .errno,
+            Errno::EBUSY
+        );
+        t.cgroup_create(&id(0), None, "/user/team/worker", None, None)
+            .unwrap();
+        t.cgroup_attach_effects(&id(0), p_in_team, "/user/team/worker")
+            .unwrap();
+
+        // 2. Hierarchical `pids.max` enforced on ancestor `/user/team`, incrementing `pids.events max` + watch notification.
+        let wd_pids = t
+            .watches_mut()
+            .add_watch(1, "/sys/fs/cgroup/user/team/pids.events", crate::watch::IN_MODIFY)
+            .unwrap();
+        t.cgroup_set_effects(&id(0), "/user/team", "pids.max", "1", 1_003)
+            .unwrap();
+        let mut over_spec = SpawnSpec::new("/usr/bin/b", LocalCred::local_only(id(0), 0o022), "host-a");
+        over_spec.cgroup = Some("/user/team/worker".into());
+        assert_eq!(t.spawn(over_spec, 1_004).unwrap_err().errno, Errno::EAGAIN);
+        assert_eq!(t.cgroup_snapshot("/user/team").unwrap().pids_events.max, 1);
+        let pids_ev = t.watches_mut().drain_events(1);
+        assert!(pids_ev.iter().any(|e| e.wd == wd_pids));
+
+        // Lift pids.max and spawn a second process with a remote token to test OOM kill + revocation.
+        t.cgroup_set_effects(&id(0), "/user/team", "pids.max", "8", 1_005)
+            .unwrap();
+        let mut big_cred = LocalCred::local_only(id(0), 0o022);
+        big_cred.remote = Some(remote("tok-oom-victim", 0, true));
+        let mut big_spec = SpawnSpec::new("/usr/bin/hog", big_cred, "host-a");
+        big_spec.cgroup = Some("/user/team/worker".into());
+        let p_hog = t.spawn(big_spec, 1_006).unwrap().pid;
+
+        // 3. Hierarchical `memory.max`, `memory.peak`, `memory.events`, and OOM-kill `CgroupEffectBatch`.
+        t.cgroup_set_effects(&id(0), "/user/team", "memory.max", "1048576", 1_007)
+            .unwrap();
+        t.reserve_memory_effects("host-a", p_in_team, 262_144, false, 1_008)
+            .unwrap();
+        t.reserve_memory_effects("host-a", p_hog, 524_288, false, 1_009)
+            .unwrap();
+        assert_eq!(t.cgroup_snapshot("/user/team").unwrap().memory_peak, 786_432);
+        let (oom_res, oom_batch) =
+            t.reserve_memory_with_effects("host-a", p_hog, 1_048_576, true, 1_010);
+        assert_eq!(oom_res.unwrap_err().errno, Errno::EAGAIN);
+        assert_eq!(oom_batch.oom_kills.len(), 1);
+        assert_eq!(oom_batch.oom_kills[0].victim_pid, p_hog);
+        assert!(oom_batch.signals.iter().any(|s| s.pid == p_hog && s.signal == SIGKILL && s.killed));
+        assert!(oom_batch.revoked_tokens.contains(&"tok-oom-victim".to_string()));
+        let team_snap = t.cgroup_snapshot("/user/team").unwrap();
+        assert!(team_snap.memory_events.max >= 1);
+        assert_eq!(team_snap.memory_events.oom, 1);
+        assert_eq!(team_snap.memory_events.oom_kill, 1);
+        // Ancestor `/` must also receive propagated memory.events counters (P2 #2).
+        let root_snap = t.cgroup_snapshot("/").unwrap();
+        assert!(root_snap.memory_events.max >= 1);
+        assert!(root_snap.memory_events.oom >= 1);
+        assert!(root_snap.memory_events.oom_kill >= 1);
+
+        // 4. Hierarchical `cpu.max` + `cpu.weight` throttling & `cpu.stat`.
+        t.cgroup_set_effects(&id(0), "/user/team", "cpu.max", "10000 100000", 1_011)
+            .unwrap();
+        t.cgroup_set_effects(&id(0), "/user/team/worker", "cpu.weight", "250", 1_011)
+            .unwrap();
+        let d1 = t.request_cpu_slice(p_in_team, 10_000, 10_000).unwrap();
+        assert!(matches!(
+            d1,
+            crate::scheduler::SliceDecision::Granted { slice_usec: 10_000, .. }
+        ));
+        t.account_cpu_execution(p_in_team, 9_000, 1_000, 10_000, 20_000)
+            .unwrap();
+        let d2 = t.request_cpu_slice(p_in_team, 20_000, 4_000).unwrap();
+        assert!(matches!(
+            d2,
+            crate::scheduler::SliceDecision::Throttled { quota_throttled: true, .. }
+        ));
+        let cpu_st = t.cgroup_snapshot("/user/team").unwrap().cpu_stat;
+        assert_eq!(cpu_st.usage_usec, 10_000);
+        assert_eq!(cpu_st.user_usec, 9_000);
+        assert_eq!(cpu_st.system_usec, 1_000);
+        assert!(cpu_st.nr_throttled >= 1);
+
+        // 5. Deadlock-free `cgroup.freeze` (`host_critical_depth` guard) + `cgroup.events` + `cgroup.kill`.
+        let wd_ev = t
+            .watches_mut()
+            .add_watch(1, "/sys/fs/cgroup/user/team/cgroup.events", crate::watch::IN_MODIFY)
+            .unwrap();
+        let freeze_batch = t
+            .cgroup_set_effects(&id(0), "/user/team", "cgroup.freeze", "1", 1_012)
+            .unwrap();
+        assert!(
+            freeze_batch
+                .freeze_transitions
+                .iter()
+                .any(|f| f.pid == p_in_team && f.frozen)
+        );
+        let fgen = freeze_batch.freeze_transitions[0].freeze_gen;
+        // Not yet acknowledged -> `cgroup.events frozen` MUST still be false!
+        assert!(!t.is_cgroup_effectively_frozen("/user/team"));
+        assert!(!t.is_cgroup_effectively_frozen("/user/team/worker"));
+        // Inside host critical section -> `ack_freeze(parked=true)` MUST fail EBUSY!
+        t.enter_host_critical(p_in_team).unwrap();
+        assert!(!t.can_park_for_freeze(p_in_team));
+        assert_eq!(
+            t.ack_freeze(p_in_team, fgen, true).unwrap_err().errno,
+            Errno::EBUSY
+        );
+        t.exit_host_critical(p_in_team).unwrap();
+        assert!(t.can_park_for_freeze(p_in_team));
+        t.ack_freeze(p_in_team, fgen, true).unwrap();
+        // Now BOTH parent and inherited child report `frozen = 1`!
+        assert!(t.is_cgroup_effectively_frozen("/user/team"));
+        assert!(t.is_cgroup_effectively_frozen("/user/team/worker"));
+        assert!(t.watches_mut().drain_events(1).iter().any(|e| e.wd == wd_ev));
+
+        // Thaw restores non-frozen state and emits transition.
+        let thaw_batch = t
+            .cgroup_set_effects(&id(0), "/user/team", "cgroup.freeze", "0", 1_013)
+            .unwrap();
+        assert!(
+            thaw_batch
+                .freeze_transitions
+                .iter()
+                .any(|f| f.pid == p_in_team && !f.frozen)
+        );
+        assert!(!t.is_cgroup_effectively_frozen("/user/team"));
+
+        // 6. Local `io.max` (`rbps`, `wbps`, `riops`, `wiops`) + `io.stat`.
+        t.cgroup_set_effects(
+            &id(0),
+            "/user/team",
+            "io.max",
+            "254:0 rbps=4096 wbps=2048 riops=10 wiops=5",
+            1_014,
+        )
+        .unwrap();
+        let dec1 = t
+            .pace_local_io(
+                p_in_team,
+                "254:0",
+                crate::cgroup_accounting::IoDirection::Write,
+                4096,
+                1,
+                10_000,
+                false,
+            )
+            .unwrap();
+        // 4096 bytes at wbps=2048 requires 2000 ms admission delay!
+        assert_eq!(dec1.sleep_ms, 2_000);
+        // Immediate nonblocking second write hits EAGAIN without advancing!
+        assert_eq!(
+            t.pace_local_io(
+                p_in_team,
+                "254:0",
+                crate::cgroup_accounting::IoDirection::Write,
+                4096,
+                1,
+                10_000,
+                true,
+            )
+            .unwrap_err()
+            .errno,
+            Errno::EAGAIN
+        );
+        t.record_local_io(
+            p_in_team,
+            "254:0",
+            crate::cgroup_accounting::IoDirection::Write,
+            4096,
+        )
+        .unwrap();
+        let team_io = t.cgroup_snapshot("/user/team").unwrap().io_stat.totals();
+        assert_eq!(team_io.wbytes, 4096);
+        assert_eq!(team_io.wios, 1);
+
+        // 7. `cgroup.kill` breaks through freeze and emits SIGKILL!
+        t.cgroup_set_effects(&id(0), "/user/team", "cgroup.freeze", "1", 1_015)
+            .unwrap();
+        let kill_batch = t
+            .cgroup_set_effects(&id(0), "/user/team", "cgroup.kill", "1", 1_016)
+            .unwrap();
+        assert!(
+            kill_batch
+                .signals
+                .iter()
+                .any(|s| s.pid == p_in_team && s.signal == SIGKILL && s.killed)
+        );
+    }
+
+    #[test]
+    fn cgroup_v2_nested_freeze_idle_scheduler_refund_and_zombie_invariants() {
+        let mut t = table_with_init();
+        t.cgroup_create(&id(0), None, "/user/parent", None, None).unwrap();
+        t.cgroup_set_effects(&id(0), "/user/parent", "cgroup.subtree_control", "+cpu +memory +pids", 101)
+            .unwrap();
+        t.cgroup_create(&id(0), None, "/user/parent/a", None, None).unwrap();
+        t.cgroup_create(&id(0), None, "/user/parent/b", None, None).unwrap();
+
+        let mut sa = SpawnSpec::new("/usr/bin/a", LocalCred::local_only(id(0), 0o022), "host-a");
+        sa.cgroup = Some("/user/parent/a".into());
+        let pa = t.spawn(sa, 102).unwrap().pid;
+
+        let mut sb = SpawnSpec::new("/usr/bin/b", LocalCred::local_only(id(0), 0o022), "host-a");
+        sb.cgroup = Some("/user/parent/b".into());
+        let pb = t.spawn(sb, 103).unwrap().pid;
+
+        // 1. Nested parent freeze after child is ALREADY frozen & acked must complete without
+        //    requiring a redundant re-ack from the already-parked child (P1 #2).
+        let child_fb = t
+            .cgroup_set_effects(&id(0), "/user/parent/a", "cgroup.freeze", "1", 104)
+            .unwrap();
+        let child_gen = child_fb.freeze_transitions[0].freeze_gen;
+        t.ack_freeze(pa, child_gen, true).unwrap();
+        assert!(t.is_cgroup_effectively_frozen("/user/parent/a"));
+
+        let parent_fb = t
+            .cgroup_set_effects(&id(0), "/user/parent", "cgroup.freeze", "1", 105)
+            .unwrap();
+        let pb_tr = parent_fb
+            .freeze_transitions
+            .iter()
+            .find(|tr| tr.pid == pb)
+            .expect("pb transition");
+        t.ack_freeze(pb, pb_tr.freeze_gen, true).unwrap();
+        // `pa` was already parked, so `/user/parent` MUST now be effectively frozen immediately!
+        assert!(t.is_cgroup_effectively_frozen("/user/parent"));
+        assert!(t.is_cgroup_effectively_frozen("/user/parent/a"));
+        assert!(t.is_cgroup_effectively_frozen("/user/parent/b"));
+
+        // Thaw parent while child `a` remains locally frozen -> `a` stays frozen, `b` thaws.
+        t.cgroup_set_effects(&id(0), "/user/parent", "cgroup.freeze", "0", 106)
+            .unwrap();
+        assert!(!t.is_cgroup_effectively_frozen("/user/parent"));
+        assert!(!t.is_cgroup_effectively_frozen("/user/parent/b"));
+        assert!(t.is_cgroup_effectively_frozen("/user/parent/a"));
+
+        // Thaw `a` so both can run CPU tests.
+        t.cgroup_set_effects(&id(0), "/user/parent/a", "cgroup.freeze", "0", 107)
+            .unwrap();
+
+        // 2. Inactive/sleeping sibling auto-expiry + `set_task_active(false)` prevents starvation (P1 #1).
+        t.cgroup_set_effects(&id(0), "/user/parent/a", "cpu.weight", "100", 108)
+            .unwrap();
+        t.cgroup_set_effects(&id(0), "/user/parent/b", "cpu.weight", "100", 108)
+            .unwrap();
+        // Both request a slice at t = 1_000.
+        assert!(matches!(
+            t.request_cpu_slice(pa, 1_000, 4_000).unwrap(),
+            crate::scheduler::SliceDecision::Granted { .. }
+        ));
+        assert!(matches!(
+            t.request_cpu_slice(pb, 1_000, 4_000).unwrap(),
+            crate::scheduler::SliceDecision::Granted { .. }
+        ));
+        // `pa` goes to sleep (`set_task_active(false)`) and `pb` keeps running: `pb` MUST never starve!
+        t.set_task_active(pa, false);
+        for i in 0..8u64 {
+            let now = 5_000 + i * 4_000;
+            let dec = t.request_cpu_slice(pb, now, 4_000).unwrap();
+            assert!(
+                matches!(dec, crate::scheduler::SliceDecision::Granted { .. }),
+                "active peer pb must not be starved by inactive sibling pa at step {i}: {dec:?}"
+            );
+            t.account_cpu_execution(pb, 4_000, 0, 4_000, now + 4_000).unwrap();
+        }
+        // Even WITHOUT explicit `set_task_active(false)`, idle expiry (>20 ms) clears stale `pa`.
+        assert!(matches!(
+            t.request_cpu_slice(pa, 100_000, 4_000).unwrap(),
+            crate::scheduler::SliceDecision::Granted { .. }
+        ));
+        // Advance > 25 ms with only `pb` running: `pb` is granted cleanly.
+        for i in 0..6u64 {
+            let now = 130_000 + i * 4_000;
+            let dec = t.request_cpu_slice(pb, now, 4_000).unwrap();
+            assert!(
+                matches!(dec, crate::scheduler::SliceDecision::Granted { .. }),
+                "stale sibling pa must expire after idle window at step {i}: {dec:?}"
+            );
+            t.account_cpu_execution(pb, 4_000, 0, 4_000, now + 4_000).unwrap();
+        }
+
+        // 3. Cross-period and post-migration CPU refunds MUST NOT corrupt new periods/destinations (P1 #6).
+        t.cgroup_set_effects(&id(0), "/user/parent/a", "cpu.max", "10000 100000", 109)
+            .unwrap();
+        assert!(matches!(
+            t.request_cpu_slice(pa, 200_000, 10_000).unwrap(),
+            crate::scheduler::SliceDecision::Granted { slice_usec: 10_000, .. }
+        ));
+        // Jump across period boundary (now = 350_000) and report 0 usage on the old grant:
+        // must NOT inflate the new period's quota beyond 10_000!
+        t.account_cpu_execution(pa, 0, 0, 10_000, 350_000).unwrap();
+        assert!(matches!(
+            t.request_cpu_slice(pa, 350_000, 10_000).unwrap(),
+            crate::scheduler::SliceDecision::Granted { slice_usec: 10_000, .. }
+        ));
+        assert!(matches!(
+            t.request_cpu_slice(pa, 350_100, 1_000).unwrap(),
+            crate::scheduler::SliceDecision::Throttled { quota_throttled: true, .. }
+        ));
+
+        // 4. `reserve_memory_with_effects` killing a larger peer allows the requesting smaller peer
+        //    to succeed and charge its memory (P1 #9)!
+        t.cgroup_set_effects(&id(0), "/user/parent", "memory.max", "1048576", 110)
+            .unwrap();
+        let (r1, _) = t.reserve_memory_with_effects("host-a", pa, 786_432, false, 111);
+        assert!(r1.is_ok());
+        let (r2, _) = t.reserve_memory_with_effects("host-a", pb, 262_144, false, 112);
+        assert!(r2.is_ok());
+        // `pb` requests growth to 524_288 -> breaches 1 MiB -> OOM kills `pa` (786 KiB) -> `pb` succeeds!
+        let (r3, b3) = t.reserve_memory_with_effects("host-a", pb, 524_288, true, 113);
+        assert!(r3.is_ok(), "pb growth should succeed after OOM kills larger peer pa: {r3:?}");
+        assert_eq!(b3.oom_kills.len(), 1);
+        assert_eq!(b3.oom_kills[0].victim_pid, pa);
+        assert_eq!(t.proc(pb).unwrap().memory_bytes, 524_288);
+
+        // 5. Zombie accounting consistency between `cgroup_stat` and `cgroup_snapshot` (P2 #1):
+        //    `pa` is now a Zombie in `/user/parent/a` (not reaped yet).
+        let snap_a = t.cgroup_snapshot("/user/parent/a").unwrap();
+        let stat_a = t.cgroup_stat("/user/parent/a").unwrap();
+        assert_eq!(snap_a.pids_current, 1);
+        assert_eq!(stat_a["pids.current"].as_u64(), Some(1));
+        assert!(!snap_a.subtree_populated);
+        assert_eq!(stat_a["cgroup.events"]["populated"].as_u64(), Some(0));
     }
 }

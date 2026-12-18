@@ -1,6 +1,24 @@
 // Standard Linux signals, coalesced while pending. Shared words are host-visible;
 // handlers and their masks belong to this image and are copied only by fork.
-export const CONTROL_WORDS = 5;
+// Words 0..=4: signal state/pending/mask/ignored/caught (preserved verbatim).
+// Words 5..=11: cgroup v2 execution gate (flags, sched/freeze gen, wake seq, ack gen, grant, account seq, thread critical state).
+export const CONTROL_WORDS = 12;
+export const WORD_STATE = 0;
+export const WORD_PENDING = 1;
+export const WORD_MASK = 2;
+export const WORD_IGNORED = 3;
+export const WORD_CAUGHT = 4;
+export const WORD_EXEC_FLAGS = 5;
+export const WORD_SCHED_GEN = 6;
+export const WORD_WAKE_SEQ = 7;
+export const WORD_FREEZE_ACK_GEN = 8;
+export const WORD_GRANT_USEC = 9;
+export const WORD_ACCOUNT_SEQ = 10;
+export const WORD_THREAD_STATE = 11;
+export const EXEC_THROTTLED = 1 << 0;
+export const EXEC_FREEZE_REQ = 1 << 1;
+export const EXEC_KILLED = 1 << 2;
+export const EXEC_EXITING = 1 << 3;
 export const bit = signal => 1 << (signal - 1);
 export const valid = signal => Number.isInteger(signal) && signal > 0 && signal < 32;
 export const unmaskable = bit(9) | bit(19);

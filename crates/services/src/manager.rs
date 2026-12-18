@@ -62,6 +62,7 @@ pub struct UnitRuntime {
     pub sigterm_sent: bool,
     pub enabled: bool,
     pub mounted: bool,
+    pub cgroup: Option<String>,
     pub desired_gen: u64,
     pub active_gen: u64,
     launching_gen: u64,
@@ -81,6 +82,7 @@ impl UnitRuntime {
             sigterm_sent: false,
             enabled,
             mounted: false,
+            cgroup: None,
             desired_gen: 0,
             active_gen: 0,
             launching_gen: 0,
@@ -249,6 +251,12 @@ impl ServiceManager {
         self.units.get(name).map(|u| u.state)
     }
 
+    pub fn set_unit_cgroup(&mut self, name: &str, cgroup: Option<String>) {
+        if let Some(rt) = self.units.get_mut(name) {
+            rt.cgroup = cgroup;
+        }
+    }
+
     pub fn unit_status(&self, name: &str) -> Option<UnitStatusView> {
         let spec = self.graph.unit(name)?;
         let rt = self.units.get(name)?;
@@ -261,6 +269,8 @@ impl ServiceManager {
             attempts: rt.attempts,
             status_text: rt.status_text.clone(),
             last_error: rt.last_error.clone(),
+            cgroup: rt.cgroup.clone(),
+            resources: None,
         })
     }
 

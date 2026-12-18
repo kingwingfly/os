@@ -12,6 +12,16 @@ pub const DEFAULT_IO_DEVICE: &str = "0:0";
 pub struct IoLimit {
     pub read: Option<u64>,
     pub write: Option<u64>,
+    #[serde(default)]
+    pub riops: Option<u64>,
+    #[serde(default)]
+    pub wiops: Option<u64>,
+}
+
+impl IoLimit {
+    pub fn is_empty(&self) -> bool {
+        self.read.is_none() && self.write.is_none() && self.riops.is_none() && self.wiops.is_none()
+    }
 }
 
 /// Parse a Linux cgroup v2 block device key `"MAJ:MIN"` (two non-empty ASCII unsigned 32-bit
@@ -32,8 +42,8 @@ pub fn parse_io_device_key(tok: &str) -> Option<(u32, u32)> {
 }
 
 /// Parsed single-line `io.max` mutation with optional per-device `MAJ:MIN` key and partial
-/// direction updates (`None` = preserve existing direction limit, `Some(None)` = clear to `max`,
-/// `Some(Some(bps))` = set finite byte rate).
+/// direction/IOPS updates (`None` = preserve existing field, `Some(None)` = clear to `max`,
+/// `Some(Some(val))` = set finite byte-rate or IOPS cap).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IoMaxUpdate {
     /// Canonical `"MAJ:MIN"` device key (`"0:0"` when omitted by legacy callers).
@@ -44,6 +54,10 @@ pub struct IoMaxUpdate {
     pub read: Option<Option<u64>>,
     /// Write byte-rate update (`None` leaves existing `wbps` untouched).
     pub write: Option<Option<u64>>,
+    /// Read IOPS update (`None` leaves existing `riops` untouched).
+    pub riops: Option<Option<u64>>,
+    /// Write IOPS update (`None` leaves existing `wiops` untouched).
+    pub wiops: Option<Option<u64>>,
 }
 
 impl IoMaxUpdate {
@@ -58,6 +72,8 @@ impl IoMaxUpdate {
                 clear_all: true,
                 read: Some(None),
                 write: Some(None),
+                riops: Some(None),
+                wiops: Some(None),
             });
         }
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
@@ -77,17 +93,23 @@ impl IoMaxUpdate {
                 clear_all: false,
                 read: Some(None),
                 write: Some(None),
+                riops: Some(None),
+                wiops: Some(None),
             });
         }
 
         let mut read = None;
         let mut write = None;
+        let mut riops = None;
+        let mut wiops = None;
         let mut seen = 0u8;
         for part in fields {
             let (name, raw_val) = part.split_once('=').ok_or(Errno::EINVAL)?;
             let (slot, bit) = match name {
                 "rbps" => (&mut read, 1u8),
                 "wbps" => (&mut write, 2u8),
+                "riops" => (&mut riops, 4u8),
+                "wiops" => (&mut wiops, 8u8),
                 _ => return Err(Errno::EINVAL.into()),
             };
             if seen & bit != 0 {
@@ -112,6 +134,8 @@ impl IoMaxUpdate {
             clear_all: false,
             read,
             write,
+            riops,
+            wiops,
         })
     }
 }
@@ -120,7 +144,7 @@ impl IoMaxUpdate {
 pub fn format_io_max(limits: &BTreeMap<String, IoLimit>) -> Option<String> {
     let mut entries: Vec<((u32, u32), &str, IoLimit)> = limits
         .iter()
-        .filter(|(_, lim)| lim.read.is_some() || lim.write.is_some())
+        .filter(|(_, lim)| !lim.is_empty())
         .map(|(dev, &lim)| {
             let key = parse_io_device_key(dev).unwrap_or((u32::MAX, u32::MAX));
             (key, dev.as_str(), lim)
@@ -130,13 +154,16 @@ pub fn format_io_max(limits: &BTreeMap<String, IoLimit>) -> Option<String> {
         return None;
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let fmt = |v: Option<u64>| v.map_or_else(|| "max".into(), |n| n.to_string());
     let lines: Vec<String> = entries
         .into_iter()
         .map(|(_, dev, lim)| {
             format!(
-                "{dev} rbps={} wbps={}",
-                lim.read.map_or_else(|| "max".into(), |v| v.to_string()),
-                lim.write.map_or_else(|| "max".into(), |v| v.to_string()),
+                "{dev} rbps={} wbps={} riops={} wiops={}",
+                fmt(lim.read),
+                fmt(lim.write),
+                fmt(lim.riops),
+                fmt(lim.wiops),
             )
         })
         .collect();
@@ -149,12 +176,14 @@ impl IoLimit {
             return Ok(Self::default());
         }
         let mut result = Self::default();
-        let mut seen = 0;
+        let mut seen = 0u8;
         for part in value.split_whitespace() {
             let (name, value) = part.split_once('=').ok_or(Errno::EINVAL)?;
             let (slot, bit) = match name {
-                "rbps" => (&mut result.read, 1),
-                "wbps" => (&mut result.write, 2),
+                "rbps" => (&mut result.read, 1u8),
+                "wbps" => (&mut result.write, 2u8),
+                "riops" => (&mut result.riops, 4u8),
+                "wiops" => (&mut result.wiops, 8u8),
                 _ => return Err(Errno::EINVAL.into()),
             };
             if seen & bit != 0 {
@@ -194,6 +223,12 @@ pub fn io_deadline(now: u64, previous: u64, rate: Option<u64>, bytes: u64) -> Re
     Ok(end as u64)
 }
 
+/// Reserve one I/O operation (or `ops` operations) against an `riops`/`wiops` limit.
+/// No idle burst credit; bounded to the same 30-second maximum reservation horizon as [`io_deadline`].
+pub fn io_iops_deadline(now: u64, previous: u64, iops: Option<u64>, ops: u64) -> Result<u64> {
+    io_deadline(now, previous, iops, ops)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,14 +242,21 @@ mod tests {
         assert!(io_deadline(0, 0, Some(1), u64::MAX).is_err());
         assert!(io_deadline(0, 0, Some(0), 1).is_err());
         assert_eq!(io_deadline(0, 9000, None, u64::MAX).unwrap(), 0);
+        // IOPS reservation obeys identical bounded window without idle credit.
+        let i1 = io_iops_deadline(1000, 0, Some(10), 1).unwrap();
+        assert_eq!(i1, 1100);
+        assert_eq!(io_iops_deadline(1000, i1, Some(10), 2).unwrap(), 1300);
+        assert!(io_iops_deadline(1000, i1, Some(0), 1).is_err());
     }
     #[test]
-    fn only_declared_byte_rate_fields_are_accepted() {
+    fn only_declared_rate_and_iops_fields_are_accepted() {
         assert_eq!(
-            IoLimit::parse("rbps=0 wbps=max").unwrap(),
+            IoLimit::parse("rbps=0 wbps=max riops=250 wiops=max").unwrap(),
             IoLimit {
                 read: Some(0),
-                write: None
+                write: None,
+                riops: Some(250),
+                wiops: None,
             }
         );
         for invalid in [
@@ -224,7 +266,8 @@ mod tests {
             "rbps=+1",
             "rbps=1.0",
             "rbps=1 rbps=2",
-            "riops=10",
+            "riops=10 riops=20",
+            "unknown=10",
         ] {
             assert!(IoLimit::parse(invalid).is_err(), "{invalid}");
         }

@@ -47,7 +47,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use vfs::cgroupfs::{CgroupBridge, CgroupDirInfo, CgroupFs};
+use vfs::cgroupfs::{
+    CgroupBridge, CgroupCpuStat, CgroupDirInfo, CgroupFs, CgroupIoDeviceStat, CgroupMemoryEvents,
+    CgroupPidsEvents,
+};
 use vfs::debugfs::new_debugfs;
 use vfs::devfs::{DevPtsFs, DevTmpFs};
 use vfs::dmcrypt::{DmCryptDeviceBackend, DmCryptRegistry, DmNodeManager};
@@ -1028,6 +1031,14 @@ async fn validate_init_executable_in_root(
 struct Stage1CgroupBridge {
     proc_table: Rc<RefCell<LocalProcessTable>>,
     clock: Rc<dyn Fn() -> Timespec>,
+    pending_effects: Rc<RefCell<kernel::cgroup_accounting::CgroupEffectBatch>>,
+}
+
+impl Stage1CgroupBridge {
+    #[allow(dead_code)]
+    fn take_pending_effects(&self) -> kernel::cgroup_accounting::CgroupEffectBatch {
+        std::mem::take(&mut *self.pending_effects.borrow_mut())
+    }
 }
 
 impl CgroupBridge for Stage1CgroupBridge {
@@ -1040,11 +1051,45 @@ impl CgroupBridge for Stage1CgroupBridge {
             controllers: snap.controllers,
             pids_current: snap.pids_current,
             pids_max: snap.pids_max,
+            pids_events: CgroupPidsEvents {
+                max: snap.pids_events.max,
+            },
             memory_current: snap.memory_current,
             memory_max: snap.memory_max,
+            memory_peak: snap.memory_peak,
+            memory_events: CgroupMemoryEvents {
+                max: snap.memory_events.max,
+                oom: snap.memory_events.oom,
+                oom_kill: snap.memory_events.oom_kill,
+            },
             io_max: snap.io_max,
+            io_stat: snap
+                .io_stat
+                .devices
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        k,
+                        CgroupIoDeviceStat {
+                            rbytes: v.rbytes,
+                            wbytes: v.wbytes,
+                            rios: v.rios,
+                            wios: v.wios,
+                        },
+                    )
+                })
+                .collect(),
             cpu_max: snap.cpu_max,
             cpu_weight: snap.cpu_weight,
+            cpu_stat: CgroupCpuStat {
+                usage_usec: snap.cpu_stat.usage_usec,
+                user_usec: snap.cpu_stat.user_usec,
+                system_usec: snap.cpu_stat.system_usec,
+                nr_periods: snap.cpu_stat.nr_periods,
+                nr_throttled: snap.cpu_stat.nr_throttled,
+                throttled_usec: snap.cpu_stat.throttled_usec,
+            },
+            requested_freeze: snap.requested_freeze,
             frozen: snap.frozen,
             devices_allow: snap.devices_allow,
             devices_deny: snap.devices_deny,
@@ -1077,26 +1122,40 @@ impl CgroupBridge for Stage1CgroupBridge {
     }
 
     fn remove_cgroup(&self, cred: &Cred, path: &str) -> vfs::Result<()> {
-        self.proc_table
+        let batch = self
+            .proc_table
             .borrow_mut()
-            .cgroup_remove(&cred.identity, path)
-            .map_err(|e| e.errno)
+            .cgroup_remove_effects(&cred.identity, path)
+            .map_err(|e| e.errno)?;
+        if !batch.is_empty() {
+            self.pending_effects.borrow_mut().merge(batch);
+        }
+        Ok(())
     }
 
     fn set_control(&self, cred: &Cred, path: &str, key: &str, value: &str) -> vfs::Result<()> {
         let now = (self.clock)().sec;
-        self.proc_table
+        let batch = self
+            .proc_table
             .borrow_mut()
-            .cgroup_set(&cred.identity, path, key, value, now)
-            .map(|_| ())
-            .map_err(|e| e.errno)
+            .cgroup_set_effects(&cred.identity, path, key, value, now)
+            .map_err(|e| e.errno)?;
+        if !batch.is_empty() {
+            self.pending_effects.borrow_mut().merge(batch);
+        }
+        Ok(())
     }
 
     fn attach_pid(&self, cred: &Cred, pid: u32, path: &str) -> vfs::Result<()> {
-        self.proc_table
+        let batch = self
+            .proc_table
             .borrow_mut()
-            .cgroup_attach(&cred.identity, pid, path)
-            .map_err(|e| e.errno)
+            .cgroup_attach_effects(&cred.identity, pid, path)
+            .map_err(|e| e.errno)?;
+        if !batch.is_empty() {
+            self.pending_effects.borrow_mut().merge(batch);
+        }
+        Ok(())
     }
 }
 
@@ -1718,6 +1777,9 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             let cg_bridge: Rc<dyn CgroupBridge> = Rc::new(Stage1CgroupBridge {
                 proc_table: Rc::clone(&proc_table),
                 clock: Rc::clone(&clock),
+                pending_effects: Rc::new(RefCell::new(
+                    kernel::cgroup_accounting::CgroupEffectBatch::default(),
+                )),
             });
             let sys_provider_mounter = sys_provider.clone();
             let clk_sys = Rc::clone(&clock);
@@ -6298,6 +6360,9 @@ mod cgroup_bridge_tests {
                 sec: 1_700_000_000,
                 nsec: 0,
             }),
+            pending_effects: Rc::new(RefCell::new(
+                kernel::cgroup_accounting::CgroupEffectBatch::default(),
+            )),
         };
         let root_cred = Cred::root();
         bridge.create_cgroup(&root_cred, "/user/test-grp").unwrap();

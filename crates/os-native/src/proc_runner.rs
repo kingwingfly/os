@@ -10,8 +10,9 @@ use crate::signals::{
     SignalControl, SignalSnapshot, bit, is_ignored_by_default, is_stopped_by_default,
 };
 use abi::Errno;
+use os_kernel::scheduler::{DEFAULT_SLICE_USEC, SliceDecision};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use wasmtime::{
@@ -23,10 +24,31 @@ use wasmtime::{
 pub const WASM_PAGE_BYTES: usize = 65_536;
 pub const ASYNCIFY_BUFFER_PAGES: u32 = 4;
 
-/// Shared Wasmtime 51 engine + compiled module cache across all guest OS processes.
+/// Scheduling quantum for Wasmtime epoch preemption (`1 ms` fine tick so `cpu.max` sub-4ms
+/// slices can be bounded precisely; demand-driven so 0% idle CPU when no guests run).
+pub const EPOCH_QUANTUM_MS: u64 = 1;
+
+/// Shared Wasmtime 51 engine + compiled module cache + single demand-driven epoch ticker
+/// across all guest OS processes.
 pub struct WasmRuntime {
     pub engine: Engine,
     modules: Mutex<HashMap<String, Module>>,
+    active_guests: Arc<AtomicUsize>,
+    ticker_state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+/// RAII handle keeping the shared `WasmRuntime` epoch ticker active while a guest thread runs.
+pub struct GuestEpochGuard {
+    active_guests: Arc<AtomicUsize>,
+    ticker_state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for GuestEpochGuard {
+    fn drop(&mut self) {
+        self.active_guests.fetch_sub(1, Ordering::Release);
+        let _g = self.ticker_state.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.ticker_state.1.notify_all();
+    }
 }
 
 impl WasmRuntime {
@@ -53,10 +75,51 @@ impl WasmRuntime {
         #[cfg(not(debug_assertions))]
         cfg.cranelift_opt_level(wasmtime::OptLevel::Speed);
         let engine = Engine::new(&cfg).map_err(|e| format!("wasmtime Engine::new: {e}"))?;
+        let active_guests = Arc::new(AtomicUsize::new(0));
+        let ticker_state = Arc::new((Mutex::new(false), Condvar::new()));
+        let active_clone = Arc::clone(&active_guests);
+        let state_clone = Arc::clone(&ticker_state);
+        let engine_clone = engine.clone();
+        let _ = std::thread::Builder::new()
+            .name("os-wasm-epoch-shared".to_string())
+            .spawn(move || {
+                let (lock, cv) = &*state_clone;
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*stopped {
+                    if active_clone.load(Ordering::Acquire) == 0 {
+                        stopped = cv.wait(stopped).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    let (g, _) = cv
+                        .wait_timeout(stopped, Duration::from_millis(EPOCH_QUANTUM_MS))
+                        .unwrap_or_else(|e| e.into_inner());
+                    stopped = g;
+                    if *stopped {
+                        break;
+                    }
+                    if active_clone.load(Ordering::Acquire) > 0 {
+                        engine_clone.increment_epoch();
+                    }
+                }
+            });
         Ok(Arc::new(Self {
             engine,
             modules: Mutex::new(HashMap::new()),
+            active_guests,
+            ticker_state,
         }))
+    }
+
+    pub fn enter_guest(&self) -> GuestEpochGuard {
+        let prev = self.active_guests.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            let _g = self.ticker_state.0.lock().unwrap_or_else(|e| e.into_inner());
+            self.ticker_state.1.notify_all();
+        }
+        GuestEpochGuard {
+            active_guests: Arc::clone(&self.active_guests),
+            ticker_state: Arc::clone(&self.ticker_state),
+        }
     }
 
     pub fn compile_cached(&self, key: &str, bytes: &[u8]) -> Result<Module, String> {
@@ -70,8 +133,7 @@ impl WasmRuntime {
     }
 }
 
-/// RAII guard ticking `Engine::increment_epoch()` every 20 ms while active so tight Wasm loops
-/// preempt promptly on `cancel_flag` or `SIGKILL` (`< 200 ms`).
+/// RAII guard ticking `Engine::increment_epoch()` at `EPOCH_QUANTUM_MS` (4 ms) while active.
 pub struct EpochTickerGuard {
     state: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -79,6 +141,10 @@ pub struct EpochTickerGuard {
 
 impl EpochTickerGuard {
     pub fn start(engine: Engine) -> Self {
+        Self::start_with_interval(engine, Duration::from_millis(EPOCH_QUANTUM_MS))
+    }
+
+    pub fn start_with_interval(engine: Engine, interval: Duration) -> Self {
         let state = Arc::new((Mutex::new(false), Condvar::new()));
         let state_clone = Arc::clone(&state);
         let thread = std::thread::Builder::new()
@@ -87,7 +153,7 @@ impl EpochTickerGuard {
                 let (lock, cv) = &*state_clone;
                 let mut stopped = lock.lock().unwrap();
                 while !*stopped {
-                    let (g, _) = cv.wait_timeout(stopped, Duration::from_millis(20)).unwrap();
+                    let (g, _) = cv.wait_timeout(stopped, interval).unwrap();
                     stopped = g;
                     if *stopped {
                         break;
@@ -410,6 +476,9 @@ pub struct ProcessHost {
     pub sig_callback_fn: Option<TypedFunc<u32, ()>>,
     pub instance_exports: Option<Instance>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub last_cpu_sample_usec: u64,
+    pub last_mono_sample: Instant,
+    pub slice_reserved_usec: u64,
 }
 
 impl ProcessHost {
@@ -578,29 +647,197 @@ impl ProcessHost {
     }
 }
 
-/// Check termination, stop (`SIGSTOP`/`SIGTSTP`), and deliver pending caught/default signals.
-/// Returns `Ok(true)` if a caught signal interrupted a syscall without `SA_RESTART`.
+/// Read per-thread CPU time in microseconds via `CLOCK_THREAD_CPUTIME_ID` on Linux, returning
+/// `None` if unsupported so callers fall back cleanly to monotonic `Instant` deltas.
+fn current_thread_cpu_usec() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid aligned stack `libc::timespec` pointer.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+            let secs = ts.tv_sec as u64;
+            let nsecs = ts.tv_nsec as u64;
+            return Some(secs.saturating_mul(1_000_000).saturating_add(nsecs / 1_000));
+        }
+    }
+    None
+}
+
+/// Account elapsed thread CPU execution since the previous checkpoint and reconcile any unused
+/// slice reservation against the exact `(cgroup_id, period_gen)` granted to this PID.
+pub fn account_host_cpu_checkpoint(host: &mut ProcessHost, in_system_call: bool) {
+    let now_instant = Instant::now();
+    let delta_usec = if let Some(cpu_now) = current_thread_cpu_usec() {
+        let d = cpu_now.saturating_sub(host.last_cpu_sample_usec);
+        host.last_cpu_sample_usec = cpu_now;
+        host.last_mono_sample = now_instant;
+        d
+    } else {
+        let d = u64::try_from(
+            now_instant
+                .saturating_duration_since(host.last_mono_sample)
+                .as_micros(),
+        )
+        .unwrap_or(0);
+        host.last_mono_sample = now_instant;
+        d
+    };
+    if let Some(rt) = host.signals.ctrl.cgroup_runtime().cloned() {
+        let (user_us, sys_us) = if in_system_call {
+            (0, delta_usec)
+        } else {
+            (delta_usec, 0)
+        };
+        let reserved = host.slice_reserved_usec;
+        host.slice_reserved_usec = 0;
+        if delta_usec > 0 || reserved > 0 {
+            rt.account_execution(host.pid, user_us, sys_us, reserved);
+        }
+    }
+}
+
+/// Enforce cgroup v2 `cgroup.freeze`, `cpu.max`, `cpu.weight`, and `cpu.stat` accounting at
+/// epoch callbacks and host-call boundaries.
+///
+/// Anti-deadlock invariant: NEVER parks while `host.signals.ctrl.in_host_critical()` is true!
+/// `SIGKILL` and `cancel_flag` ALWAYS break through freeze and throttle immediately.
+/// Returns the granted CPU slice duration in microseconds (or `DEFAULT_SLICE_USEC` when
+/// `request_cpu_slice` is `false` or no cgroup runtime is attached).
+pub fn enforce_cgroup_execution_gate(
+    host: &mut ProcessHost,
+    in_system_call: bool,
+    request_cpu_slice: bool,
+) -> Result<u64, wasmtime::Error> {
+    let check_abort = |host: &ProcessHost| -> Result<(), wasmtime::Error> {
+        if let Some(sig) = host.signals.ctrl.killed_signal() {
+            return Err(wasmtime::Error::new(GuestControlFlow::Exit {
+                code: 128 + i32::from(sig),
+                signal: Some(sig),
+            }));
+        }
+        if host
+            .cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+        {
+            return Err(wasmtime::Error::new(GuestControlFlow::Exit {
+                code: 128 + 9,
+                signal: Some(9),
+            }));
+        }
+        Ok(())
+    };
+
+    check_abort(host)?;
+
+    // 1. Account elapsed CPU execution since the previous checkpoint.
+    account_host_cpu_checkpoint(host, in_system_call);
+
+    // 2. Deadlock-free critical-section guard: never park while holding kernel/VFS critical locks.
+    if host.signals.ctrl.in_host_critical() {
+        return Ok(DEFAULT_SLICE_USEC);
+    }
+
+    // 3. Deadlock-free `cgroup.freeze` parking (orthogonal to `SIGSTOP`/`SIGCONT`; broken by `SIGKILL`).
+    if host.signals.ctrl.is_freeze_requested() {
+        if let Some(rt) = host.signals.ctrl.cgroup_runtime().cloned() {
+            rt.set_task_active(host.pid, false);
+        }
+        let mut acked_gen = 0u64;
+        while host.signals.ctrl.is_freeze_requested() {
+            check_abort(host)?;
+            let fgen = host.signals.ctrl.freeze_gen();
+            if !host.signals.ctrl.is_freeze_parked() || acked_gen != fgen {
+                host.signals.ctrl.mark_freeze_parked(true, fgen);
+                host.kernel.send_fire_and_forget(KernelCmd::AckFreeze {
+                    pid: host.pid,
+                    freeze_gen: fgen,
+                    parked: true,
+                });
+                acked_gen = fgen;
+            }
+            host.signals.ctrl.wait_timeout(Duration::from_millis(20));
+        }
+        let fgen = host.signals.ctrl.freeze_gen();
+        host.signals.ctrl.mark_freeze_parked(false, fgen);
+        host.kernel.send_fire_and_forget(KernelCmd::AckFreeze {
+            pid: host.pid,
+            freeze_gen: fgen,
+            parked: false,
+        });
+        check_abort(host)?;
+        // Reset sample anchor so frozen park time is never charged as CPU usage.
+        if let Some(cpu_now) = current_thread_cpu_usec() {
+            host.last_cpu_sample_usec = cpu_now;
+        }
+        host.last_mono_sample = Instant::now();
+    }
+
+    // 4. Hierarchical `cpu.max` + `cpu.weight` scheduling gate.
+    if request_cpu_slice
+        && let Some(rt) = host.signals.ctrl.cgroup_runtime().cloned()
+    {
+        loop {
+            check_abort(host)?;
+            if host.signals.ctrl.is_freeze_requested() {
+                return enforce_cgroup_execution_gate(host, in_system_call, request_cpu_slice);
+            }
+            let (decision, now_usec) = rt.request_slice(host.pid, DEFAULT_SLICE_USEC);
+            match decision {
+                SliceDecision::Granted { slice_usec, .. } => {
+                    host.slice_reserved_usec = slice_usec;
+                    if let Some(cpu_now) = current_thread_cpu_usec() {
+                        host.last_cpu_sample_usec = cpu_now;
+                    }
+                    host.last_mono_sample = Instant::now();
+                    return Ok(slice_usec);
+                }
+                SliceDecision::Throttled {
+                    wake_at_usec,
+                    quota_throttled,
+                    ..
+                } => {
+                    if quota_throttled {
+                        rt.set_task_active(host.pid, false);
+                    }
+                    let wait_us = wake_at_usec.saturating_sub(now_usec).clamp(500, 50_000);
+                    host.signals
+                        .ctrl
+                        .wait_timeout(Duration::from_micros(wait_us));
+                }
+            }
+        }
+    }
+
+    Ok(DEFAULT_SLICE_USEC)
+}
+
+/// Check termination, cgroup freeze/CPU quota, stop (`SIGSTOP`/`SIGTSTP`), and deliver pending
+/// caught/default signals. Returns `Ok(true)` if a caught signal interrupted a syscall without
+/// `SA_RESTART`.
 pub fn pause_and_dispatch(
     store: &mut Store<ProcessHost>,
     interruptible: bool,
 ) -> Result<bool, wasmtime::Error> {
-    // 1. Check SIGKILL immediately.
-    if let Some(sig) = store.data().signals.ctrl.killed_signal() {
-        return Err(wasmtime::Error::new(GuestControlFlow::Exit {
-            code: 128 + i32::from(sig),
-            signal: Some(sig),
-        }));
-    }
+    // 1. Check SIGKILL + cgroup freeze immediately.
+    let _ = enforce_cgroup_execution_gate(store.data_mut(), true, false)?;
 
     // 2. Check SIGSTOP/SIGTSTP stop latch.
     if store.data().signals.ctrl.is_stopped() {
+        let pid = store.data().pid;
+        if let Some(rt) = store.data().signals.ctrl.cgroup_runtime().cloned() {
+            rt.set_task_active(pid, false);
+        }
         let cause = store
             .data()
             .signals
             .ctrl
             .stop_cause
             .load(std::sync::atomic::Ordering::SeqCst) as u8;
-        let pid = store.data().pid;
         store
             .data()
             .kernel
@@ -618,6 +855,10 @@ pub fn pause_and_dispatch(
                 .ctrl
                 .wait_timeout(Duration::from_millis(25));
         }
+        if let Some(cpu_now) = current_thread_cpu_usec() {
+            store.data_mut().last_cpu_sample_usec = cpu_now;
+        }
+        store.data_mut().last_mono_sample = Instant::now();
     }
 
     // 3. Do not dispatch signals while rewinding asyncify or already inside a signal handler.
@@ -1373,6 +1614,7 @@ fn run_process_thread(
         }
     }
 
+    let _guest_epoch_guard = runtime.enter_guest();
     let is_fork = fork_snap.is_some();
     let signals = ProcessSignals::new(sig_ctrl, sig_snap, !is_fork);
 
@@ -1400,25 +1642,18 @@ fn run_process_thread(
         sig_callback_fn: None,
         instance_exports: None,
         cancel_flag,
+        last_cpu_sample_usec: current_thread_cpu_usec().unwrap_or(0),
+        last_mono_sample: Instant::now(),
+        slice_reserved_usec: 0,
     };
 
     let mut store = Store::new(&runtime.engine, host);
     store.limiter(|h| &mut h.limiter);
-    store.set_epoch_deadline(1);
-    store.epoch_deadline_callback(|ctx| {
-        let host = ctx.data();
-        let killed = host.signals.ctrl.killed_signal().is_some();
-        let canceled = host
-            .cancel_flag
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::SeqCst));
-        if killed || canceled {
-            return Err(wasmtime::Error::new(GuestControlFlow::Exit {
-                code: 128 + 9,
-                signal: Some(9),
-            }));
-        }
-        Ok(UpdateDeadline::Continue(1))
+    store.set_epoch_deadline((DEFAULT_SLICE_USEC / (EPOCH_QUANTUM_MS * 1_000)).max(1));
+    store.epoch_deadline_callback(|mut ctx| {
+        let slice_usec = enforce_cgroup_execution_gate(ctx.data_mut(), false, true)?;
+        let ticks = (slice_usec / (EPOCH_QUANTUM_MS * 1_000)).max(1);
+        Ok(UpdateDeadline::Continue(ticks))
     });
 
     let (exit_code, exit_sig) = 'exec_loop: loop {
@@ -1449,6 +1684,22 @@ fn run_process_thread(
                 Ok(f) => f,
                 Err(_) => break 'exec_loop (0, None),
             };
+
+            // Enforce initial cgroup.freeze + cpu.max/cpu.weight slice admission BEFORE executing
+            // guest instructions, sizing the Wasmtime epoch deadline to the granted slice quantum.
+            let granted_slice_usec =
+                match enforce_cgroup_execution_gate(store.data_mut(), false, true) {
+                    Ok(us) => us,
+                    Err(err) => {
+                        if let Some(GuestControlFlow::Exit { code, signal }) =
+                            err.downcast_ref::<GuestControlFlow>()
+                        {
+                            break 'exec_loop (*code, *signal);
+                        }
+                        break 'exec_loop (128 + 6, Some(6));
+                    }
+                };
+            store.set_epoch_deadline((granted_slice_usec / (EPOCH_QUANTUM_MS * 1_000)).max(1));
 
             let call_res = entry_fn.call(&mut store, ());
             let pending = match call_res {
@@ -1624,6 +1875,13 @@ fn run_process_thread(
             }
         }
     };
+
+    // Reconcile final CPU execution & unused slice budget before exiting so short-lived tasks
+    // accurately update `cpu.stat` and never leak reserved quota.
+    account_host_cpu_checkpoint(store.data_mut(), false);
+    if let Some(rt) = store.data().signals.ctrl.cgroup_runtime().cloned() {
+        rt.set_task_active(pid, false);
+    }
 
     // Cleanly release all guest descriptors and notify Kernel Actor of exit.
     store.data_mut().close_all_fds();

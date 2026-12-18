@@ -36,6 +36,24 @@ pub struct PeerCred {
     pub gid: u32,
 }
 
+/// Live cgroup v2 resource usage & limit telemetry attached to a supervised unit status.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitResourceTelemetry {
+    pub cpu_usage_usec: u64,
+    pub cpu_nr_throttled: u64,
+    pub cpu_throttled_usec: u64,
+    pub memory_current: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_max: Option<u64>,
+    pub memory_peak: u64,
+    pub pids_current: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids_max: Option<u64>,
+    pub io_rbytes: u64,
+    pub io_wbytes: u64,
+    pub frozen: bool,
+}
+
 /// Runtime state summary reported over the control socket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitStatusView {
@@ -50,6 +68,10 @@ pub struct UnitStatusView {
     pub status_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<UnitResourceTelemetry>,
 }
 
 /// Control request sent by `service` CLI or local orchestrators over `AF_UNIX`.

@@ -94,6 +94,19 @@ pub struct OciResources {
     pub memory: Option<OciMemory>,
     #[serde(default)]
     pub pids: Option<OciPids>,
+    #[serde(default)]
+    pub cpu: Option<OciCpu>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OciCpu {
+    #[serde(default)]
+    pub shares: Option<u64>,
+    #[serde(default)]
+    pub quota: Option<i64>,
+    #[serde(default)]
+    pub period: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -267,6 +280,31 @@ impl OciSpec {
             .filter(|&v| v > 0)
             .map(|v| (v as u64).min(u32::MAX as u64) as u32)
             .unwrap_or(64)
+    }
+
+    pub fn cpu_max(&self) -> Option<String> {
+        let cpu = self
+            .linux
+            .as_ref()
+            .and_then(|l| l.resources.as_ref())
+            .and_then(|r| r.cpu.as_ref())?;
+        let quota = cpu.quota.filter(|&q| q > 0)?;
+        let period = cpu.period.filter(|&p| p >= 1_000).unwrap_or(100_000);
+        Some(format!("{quota} {period}"))
+    }
+
+    pub fn cpu_weight(&self) -> Option<u32> {
+        let shares = self
+            .linux
+            .as_ref()
+            .and_then(|l| l.resources.as_ref())
+            .and_then(|r| r.cpu.as_ref())
+            .and_then(|c| c.shares)
+            .filter(|&s| s > 0)?;
+        // OCI Linux CPU shares (2..=262144, default 1024) mapped onto cgroup v2 `cpu.weight` (1..=10000).
+        let clamped = shares.clamp(2, 262_144);
+        let weight = 1 + ((clamped.saturating_sub(2)).saturating_mul(9_999) / 262_142);
+        Some(weight.clamp(1, 10_000) as u32)
     }
 }
 

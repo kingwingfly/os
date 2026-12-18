@@ -4,12 +4,17 @@
 //!
 //! Zero DOM / zero `wasm-bindgen` dependencies so browser `client-kernel` and `os-native` share
 //! identical enforcement logic (`docs/architecture/contract.md` §2.1, §2.4).
+use crate::cgroup_accounting::{
+    CgroupId, CpuQuota, CpuStat, DEFAULT_CPU_PERIOD_USEC, DEFAULT_CPU_WEIGHT, IoStat,
+    MAX_CPU_WEIGHT, MIN_CPU_WEIGHT, MemoryEvents, PidsEvents,
+};
 use crate::registry::{
     CONTROLLERS, DEVICE_RULES_MAX, in_subtree, may_attach, may_create, may_write,
 };
 use crate::resource::{
     DEFAULT_IO_DEVICE, IoLimit, IoMaxUpdate, format_io_max, parse_io_device_key,
 };
+use crate::scheduler::CgroupSchedNode;
 use abi::{CgroupLifetime, Errno, Error};
 use os_core::permissions::Identity;
 use serde::{Deserialize, Serialize};
@@ -37,8 +42,18 @@ pub const MAX_MEMORY: u64 = 1 << 40;
 /// Runtime capability marker indicating local `memory.max` enforcement.
 pub const RESOURCE_CONTRACT: &str = "resources-v1";
 
+/// Whether `path` is `/` or one of the built-in top-level root slices that may hold both
+/// default processes and delegated child cgroups simultaneously.
+pub fn is_root_or_builtin_slice(path: &str) -> bool {
+    path == "/" || ROOT_CGROUPS.contains(&path)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalCgroup {
+    #[serde(default)]
+    pub id: CgroupId,
+    #[serde(default)]
+    pub generation: u64,
     pub path: String,
     pub owner: u32,
     /// Available controllers (`cgroup.controllers`, inherited from parent's `subtree_control`).
@@ -47,15 +62,41 @@ pub struct LocalCgroup {
     #[serde(default)]
     pub subtree_control: String,
     pub cpu_max: Option<String>,
+    #[serde(default)]
+    pub cpu_quota: Option<CpuQuota>,
     pub cpu_weight: u32,
+    #[serde(default)]
+    pub cpu_stat: CpuStat,
     pub memory_max: Option<u64>,
+    #[serde(default)]
+    pub memory_peak: u64,
+    #[serde(default)]
+    pub memory_events: MemoryEvents,
     pub pids_max: Option<u32>,
+    #[serde(default)]
+    pub pids_events: PidsEvents,
     pub io_max: Option<String>,
-    /// Per-device (`MAJ:MIN`) `io.max` byte-rate limits.
+    /// Per-device (`MAJ:MIN`) `io.max` byte-rate and IOPS limits.
     #[serde(default)]
     pub io_limits: BTreeMap<String, IoLimit>,
     pub io_read_bps: Option<u64>,
     pub io_write_bps: Option<u64>,
+    #[serde(default)]
+    pub io_read_iops: Option<u64>,
+    #[serde(default)]
+    pub io_write_iops: Option<u64>,
+    #[serde(default)]
+    pub io_stat: IoStat,
+    /// Explicit local freeze request written to `cgroup.freeze` (`0` or `1`).
+    #[serde(default)]
+    pub requested_freeze: bool,
+    /// Inherited freeze state from any proper ancestor's `requested_freeze`.
+    #[serde(default)]
+    pub inherited_freeze: bool,
+    /// Monotonic generation bumped on every effective freeze/thaw transition.
+    #[serde(default)]
+    pub freeze_gen: u64,
+    /// Effective freeze request (`requested_freeze || inherited_freeze`).
     pub frozen: bool,
     pub devices_allow: Vec<String>,
     pub devices_deny: Vec<String>,
@@ -65,28 +106,46 @@ pub struct LocalCgroup {
 }
 
 impl LocalCgroup {
+    #[allow(clippy::too_many_arguments)]
     fn new(
+        id: CgroupId,
+        generation: u64,
         path: String,
         owner: u32,
         controllers: String,
         subtree_control: String,
+        inherited_freeze: bool,
+        freeze_gen: u64,
         lifetime: Option<CgroupLifetime>,
         lifetime_owner: Option<u32>,
     ) -> Self {
         Self {
+            id,
+            generation,
             path,
             owner,
             controllers,
             subtree_control,
             cpu_max: None,
-            cpu_weight: 100,
+            cpu_quota: None,
+            cpu_weight: DEFAULT_CPU_WEIGHT,
+            cpu_stat: CpuStat::default(),
             memory_max: None,
+            memory_peak: 0,
+            memory_events: MemoryEvents::default(),
             pids_max: None,
+            pids_events: PidsEvents::default(),
             io_max: None,
             io_limits: BTreeMap::new(),
             io_read_bps: None,
             io_write_bps: None,
-            frozen: false,
+            io_read_iops: None,
+            io_write_iops: None,
+            io_stat: IoStat::default(),
+            requested_freeze: false,
+            inherited_freeze,
+            freeze_gen,
+            frozen: inherited_freeze,
             devices_allow: Vec::new(),
             devices_deny: Vec::new(),
             lifetime,
@@ -95,10 +154,16 @@ impl LocalCgroup {
         }
     }
 
+    pub fn effective_freeze_requested(&self) -> bool {
+        self.requested_freeze || self.inherited_freeze
+    }
+
     pub fn io_limit(&self) -> IoLimit {
         IoLimit {
             read: self.io_read_bps,
             write: self.io_write_bps,
+            riops: self.io_read_iops,
+            wiops: self.io_write_iops,
         }
     }
 
@@ -114,6 +179,8 @@ impl LocalCgroup {
         self.io_max = format_io_max(&self.io_limits);
         let mut min_read: Option<u64> = None;
         let mut min_write: Option<u64> = None;
+        let mut min_riops: Option<u64> = None;
+        let mut min_wiops: Option<u64> = None;
         for lim in self.io_limits.values() {
             if let Some(r) = lim.read {
                 min_read = Some(min_read.map_or(r, |cur| cur.min(r)));
@@ -121,9 +188,17 @@ impl LocalCgroup {
             if let Some(w) = lim.write {
                 min_write = Some(min_write.map_or(w, |cur| cur.min(w)));
             }
+            if let Some(ri) = lim.riops {
+                min_riops = Some(min_riops.map_or(ri, |cur| cur.min(ri)));
+            }
+            if let Some(wi) = lim.wiops {
+                min_wiops = Some(min_wiops.map_or(wi, |cur| cur.min(wi)));
+            }
         }
         self.io_read_bps = min_read;
         self.io_write_bps = min_write;
+        self.io_read_iops = min_riops;
+        self.io_write_iops = min_wiops;
     }
 }
 
@@ -151,7 +226,7 @@ fn apply_subtree_control_delta(
     available: &str,
     current: &str,
     delta_spec: &str,
-) -> Result<(String, Vec<&'static str>), Error> {
+) -> Result<(String, Vec<&'static str>, Vec<&'static str>), Error> {
     let avail = parse_controller_set(available);
     let mut next = parse_controller_set(current);
     let mut to_enable: BTreeSet<&'static str> = BTreeSet::new();
@@ -189,6 +264,7 @@ fn apply_subtree_control_delta(
         ));
     }
 
+    let mut enabled = Vec::new();
     for &ctrl in &to_enable {
         if !avail.contains(ctrl) {
             return Err(Error::because(
@@ -196,7 +272,9 @@ fn apply_subtree_control_delta(
                 format!("controller {ctrl} is not available in cgroup.controllers"),
             ));
         }
-        next.insert(ctrl);
+        if next.insert(ctrl) {
+            enabled.push(ctrl);
+        }
     }
 
     let mut disabled = Vec::new();
@@ -206,20 +284,33 @@ fn apply_subtree_control_delta(
         }
     }
 
-    Ok((format_controller_set(&next), disabled))
+    Ok((format_controller_set(&next), enabled, disabled))
 }
 
-/// Side effect requested by a `cgroup.set` mutation.
+/// Side effect requested by a `cgroup.set` mutation (translated into a unified
+/// [`crate::cgroup_accounting::CgroupEffectBatch`] by `LocalProcessTable`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CgroupSetEffect {
     None,
     /// `cgroup.kill = 1`: caller (`LocalProcessTable`) must SIGKILL every process in `path`'s subtree.
     KillSubtree(String),
-    /// `io.max` updated: caller may sync effective policy for active remote credentials in subtree.
+    /// `io.max` updated: caller must refresh local `IoPacer` and sync active remote credentials.
     IoPolicyChanged {
         path: String,
         rbps: Option<u64>,
         wbps: Option<u64>,
+        riops: Option<u64>,
+        wiops: Option<u64>,
+    },
+    /// `cpu.max` or `cpu.weight` updated: caller must refresh scheduler policy and wake throttled tasks if needed.
+    CpuPolicyChanged { path: String },
+    /// `memory.max` updated: caller must enforce OOM if live subtree usage now exceeds `limit`.
+    MemoryLimitChanged { path: String, limit: Option<u64> },
+    /// `cgroup.freeze` updated: caller must park/wake affected processes and emit `cgroup.events` watches.
+    FreezeChanged {
+        path: String,
+        requested: bool,
+        affected: Vec<(String, bool, u64)>,
     },
 }
 
@@ -311,6 +402,8 @@ pub fn runtime_enforces_memory(runtime: Option<&str>) -> bool {
 
 #[derive(Clone, Debug)]
 pub struct CgroupTable {
+    next_id: u64,
+    next_freeze_gen: u64,
     groups: BTreeMap<String, LocalCgroup>,
 }
 
@@ -324,22 +417,173 @@ impl CgroupTable {
     pub fn new() -> Self {
         let mut groups = BTreeMap::new();
         let all = CONTROLLERS.join(" ");
+        let mut next_id = 1u64;
         groups.insert(
             "/".into(),
-            LocalCgroup::new("/".into(), 0, all.clone(), all.clone(), None, None),
+            LocalCgroup::new(
+                CgroupId(next_id),
+                1,
+                "/".into(),
+                0,
+                all.clone(),
+                all.clone(),
+                false,
+                0,
+                None,
+                None,
+            ),
         );
+        next_id += 1;
         for root in ROOT_CGROUPS {
             groups.insert(
                 root.into(),
-                LocalCgroup::new(root.into(), 0, all.clone(), all.clone(), None, None),
+                LocalCgroup::new(
+                    CgroupId(next_id),
+                    1,
+                    root.into(),
+                    0,
+                    all.clone(),
+                    all.clone(),
+                    false,
+                    0,
+                    None,
+                    None,
+                ),
             );
+            next_id += 1;
         }
-        Self { groups }
+        Self {
+            next_id,
+            next_freeze_gen: 1,
+            groups,
+        }
     }
 
     pub fn get(&self, path: &str) -> Option<&LocalCgroup> {
         let norm = normalize_cgroup_path(path).ok()?;
         self.groups.get(&norm)
+    }
+
+    pub fn get_mut(&mut self, path: &str) -> Option<&mut LocalCgroup> {
+        let norm = normalize_cgroup_path(path).ok()?;
+        self.groups.get_mut(&norm)
+    }
+
+    pub fn live_ids(&self) -> BTreeSet<CgroupId> {
+        self.groups.values().map(|g| g.id).collect()
+    }
+
+    pub fn all_paths(&self) -> Vec<String> {
+        self.groups.keys().cloned().collect()
+    }
+
+    pub fn ancestors_sched_nodes(&self, path: &str) -> Vec<CgroupSchedNode> {
+        let mut out = Vec::new();
+        let mut prev_id: Option<CgroupId> = None;
+        for anc in ancestors(path) {
+            if let Some(g) = self.groups.get(&anc) {
+                out.push(CgroupSchedNode {
+                    id: g.id,
+                    parent_id: prev_id,
+                    quota: g.cpu_quota,
+                    weight: g.cpu_weight,
+                });
+                prev_id = Some(g.id);
+            }
+        }
+        out
+    }
+
+    pub fn ancestors_ids(&self, path: &str) -> Vec<CgroupId> {
+        ancestors(path)
+            .into_iter()
+            .filter_map(|anc| self.groups.get(&anc).map(|g| g.id))
+            .collect()
+    }
+
+    pub fn ancestors_io_limits(&self, path: &str, device: &str) -> Vec<(CgroupId, IoLimit, IoLimit)> {
+        let canonical = parse_io_device_key(device)
+            .map(|(maj, min)| format!("{maj}:{min}"))
+            .unwrap_or_else(|| DEFAULT_IO_DEVICE.to_string());
+        ancestors(path)
+            .into_iter()
+            .filter_map(|anc| {
+                let g = self.groups.get(&anc)?;
+                let exact = g.io_limits.get(&canonical).copied().unwrap_or_default();
+                let wildcard = g
+                    .io_limits
+                    .get(DEFAULT_IO_DEVICE)
+                    .copied()
+                    .unwrap_or_default();
+                Some((g.id, exact, wildcard))
+            })
+            .collect()
+    }
+
+    pub fn record_io_stat(&mut self, path: &str, device: &str, is_write: bool, bytes: u64) {
+        for anc in ancestors(path) {
+            if let Some(g) = self.groups.get_mut(&anc) {
+                g.io_stat.record(device, is_write, bytes);
+            }
+        }
+    }
+
+    pub fn update_memory_peak(&mut self, path: &str, subtree_memory: impl Fn(&str) -> u64) {
+        for anc in ancestors(path) {
+            let cur = subtree_memory(&anc);
+            if let Some(g) = self.groups.get_mut(&anc)
+                && cur > g.memory_peak
+            {
+                g.memory_peak = cur;
+            }
+        }
+    }
+
+    pub fn record_pids_max_event(&mut self, path: &str) {
+        for anc in ancestors(path) {
+            if let Some(g) = self.groups.get_mut(&anc) {
+                g.pids_events.max = g.pids_events.max.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn record_memory_max_event(&mut self, path: &str) {
+        for anc in ancestors(path) {
+            if let Some(g) = self.groups.get_mut(&anc) {
+                g.memory_events.max = g.memory_events.max.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn record_memory_oom_event(&mut self, path: &str, killed: bool) {
+        for anc in ancestors(path) {
+            if let Some(g) = self.groups.get_mut(&anc) {
+                g.memory_events.oom = g.memory_events.oom.saturating_add(1);
+                if killed {
+                    g.memory_events.oom_kill = g.memory_events.oom_kill.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    pub fn set_cpu_stat(&mut self, path: &str, stat: CpuStat) {
+        if let Some(g) = self.groups.get_mut(path) {
+            g.cpu_stat = stat;
+        }
+    }
+
+    pub fn check_no_internal_process_attach(&self, target_path: &str) -> Result<(), Error> {
+        let norm = normalize_cgroup_path(target_path)?;
+        let group = self.groups.get(&norm).ok_or(Errno::ENOENT)?;
+        if !is_root_or_builtin_slice(&norm) && !group.subtree_control.is_empty() {
+            return Err(Error::because(
+                Errno::EBUSY,
+                format!(
+                    "cannot attach process to non-leaf cgroup {norm} with active cgroup.subtree_control"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     pub fn create(
@@ -388,6 +632,8 @@ impl CgroupTable {
             }
         };
         let available = parent.subtree_control.clone();
+        let inherited_freeze = parent.effective_freeze_requested();
+        let parent_freeze_gen = parent.freeze_gen;
         let subtree_control = match ctrl_spec {
             Some(spec) => {
                 let avail_set = parse_controller_set(&available);
@@ -412,13 +658,19 @@ impl CgroupTable {
             }
             None => String::new(),
         };
+        let id = CgroupId(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
         self.groups.insert(
             path.clone(),
             LocalCgroup::new(
+                id,
+                1,
                 path,
                 cred.id,
                 available,
                 subtree_control,
+                inherited_freeze,
+                parent_freeze_gen,
                 lifetime,
                 lifetime_owner,
             ),
@@ -469,6 +721,18 @@ impl CgroupTable {
         value: &str,
         subtree_has_untracked: impl Fn(&str) -> bool,
     ) -> Result<CgroupSetEffect, Error> {
+        self.set_checked_full(cred, raw_path, key, value, subtree_has_untracked, |_| false)
+    }
+
+    pub fn set_checked_full(
+        &mut self,
+        cred: &Identity,
+        raw_path: &str,
+        key: &str,
+        value: &str,
+        subtree_has_untracked: impl Fn(&str) -> bool,
+        has_direct_live_procs: impl Fn(&str) -> bool,
+    ) -> Result<CgroupSetEffect, Error> {
         let path = normalize_cgroup_path(raw_path)?;
         let (owner, retired) = {
             let group = self.groups.get(&path).ok_or(Errno::ENOENT)?;
@@ -487,7 +751,21 @@ impl CgroupTable {
                     let g = self.groups.get(&path).unwrap();
                     (g.controllers.clone(), g.subtree_control.clone())
                 };
-                let (next, disabled) = apply_subtree_control_delta(&available, &current, trimmed)?;
+                let (next, enabled, disabled) =
+                    apply_subtree_control_delta(&available, &current, trimmed)?;
+                // Linux cgroup v2 no-internal-process rule: a non-root/non-builtin cgroup with
+                // direct member processes cannot enable child controllers in `subtree_control`.
+                if !enabled.is_empty()
+                    && !is_root_or_builtin_slice(&path)
+                    && has_direct_live_procs(&path)
+                {
+                    return Err(Error::because(
+                        Errno::EBUSY,
+                        format!(
+                            "cannot enable subtree controllers on {path}: cgroup has direct member processes"
+                        ),
+                    ));
+                }
                 if !disabled.is_empty() {
                     for (child_path, child) in &self.groups {
                         if parent_cgroup(child_path).as_deref() == Some(path.as_str()) {
@@ -549,7 +827,7 @@ impl CgroupTable {
                     Some(limit)
                 };
                 self.groups.get_mut(&path).unwrap().memory_max = next;
-                Ok(CgroupSetEffect::None)
+                Ok(CgroupSetEffect::MemoryLimitChanged { path, limit: next })
             }
             "io.max" => {
                 let upd = IoMaxUpdate::parse(trimmed)?;
@@ -564,7 +842,13 @@ impl CgroupTable {
                     if let Some(next_w) = upd.write {
                         cur.write = next_w;
                     }
-                    if cur.read.is_none() && cur.write.is_none() {
+                    if let Some(next_ri) = upd.riops {
+                        cur.riops = next_ri;
+                    }
+                    if let Some(next_wi) = upd.wiops {
+                        cur.wiops = next_wi;
+                    }
+                    if cur.is_empty() {
                         group.io_limits.remove(&upd.device);
                     } else {
                         group.io_limits.insert(upd.device, cur);
@@ -573,65 +857,91 @@ impl CgroupTable {
                 group.sync_io_summary();
                 let rbps = group.io_read_bps;
                 let wbps = group.io_write_bps;
-                Ok(CgroupSetEffect::IoPolicyChanged { path, rbps, wbps })
+                let riops = group.io_read_iops;
+                let wiops = group.io_write_iops;
+                Ok(CgroupSetEffect::IoPolicyChanged {
+                    path,
+                    rbps,
+                    wbps,
+                    riops,
+                    wiops,
+                })
             }
             "cpu.max" => {
-                if trimmed == "max" {
-                    self.groups.get_mut(&path).unwrap().cpu_max = None;
+                let quota = CpuQuota::parse(trimmed)?;
+                let group = self.groups.get_mut(&path).unwrap();
+                if quota.is_limited() {
+                    group.cpu_quota = Some(quota);
+                    group.cpu_max = Some(quota.format());
+                } else if quota.period_usec != DEFAULT_CPU_PERIOD_USEC {
+                    group.cpu_quota = Some(quota);
+                    group.cpu_max = Some(quota.format());
                 } else {
-                    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                    if parts.len() != 2 {
-                        return Err(Errno::EINVAL.into());
-                    }
-                    let quota_ok = parts[0] == "max"
-                        || (!parts[0].is_empty()
-                            && parts[0].bytes().all(|b| b.is_ascii_digit())
-                            && parts[0].parse::<u64>().is_ok_and(|n| n > 0));
-                    let period_ok = !parts[1].is_empty()
-                        && parts[1].bytes().all(|b| b.is_ascii_digit())
-                        && parts[1].parse::<u64>().is_ok_and(|n| n > 0);
-                    if !quota_ok || !period_ok {
-                        return Err(Errno::EINVAL.into());
-                    }
-                    if parts[0] != "max" {
-                        return Err(Error::because(
-                            Errno::EOPNOTSUPP,
-                            "cpu.max quota enforcement is not supported",
-                        ));
-                    }
-                    self.groups.get_mut(&path).unwrap().cpu_max = None;
+                    group.cpu_quota = None;
+                    group.cpu_max = None;
                 }
-                Ok(CgroupSetEffect::None)
+                Ok(CgroupSetEffect::CpuPolicyChanged { path })
             }
             "cpu.weight" => {
                 if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(Errno::EINVAL.into());
                 }
                 let weight = trimmed.parse::<u32>().map_err(|_| Errno::EINVAL)?;
-                if !(1..=10_000).contains(&weight) {
+                if !(MIN_CPU_WEIGHT..=MAX_CPU_WEIGHT).contains(&weight) {
                     return Err(Errno::EINVAL.into());
                 }
-                if weight != 100 {
-                    return Err(Error::because(
-                        Errno::EOPNOTSUPP,
-                        "cpu.weight enforcement is not supported",
-                    ));
-                }
                 self.groups.get_mut(&path).unwrap().cpu_weight = weight;
-                Ok(CgroupSetEffect::None)
+                Ok(CgroupSetEffect::CpuPolicyChanged { path })
             }
             "cgroup.freeze" => {
-                match trimmed {
-                    "0" => self.groups.get_mut(&path).unwrap().frozen = false,
-                    "1" => {
-                        return Err(Error::because(
-                            Errno::EOPNOTSUPP,
-                            "cgroup.freeze is not supported",
-                        ));
-                    }
-                    _ => return Err(Errno::EINVAL.into()),
+                if path == "/" {
+                    return Err(Errno::EINVAL.into());
                 }
-                Ok(CgroupSetEffect::None)
+                let requested = match trimmed {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(Errno::EINVAL.into()),
+                };
+                self.groups.get_mut(&path).unwrap().requested_freeze = requested;
+                // Recompute inherited & effective freeze states across `path`'s entire subtree.
+                let mut subtree_paths: Vec<String> = self
+                    .groups
+                    .keys()
+                    .filter(|p| in_subtree(p, &path))
+                    .cloned()
+                    .collect();
+                // Sort shallowest first so parents are computed before descendants.
+                subtree_paths.sort_by_key(|p| p.len());
+                let op_gen = self.next_freeze_gen;
+                self.next_freeze_gen = self.next_freeze_gen.saturating_add(1);
+                let mut affected = Vec::new();
+                for sub_path in subtree_paths {
+                    let inherited = ancestors(&sub_path)
+                        .into_iter()
+                        .filter(|anc| anc != &sub_path)
+                        .any(|anc| {
+                            self.groups
+                                .get(&anc)
+                                .is_some_and(|g| g.requested_freeze)
+                        });
+                    let g = self.groups.get_mut(&sub_path).unwrap();
+                    let prev_eff = g.frozen;
+                    g.inherited_freeze = inherited;
+                    let next_eff = g.requested_freeze || g.inherited_freeze;
+                    g.frozen = next_eff;
+                    // Propagate `op_gen` across the whole frozen subtree (or any transitioning
+                    // / targeted node) so nested parent-after-child freezes share one consistent
+                    // generation and already-parked descendants stay acknowledged.
+                    if prev_eff != next_eff || sub_path == path || next_eff {
+                        g.freeze_gen = op_gen;
+                        affected.push((sub_path, next_eff, op_gen));
+                    }
+                }
+                Ok(CgroupSetEffect::FreezeChanged {
+                    path,
+                    requested,
+                    affected,
+                })
             }
             "devices.allow" => {
                 if trimmed.is_empty() || trimmed.len() > 128 || trimmed.contains('\0') {
@@ -726,10 +1036,12 @@ impl CgroupTable {
         })
     }
 
-    /// Effective minimum `(rbps, wbps)` across all ancestors of `path`.
+    /// Effective minimum `(rbps, wbps, riops, wiops)` across all ancestors of `path`.
     pub fn effective_io_limit(&self, path: &str) -> IoLimit {
         let mut read: Option<u64> = None;
         let mut write: Option<u64> = None;
+        let mut riops: Option<u64> = None;
+        let mut wiops: Option<u64> = None;
         for anc in ancestors(path) {
             if let Some(g) = self.groups.get(&anc) {
                 if let Some(r) = g.io_read_bps {
@@ -738,19 +1050,32 @@ impl CgroupTable {
                 if let Some(w) = g.io_write_bps {
                     write = Some(write.map_or(w, |cur| cur.min(w)));
                 }
+                if let Some(ri) = g.io_read_iops {
+                    riops = Some(riops.map_or(ri, |cur| cur.min(ri)));
+                }
+                if let Some(wi) = g.io_write_iops {
+                    wiops = Some(wiops.map_or(wi, |cur| cur.min(wi)));
+                }
             }
         }
-        IoLimit { read, write }
+        IoLimit {
+            read,
+            write,
+            riops,
+            wiops,
+        }
     }
 
-    /// Effective minimum `(rbps, wbps)` across all ancestors of `path` for a specific `"MAJ:MIN"`
-    /// block device (applying both exact-device limits and wildcard `"0:0"` limits).
+    /// Effective minimum `(rbps, wbps, riops, wiops)` across all ancestors of `path` for a
+    /// specific `"MAJ:MIN"` block device (applying both exact-device and wildcard `"0:0"` limits).
     pub fn effective_io_limit_for_device(&self, path: &str, device: &str) -> IoLimit {
         let canonical = parse_io_device_key(device)
             .map(|(maj, min)| format!("{maj}:{min}"))
             .unwrap_or_else(|| device.to_string());
         let mut read: Option<u64> = None;
         let mut write: Option<u64> = None;
+        let mut riops: Option<u64> = None;
+        let mut wiops: Option<u64> = None;
         for anc in ancestors(path) {
             if let Some(g) = self.groups.get(&anc) {
                 for key in [canonical.as_str(), DEFAULT_IO_DEVICE] {
@@ -761,11 +1086,22 @@ impl CgroupTable {
                         if let Some(w) = lim.write {
                             write = Some(write.map_or(w, |cur| cur.min(w)));
                         }
+                        if let Some(ri) = lim.riops {
+                            riops = Some(riops.map_or(ri, |cur| cur.min(ri)));
+                        }
+                        if let Some(wi) = lim.wiops {
+                            wiops = Some(wiops.map_or(wi, |cur| cur.min(wi)));
+                        }
                     }
                 }
             }
         }
-        IoLimit { read, write }
+        IoLimit {
+            read,
+            write,
+            riops,
+            wiops,
+        }
     }
 
     /// Verify that adding `delta` processes into `target_path` (when migrating from `from_path`,
@@ -777,14 +1113,47 @@ impl CgroupTable {
         delta: usize,
         subtree_count: impl Fn(&str) -> usize,
     ) -> Result<(), Error> {
-        let norm = normalize_cgroup_path(target_path)?;
+        self.find_pids_admit_breach(from_path, target_path, delta, subtree_count)
+            .map_err(|(_, err)| err)
+    }
+
+    /// Mutable variant of [`Self::check_pids_admit`] that increments `pids.events max` on the
+    /// breaching ancestor cgroup(s) when rejecting with `EAGAIN`, returning the breaching path.
+    pub fn check_pids_admit_and_record(
+        &mut self,
+        from_path: Option<&str>,
+        target_path: &str,
+        delta: usize,
+        subtree_count: impl Fn(&str) -> usize,
+    ) -> Result<(), (Option<String>, Error)> {
+        match self.find_pids_admit_breach(from_path, target_path, delta, subtree_count) {
+            Ok(()) => Ok(()),
+            Err((Some(breached), err)) => {
+                self.record_pids_max_event(&breached);
+                Err((Some(breached), err))
+            }
+            Err((None, err)) => Err((None, err)),
+        }
+    }
+
+    fn find_pids_admit_breach(
+        &self,
+        from_path: Option<&str>,
+        target_path: &str,
+        delta: usize,
+        subtree_count: impl Fn(&str) -> usize,
+    ) -> Result<(), (Option<String>, Error)> {
+        let norm = normalize_cgroup_path(target_path).map_err(|e| (None, e))?;
         if !self.groups.contains_key(&norm) {
-            return Err(Errno::ENOENT.into());
+            return Err((None, Errno::ENOENT.into()));
         }
         for anc in ancestors(&norm) {
-            let group = self.groups.get(&anc).ok_or(Errno::ENOENT)?;
+            let group = self
+                .groups
+                .get(&anc)
+                .ok_or_else(|| (None, Error::from(Errno::ENOENT)))?;
             if group.retired {
-                return Err(Errno::ENOENT.into());
+                return Err((None, Errno::ENOENT.into()));
             }
             // If migrating from `from_path` and `from_path` is already inside `anc`, net delta is 0.
             if from_path.is_some_and(|from| in_subtree(from, &anc)) {
@@ -793,7 +1162,7 @@ impl CgroupTable {
             if let Some(limit) = group.pids_max {
                 let current = subtree_count(&anc);
                 if current.saturating_add(delta) > limit as usize {
-                    return Err(Errno::EAGAIN.into());
+                    return Err((Some(anc), Errno::EAGAIN.into()));
                 }
             }
         }
@@ -810,16 +1179,66 @@ impl CgroupTable {
         runtime_tracked: bool,
         subtree_memory: impl Fn(&str) -> u64,
     ) -> Result<(), Error> {
-        let norm = normalize_cgroup_path(target_path)?;
+        self.find_memory_admit_breach(
+            from_path,
+            target_path,
+            delta_bytes,
+            runtime_tracked,
+            subtree_memory,
+        )
+        .map_err(|(_, err)| err)
+    }
+
+    /// Mutable variant of [`Self::check_memory_admit`] that increments `memory.events max` on the
+    /// breaching ancestor cgroup when rejecting with `EAGAIN`, returning the breaching path.
+    pub fn check_memory_admit_and_record(
+        &mut self,
+        from_path: Option<&str>,
+        target_path: &str,
+        delta_bytes: u64,
+        runtime_tracked: bool,
+        subtree_memory: impl Fn(&str) -> u64,
+    ) -> Result<(), (Option<String>, Error)> {
+        match self.find_memory_admit_breach(
+            from_path,
+            target_path,
+            delta_bytes,
+            runtime_tracked,
+            subtree_memory,
+        ) {
+            Ok(()) => Ok(()),
+            Err((Some(breached), err)) => {
+                self.record_memory_max_event(&breached);
+                Err((Some(breached), err))
+            }
+            Err((None, err)) => Err((None, err)),
+        }
+    }
+
+    fn find_memory_admit_breach(
+        &self,
+        from_path: Option<&str>,
+        target_path: &str,
+        delta_bytes: u64,
+        runtime_tracked: bool,
+        subtree_memory: impl Fn(&str) -> u64,
+    ) -> Result<(), (Option<String>, Error)> {
+        let norm = normalize_cgroup_path(target_path).map_err(|e| (None, e))?;
         for anc in ancestors(&norm) {
-            let group = self.groups.get(&anc).ok_or(Errno::ENOENT)?;
+            let group = self
+                .groups
+                .get(&anc)
+                .ok_or_else(|| (None, Error::from(Errno::ENOENT)))?;
             let Some(limit) = group.memory_max else {
                 continue;
             };
             if !runtime_tracked {
-                return Err(Error::because(
-                    Errno::EOPNOTSUPP,
-                    "memory.max requires resources-v1 runtime enforcement",
+                return Err((
+                    None,
+                    Error::because(
+                        Errno::EOPNOTSUPP,
+                        "memory.max requires resources-v1 runtime enforcement",
+                    ),
                 ));
             }
             if from_path.is_some_and(|from| in_subtree(from, &anc)) {
@@ -827,9 +1246,9 @@ impl CgroupTable {
             }
             let current = subtree_memory(&anc);
             if delta_bytes > 0 && current.saturating_add(delta_bytes) > limit {
-                return Err(Error::because(
-                    Errno::EAGAIN,
-                    format!("memory.max reached at {anc}"),
+                return Err((
+                    Some(anc.clone()),
+                    Error::because(Errno::EAGAIN, format!("memory.max reached at {anc}")),
                 ));
             }
         }
@@ -860,8 +1279,9 @@ impl CgroupTable {
         retired_paths
     }
 
-    /// Remove any retired cgroup whose subtree contains no processes and no remaining children.
-    pub fn prune_retired(&mut self, subtree_has_procs: impl Fn(&str) -> bool) {
+    /// Remove any retired cgroup whose subtree contains no processes and no remaining children,
+    /// returning the list of pruned canonical cgroup paths so callers can emit `IN_DELETE_SELF`.
+    pub fn prune_retired(&mut self, subtree_has_procs: impl Fn(&str) -> bool) -> Vec<String> {
         let mut candidates: Vec<String> = self
             .groups
             .iter()
@@ -870,6 +1290,7 @@ impl CgroupTable {
             .collect();
         // Deepest paths first so empty children prune before their retired parent.
         candidates.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        let mut pruned = Vec::new();
         for path in candidates {
             let has_children = self
                 .groups
@@ -877,8 +1298,10 @@ impl CgroupTable {
                 .any(|p| p != &path && in_subtree(p, &path));
             if !has_children && !subtree_has_procs(&path) {
                 self.groups.remove(&path);
+                pruned.push(path);
             }
         }
+        pruned
     }
 
     pub fn list(&self, raw_path: &str) -> Vec<String> {
@@ -897,13 +1320,17 @@ impl CgroupTable {
         out
     }
 
-    pub fn stat(
+    #[allow(clippy::too_many_arguments)]
+    pub fn stat_with_accounting(
         &self,
         raw_path: &str,
         direct_procs: Vec<u32>,
         subtree_procs: Vec<u32>,
         subtree_memory: u64,
         memory_untracked: usize,
+        cpu_stat: CpuStat,
+        effective_frozen: bool,
+        populated: bool,
     ) -> Result<Value, Error> {
         let path = normalize_cgroup_path(raw_path)?;
         let group = self.groups.get(&path).ok_or(Errno::ENOENT)?;
@@ -917,13 +1344,26 @@ impl CgroupTable {
             None => json!("max"),
         };
         let io_max = group.io_max.clone().unwrap_or_else(|| "max".to_string());
-        let cpu_max = group.cpu_max.clone().unwrap_or_else(|| "max".to_string());
+        let cpu_max = group
+            .cpu_max
+            .clone()
+            .unwrap_or_else(|| format!("max {DEFAULT_CPU_PERIOD_USEC}"));
         let enforced = if memory_untracked == 0 {
-            vec!["pids.max", "memory.max", "io.max"]
+            vec![
+                "pids.max",
+                "memory.max",
+                "io.max",
+                "cpu.max",
+                "cpu.weight",
+                "cgroup.freeze",
+            ]
         } else {
-            vec!["pids.max", "io.max"]
+            vec!["pids.max", "io.max", "cpu.max", "cpu.weight", "cgroup.freeze"]
         };
+        let io_totals = group.io_stat.totals();
         Ok(json!({
+            "id": group.id.0,
+            "generation": group.generation,
             "path": group.path,
             "parent": parent_cgroup(&path).unwrap_or_default(),
             "owner": group.owner,
@@ -931,15 +1371,41 @@ impl CgroupTable {
             "cgroup.subtree_control": group.subtree_control,
             "pids.current": subtree_procs.len(),
             "pids.max": pids_max,
+            "pids.events": { "max": group.pids_events.max },
             "memory.current": subtree_memory,
             "memory.max": memory_max,
+            "memory.peak": group.memory_peak.max(subtree_memory),
+            "memory.events": {
+                "max": group.memory_events.max,
+                "oom": group.memory_events.oom,
+                "oom_kill": group.memory_events.oom_kill,
+            },
             "memory.untracked": memory_untracked,
             "memory.scope": "WASM linear memory, including runtime scratch; excludes host heap, tables, compiled code and retained GC backing stores",
             "io.max": io_max,
-            "io.scope": "authorized filesystem byte transfers; rbps/wbps admission pacing, at most 30 seconds reserved; excludes metadata, local devices and compiler work",
+            "io.stat": {
+                "rbytes": io_totals.rbytes,
+                "wbytes": io_totals.wbytes,
+                "rios": io_totals.rios,
+                "wios": io_totals.wios,
+                "devices": group.io_stat.devices,
+            },
+            "io.scope": "local VFS enforces rbps/wbps/riops/wiops; remote CloudFs enforces rbps/wbps; admission pacing caps reservation at 30s",
             "cpu.max": cpu_max,
             "cpu.weight": group.cpu_weight,
-            "cgroup.freeze": if group.frozen { "1" } else { "0" },
+            "cpu.stat": {
+                "usage_usec": cpu_stat.usage_usec,
+                "user_usec": cpu_stat.user_usec,
+                "system_usec": cpu_stat.system_usec,
+                "nr_periods": cpu_stat.nr_periods,
+                "nr_throttled": cpu_stat.nr_throttled,
+                "throttled_usec": cpu_stat.throttled_usec,
+            },
+            "cgroup.freeze": if group.requested_freeze { "1" } else { "0" },
+            "cgroup.events": {
+                "populated": if populated { 1 } else { 0 },
+                "frozen": if effective_frozen { 1 } else { 0 },
+            },
             "devices.allow": group.devices_allow,
             "devices.deny": group.devices_deny,
             "lifetime": group.lifetime,
@@ -948,8 +1414,31 @@ impl CgroupTable {
             "subtree.procs": subtree_procs,
             "children": children,
             "resource.enforced": enforced,
-            "resource.unsupported": ["cpu.max", "cpu.weight", "cgroup.freeze"],
+            "resource.unsupported": [],
         }))
+    }
+
+    pub fn stat(
+        &self,
+        raw_path: &str,
+        direct_procs: Vec<u32>,
+        subtree_procs: Vec<u32>,
+        subtree_memory: u64,
+        memory_untracked: usize,
+    ) -> Result<Value, Error> {
+        let norm = normalize_cgroup_path(raw_path)?;
+        let g = self.groups.get(&norm).ok_or(Errno::ENOENT)?;
+        let populated = !subtree_procs.is_empty();
+        self.stat_with_accounting(
+            &norm,
+            direct_procs,
+            subtree_procs,
+            subtree_memory,
+            memory_untracked,
+            g.cpu_stat,
+            g.frozen,
+            populated,
+        )
     }
 }
 
@@ -1012,13 +1501,17 @@ mod tests {
                 path: "/user/ann-app".into(),
                 rbps: Some(4096),
                 wbps: Some(8192),
+                riops: None,
+                wiops: None,
             }
         );
         assert_eq!(
             table.effective_io_limit("/user/ann-app"),
             IoLimit {
                 read: Some(4096),
-                write: Some(8192)
+                write: Some(8192),
+                riops: None,
+                wiops: None,
             }
         );
     }
@@ -1165,17 +1658,23 @@ mod tests {
             .set_checked(&ann, "/user/strict", "memory.max", "max", |_| true)
             .unwrap();
 
-        // F3-09: finite cpu.max, non-default cpu.weight, and cgroup.freeze=1 return EOPNOTSUPP.
+        // Phase 2: finite cpu.max, cpu.weight (1..=10000), and cgroup.freeze (non-root) are supported!
         assert_eq!(
             table
                 .set(&ann, "/user/strict", "cpu.max", "50000 100000")
-                .unwrap_err()
-                .errno,
-            Errno::EOPNOTSUPP
+                .unwrap(),
+            CgroupSetEffect::CpuPolicyChanged {
+                path: "/user/strict".into(),
+            }
+        );
+        assert_eq!(
+            table.get("/user/strict").unwrap().cpu_max.as_deref(),
+            Some("50000 100000")
         );
         table
             .set(&ann, "/user/strict", "cpu.max", "max 100000")
             .unwrap();
+        assert_eq!(table.get("/user/strict").unwrap().cpu_max, None);
         table.set(&ann, "/user/strict", "cpu.max", "max").unwrap();
         assert_eq!(
             table
@@ -1186,12 +1685,12 @@ mod tests {
         );
 
         assert_eq!(
-            table
-                .set(&ann, "/user/strict", "cpu.weight", "200")
-                .unwrap_err()
-                .errno,
-            Errno::EOPNOTSUPP
+            table.set(&ann, "/user/strict", "cpu.weight", "200").unwrap(),
+            CgroupSetEffect::CpuPolicyChanged {
+                path: "/user/strict".into(),
+            }
         );
+        assert_eq!(table.get("/user/strict").unwrap().cpu_weight, 200);
         table
             .set(&ann, "/user/strict", "cpu.weight", "100")
             .unwrap();
@@ -1203,17 +1702,28 @@ mod tests {
             Errno::EINVAL
         );
 
+        // Root cgroup cannot be frozen (EINVAL); non-root freeze/thaw succeeds and propagates.
         assert_eq!(
             table
-                .set(&ann, "/user/strict", "cgroup.freeze", "1")
+                .set(&root, "/", "cgroup.freeze", "1")
                 .unwrap_err()
                 .errno,
-            Errno::EOPNOTSUPP
+            Errno::EINVAL
         );
-        assert!(!table.get("/user/strict").unwrap().frozen);
+        assert!(matches!(
+            table.set(&ann, "/user/strict", "cgroup.freeze", "1").unwrap(),
+            CgroupSetEffect::FreezeChanged {
+                requested: true,
+                ..
+            }
+        ));
+        assert!(table.get("/user/strict").unwrap().requested_freeze);
+        assert!(table.get("/user/strict").unwrap().frozen);
         table
             .set(&ann, "/user/strict", "cgroup.freeze", "0")
             .unwrap();
+        assert!(!table.get("/user/strict").unwrap().requested_freeze);
+        assert!(!table.get("/user/strict").unwrap().frozen);
         assert_eq!(
             table
                 .set(&ann, "/user/strict", "cgroup.freeze", "2")
@@ -1339,7 +1849,7 @@ mod tests {
         let ann = user(1000);
         table.create(&ann, Some(2), "/user/io", None, None).unwrap();
 
-        // Set rbps on 8:0, then partial-update wbps on 8:0 without wiping rbps!
+        // Set rbps on 8:0, then partial-update wbps + riops + wiops on 8:0 without wiping rbps!
         table
             .set(&ann, "/user/io", "io.max", "8:0 rbps=4096")
             .unwrap();
@@ -1348,16 +1858,20 @@ mod tests {
             IoLimit {
                 read: Some(4096),
                 write: None,
+                riops: None,
+                wiops: None,
             }
         );
         table
-            .set(&ann, "/user/io", "io.max", "8:0 wbps=8192")
+            .set(&ann, "/user/io", "io.max", "8:0 wbps=8192 riops=120 wiops=60")
             .unwrap();
         assert_eq!(
             table.get("/user/io").unwrap().io_limit_for_device("8:0"),
             IoLimit {
                 read: Some(4096),
                 write: Some(8192),
+                riops: Some(120),
+                wiops: Some(60),
             }
         );
 
@@ -1367,13 +1881,15 @@ mod tests {
             .unwrap();
         assert_eq!(
             table.get("/user/io").unwrap().io_max.as_deref(),
-            Some("8:0 rbps=4096 wbps=8192\n259:0 rbps=1024 wbps=max")
+            Some("8:0 rbps=4096 wbps=8192 riops=120 wiops=60\n259:0 rbps=1024 wbps=max riops=max wiops=max")
         );
         assert_eq!(
             table.effective_io_limit_for_device("/user/io", "8:0"),
             IoLimit {
                 read: Some(4096),
                 write: Some(8192),
+                riops: Some(120),
+                wiops: Some(60),
             }
         );
         assert_eq!(
@@ -1381,18 +1897,22 @@ mod tests {
             IoLimit {
                 read: Some(1024),
                 write: None,
+                riops: None,
+                wiops: None,
             }
         );
 
-        // Partial clear `rbps=max` on 8:0 preserves `wbps=8192`!
+        // Partial clear `rbps=max riops=max wiops=max` on 8:0 preserves `wbps=8192`!
         table
-            .set(&ann, "/user/io", "io.max", "8:0 rbps=max")
+            .set(&ann, "/user/io", "io.max", "8:0 rbps=max riops=max wiops=max")
             .unwrap();
         assert_eq!(
             table.get("/user/io").unwrap().io_limit_for_device("8:0"),
             IoLimit {
                 read: None,
                 write: Some(8192),
+                riops: None,
+                wiops: None,
             }
         );
         // Clearing remaining `wbps=max` removes 8:0 while keeping 259:0!
@@ -1401,7 +1921,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             table.get("/user/io").unwrap().io_max.as_deref(),
-            Some("259:0 rbps=1024 wbps=max")
+            Some("259:0 rbps=1024 wbps=max riops=max wiops=max")
         );
 
         // Legacy device-less partial updates preserve sibling direction too.
@@ -1412,6 +1932,8 @@ mod tests {
             IoLimit {
                 read: Some(2048),
                 write: Some(512),
+                riops: None,
+                wiops: None,
             }
         );
         // Bare `"max"` clears all device limits.
@@ -1422,6 +1944,8 @@ mod tests {
             IoLimit {
                 read: None,
                 write: None,
+                riops: None,
+                wiops: None,
             }
         );
 

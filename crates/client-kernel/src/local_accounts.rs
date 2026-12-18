@@ -2787,6 +2787,7 @@ mod tests {
                 remote_attached: false,
                 host_epoch: 0,
                 pending_revocations: Vec::new(),
+                pending_cgroup_effects: Default::default(),
                 volume_tokens: Default::default(),
                 stripped_control_tokens: Default::default(),
                 explicit_proc_scope_ceilings: BTreeMap::new(),

@@ -28,7 +28,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
-use vfs::cgroupfs::{CgroupBridge, CgroupDirInfo, CgroupFs};
+use vfs::cgroupfs::{
+    CgroupBridge, CgroupCpuStat, CgroupDirInfo, CgroupFs, CgroupIoDeviceStat, CgroupMemoryEvents,
+    CgroupPidsEvents,
+};
 use vfs::debugfs::new_debugfs;
 use vfs::devfs::{DevPtsFs, DevTmpFs, DeviceBackend};
 use vfs::dmcrypt::{DmCryptDeviceBackend, DmCryptRegistry};
@@ -50,12 +53,13 @@ use vfs::vblk::{
 use vfs::{
     BoxFuture, Cred, FILE_MAX, FileRef, FileType, Filesystem, FsId, Handle, Identity, LockFamily,
     LockKind, LockRange, MountBacking, MountFlags, MountId, MountNamespace, NodeId, ProviderHealth,
-    ProviderState, RenameFlags, SeekFrom, SetAttr, StartAnchor, Timespec, Vfs, XattrFlags,
-    check_component, format_mountinfo, now_or_never,
+    ProviderState, RenameFlags, SeekFrom, SetAttr, StartAnchor, Timespec, Vfs, VfsIoHook,
+    XattrFlags, check_component, format_mountinfo, now_or_never,
 };
 use wasm_bindgen::prelude::*;
 
 const MAX_USER_MOUNTS: usize = 16;
+const LOCAL_WATCH_WD_BASE: u32 = 0x4000_0000;
 /// H3 / R4-1: Page-local virtual descriptors for delegated CloudFS uploads
 /// (`0x1000_0000..SERVER_DEV_FD_BASE`). Keeps raw primary-DO descriptors (`0..0x1000_0000`)
 /// disjoint from secondary-DO and multi-claim uploads while staying `< CLIENT_PAGE_FD_BASE`.
@@ -3332,6 +3336,74 @@ fn register_cowfs_mounter(
     });
 }
 
+struct BrowserVfsIoHook {
+    state: Rc<RefCell<crate::State>>,
+}
+
+impl VfsIoHook for BrowserVfsIoHook {
+    fn pace_io<'a>(
+        &'a self,
+        pid: u32,
+        dev_key: &'a str,
+        is_write: bool,
+        bytes: u64,
+        nonblock: bool,
+    ) -> BoxFuture<'a, ()> {
+        if bytes == 0 {
+            return Box::pin(async { Ok(()) });
+        }
+        let dir = if is_write {
+            kernel::cgroup_accounting::IoDirection::Write
+        } else {
+            kernel::cgroup_accounting::IoDirection::Read
+        };
+        let now_ms = crate::now_ms();
+        let decision = {
+            let mut st = self.state.borrow_mut();
+            st.table
+                .pace_local_io(pid, dev_key, dir, bytes, 1, now_ms, nonblock)
+        };
+        Box::pin(async move {
+            match decision {
+                Ok(dec) => {
+                    if dec.sleep_ms > 0 {
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            let _ = crate::helper::sleep_ms(
+                                dec.sleep_ms.min(u32::MAX as u64) as u32,
+                            )
+                            .await;
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                dec.sleep_ms.min(50),
+                            ));
+                        }
+                    }
+                    Ok(())
+                }
+                Err(e) if e.errno == Errno::EAGAIN => Err(Errno::EAGAIN),
+                Err(_) => Ok(()),
+            }
+        })
+    }
+
+    fn record_io(&self, pid: u32, dev_key: &str, is_write: bool, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let dir = if is_write {
+            kernel::cgroup_accounting::IoDirection::Write
+        } else {
+            kernel::cgroup_accounting::IoDirection::Read
+        };
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            let _ = st.table.record_local_io(pid, dev_key, dir, bytes);
+        }
+    }
+}
+
 struct BrowserCgroupBridge {
     state: Rc<RefCell<crate::State>>,
 }
@@ -3352,11 +3424,45 @@ impl CgroupBridge for BrowserCgroupBridge {
             controllers: snap.controllers,
             pids_current: snap.pids_current,
             pids_max: snap.pids_max,
+            pids_events: CgroupPidsEvents {
+                max: snap.pids_events.max,
+            },
             memory_current: snap.memory_current,
             memory_max: snap.memory_max,
+            memory_peak: snap.memory_peak,
+            memory_events: CgroupMemoryEvents {
+                max: snap.memory_events.max,
+                oom: snap.memory_events.oom,
+                oom_kill: snap.memory_events.oom_kill,
+            },
             io_max: snap.io_max,
+            io_stat: snap
+                .io_stat
+                .devices
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        k,
+                        CgroupIoDeviceStat {
+                            rbytes: v.rbytes,
+                            wbytes: v.wbytes,
+                            rios: v.rios,
+                            wios: v.wios,
+                        },
+                    )
+                })
+                .collect(),
             cpu_max: snap.cpu_max,
             cpu_weight: snap.cpu_weight,
+            cpu_stat: CgroupCpuStat {
+                usage_usec: snap.cpu_stat.usage_usec,
+                user_usec: snap.cpu_stat.user_usec,
+                system_usec: snap.cpu_stat.system_usec,
+                nr_periods: snap.cpu_stat.nr_periods,
+                nr_throttled: snap.cpu_stat.nr_throttled,
+                throttled_usec: snap.cpu_stat.throttled_usec,
+            },
+            requested_freeze: snap.requested_freeze,
             frozen: snap.frozen,
             devices_allow: snap.devices_allow,
             devices_deny: snap.devices_deny,
@@ -3392,28 +3498,33 @@ impl CgroupBridge for BrowserCgroupBridge {
     }
 
     fn remove_cgroup(&self, cred: &Cred, path: &str) -> vfs::Result<()> {
-        self.state
-            .borrow_mut()
+        let mut st = self.state.borrow_mut();
+        let batch = st
             .table
-            .cgroup_remove(&cred.identity, path)
-            .map_err(|e| e.errno)
+            .cgroup_remove_effects(&cred.identity, path)
+            .map_err(|e| e.errno)?;
+        st.pending_cgroup_effects.merge(batch);
+        Ok(())
     }
 
     fn set_control(&self, cred: &Cred, path: &str, key: &str, value: &str) -> vfs::Result<()> {
-        self.state
-            .borrow_mut()
+        let mut st = self.state.borrow_mut();
+        let batch = st
             .table
-            .cgroup_set_with_revocations(&cred.identity, path, key, value, crate::now_secs())
-            .map(|_| ())
-            .map_err(|e| e.errno)
+            .cgroup_set_effects(&cred.identity, path, key, value, crate::now_secs())
+            .map_err(|e| e.errno)?;
+        st.pending_cgroup_effects.merge(batch);
+        Ok(())
     }
 
     fn attach_pid(&self, cred: &Cred, pid: u32, path: &str) -> vfs::Result<()> {
-        self.state
-            .borrow_mut()
+        let mut st = self.state.borrow_mut();
+        let batch = st
             .table
-            .cgroup_attach(&cred.identity, pid, path)
-            .map_err(|e| e.errno)
+            .cgroup_attach_effects(&cred.identity, pid, path)
+            .map_err(|e| e.errno)?;
+        st.pending_cgroup_effects.merge(batch);
+        Ok(())
     }
 }
 
@@ -3663,6 +3774,9 @@ async fn construct_vfs(
             .with_dm(Arc::clone(&dm_reg))
             .with_tun(Rc::clone(&tun_reg));
         let cg_bridge: Rc<dyn CgroupBridge> = Rc::new(BrowserCgroupBridge::new(Rc::clone(&state)));
+        vfs.set_io_hook(Rc::new(BrowserVfsIoHook {
+            state: Rc::clone(&state),
+        }));
 
         let sys_provider_mounter = sys_provider.clone();
         factory.register_system_mounter(vfs::FsType::SysFs, move |_cred, _src, _flags, _data| {
@@ -8972,7 +9086,9 @@ impl Kernel {
             async move { vfs.unlinkat(pid, anchor, &path, dir).await }
         })
         .await
-        .map_err(map_errno)
+        .map_err(map_errno)?;
+        self.drain_pending_cgroup_effects().await;
+        Ok(())
     }
 
     pub async fn proc_renameat(
@@ -9211,6 +9327,7 @@ impl Kernel {
             .with_proc_scope(scope_pid, async { vfs.write(pid, kfd, data).await })
             .await
             .map_err(map_errno)?;
+        self.drain_pending_cgroup_effects().await;
         Ok(n as u32)
     }
 
@@ -9250,6 +9367,7 @@ impl Kernel {
             })
             .await
             .map_err(map_errno)?;
+        self.drain_pending_cgroup_effects().await;
         Ok(n as u32)
     }
 
@@ -12350,11 +12468,17 @@ impl Kernel {
                             .map_err(Into::into)
                         }
                     }
-                    Call::Rmdir { path } => vfs
-                        .unlinkat(pid, StartAnchor::AtFdCwd, &path, true)
-                        .await
-                        .map(|()| Value::Null)
-                        .map_err(Into::into),
+                    Call::Rmdir { path } => {
+                        let res = vfs
+                            .unlinkat(pid, StartAnchor::AtFdCwd, &path, true)
+                            .await
+                            .map(|()| Value::Null)
+                            .map_err(Into::into);
+                        if res.is_ok() {
+                            self.drain_pending_cgroup_effects().await;
+                        }
+                        res
+                    }
                     Call::Unlink { path } => vfs
                         .unlinkat(pid, StartAnchor::AtFdCwd, &path, false)
                         .await
@@ -12362,11 +12486,17 @@ impl Kernel {
                         .map_err(Into::into),
                     Call::UnlinkAt { dirfd, path, rmdir } => {
                         match parse_fd_ref(dirfd, &fd_refs).and_then(|d| parse_anchor(d as i32)) {
-                            Ok(anchor) => vfs
-                                .unlinkat(pid, anchor, &path, rmdir)
-                                .await
-                                .map(|()| Value::Null)
-                                .map_err(Into::into),
+                            Ok(anchor) => {
+                                let res = vfs
+                                    .unlinkat(pid, anchor, &path, rmdir)
+                                    .await
+                                    .map(|()| Value::Null)
+                                    .map_err(Into::into);
+                                if res.is_ok() && rmdir {
+                                    self.drain_pending_cgroup_effects().await;
+                                }
+                                res
+                            }
                             Err(e) => Err(e.into()),
                         }
                     }
@@ -12901,8 +13031,18 @@ impl Kernel {
                             .await
                     }
                     Call::InotifyRmWatch { wd } => {
-                        self.forward_server_call(pid, page_sudo, Call::InotifyRmWatch { wd })
-                            .await
+                        if wd >= LOCAL_WATCH_WD_BASE {
+                            let local_wd = (wd - LOCAL_WATCH_WD_BASE) as i32;
+                            self.state
+                                .borrow_mut()
+                                .table
+                                .watches_mut()
+                                .rm_watch(pid, local_wd)
+                                .map(|()| Value::Null)
+                        } else {
+                            self.forward_server_call(pid, page_sudo, Call::InotifyRmWatch { wd })
+                                .await
+                        }
                     }
                     Call::Ioctl { fd, request, arg } => match parse_fd_ref(fd, &fd_refs) {
                         Ok(raw_fd) => {
@@ -12955,47 +13095,34 @@ impl Kernel {
                                         .map(|()| Value::Null)
                                 }
                                 Call::CgroupRemove { path } => {
-                                    let mut state = self.state.borrow_mut();
-                                    let cred = state.account.identity();
-                                    state
-                                        .table
-                                        .cgroup_remove(&cred, &path)
-                                        .map(|()| Value::Null)
+                                    let res = {
+                                        let mut state = self.state.borrow_mut();
+                                        let cred = state.account.identity();
+                                        state.table.cgroup_remove_effects(&cred, &path)
+                                    };
+                                    match res {
+                                        Ok(batch) => {
+                                            self.apply_cgroup_effects(batch).await;
+                                            Ok(Value::Null)
+                                        }
+                                        Err(e) => Err(e),
+                                    }
                                 }
                                 Call::CgroupSet { path, key, value } => {
                                     let res = {
                                         let mut state = self.state.borrow_mut();
                                         let cred = state.account.identity();
-                                        state
-                                            .table
-                                            .cgroup_set_with_revocations(
-                                                &cred,
-                                                &path,
-                                                &key,
-                                                &value,
-                                                crate::now_secs(),
-                                            )
-                                            .map(|(d, r)| {
-                                                let norm =
-                                                    kernel::local_cgroups::normalize_cgroup_path(
-                                                        &path,
-                                                    )
-                                                    .unwrap_or(path);
-                                                (d, r, norm)
-                                            })
+                                        state.table.cgroup_set_effects(
+                                            &cred,
+                                            &path,
+                                            &key,
+                                            &value,
+                                            crate::now_secs(),
+                                        )
                                     };
                                     match res {
-                                        Ok((deliveries, revoked, norm)) => {
-                                            for d in deliveries {
-                                                if d.killed {
-                                                    self.cloud_exited(d.pid, None).await;
-                                                }
-                                            }
-                                            crate::revoke_remote_tokens_state(&self.state, revoked)
-                                                .await;
-                                            if key == "io.max" {
-                                                self.sync_remote_io_quota_subtree(&norm).await;
-                                            }
+                                        Ok(batch) => {
+                                            self.apply_cgroup_effects(batch).await;
                                             Ok(Value::Null)
                                         }
                                         Err(e) => Err(e),
@@ -13008,8 +13135,10 @@ impl Kernel {
                                     let res = {
                                         let mut state = self.state.borrow_mut();
                                         let cred = state.account.identity();
-                                        state.table.cgroup_attach(&cred, target_pid, &path).map(
-                                            |()| {
+                                        state
+                                            .table
+                                            .cgroup_attach_effects(&cred, target_pid, &path)
+                                            .map(|batch| {
                                                 let norm =
                                                     kernel::local_cgroups::normalize_cgroup_path(
                                                         &path,
@@ -13022,12 +13151,12 @@ impl Kernel {
                                                             .as_ref()
                                                             .map(|r| r.token.clone())
                                                     });
-                                                (norm, tok)
-                                            },
-                                        )
+                                                (batch, norm, tok)
+                                            })
                                     };
                                     match res {
-                                        Ok((norm, remote_tok)) => {
+                                        Ok((batch, norm, remote_tok)) => {
+                                            self.apply_cgroup_effects(batch).await;
                                             if let Some(token) = remote_tok {
                                                 self.sync_remote_io_quota_for_token(&token, &norm)
                                                     .await;
@@ -16141,7 +16270,7 @@ impl Kernel {
                 return Err(Errno::EISDIR.into());
             }
             let mut buf = vec![0u8; cap];
-            let res = file_ref.read_at(&mut buf, offset).await;
+            let res = vfs.read_file_at_paced(pid, &file_ref, &mut buf, offset).await;
             let meta = file_ref.metadata().await.ok();
             let _ = file_ref.close().await;
             let n = res?;
@@ -16278,6 +16407,7 @@ impl Kernel {
                     .ok_or(Errno::EBADF)?;
                 let offset = index.checked_mul(entry.chunk_size).ok_or(Errno::EFBIG)?;
                 let written = entry.write(entry.file.cred(), &data, offset).await?;
+                self.drain_pending_cgroup_effects().await;
                 return Ok(json!({ "written": written }));
             }
             if is_delegated_upload_fd(raw_fd) {
@@ -16334,6 +16464,7 @@ impl Kernel {
                     vfs.pwrite(pid, raw_fd, &data, offset).await
                 })
                 .await?;
+            self.drain_pending_cgroup_effects().await;
             return Ok(json!({ "written": written }));
         }
         Err(Errno::EBADF.into())
@@ -16348,19 +16479,25 @@ impl Kernel {
         mask: u32,
     ) -> std::result::Result<Value, abi::Error> {
         let (file_ref, entry) = vfs
-            .open_file(
-                pid,
-                StartAnchor::AtFdCwd,
-                path,
-                abi::O_RDONLY | abi::O_DIRECTORY,
-                0,
-            )
+            .open_file(pid, StartAnchor::AtFdCwd, path, abi::O_RDONLY, 0)
             .await?;
         let fstype = file_ref.mount_pin().map(|p| p.fstype());
         let cred = file_ref.cred().clone();
         let _ = file_ref.close().await;
+        if fstype == Some(vfs::FsType::Cgroup2) {
+            let wd = self
+                .state
+                .borrow_mut()
+                .table
+                .watches_mut()
+                .add_watch(pid, path, mask)?;
+            return Ok(json!(LOCAL_WATCH_WD_BASE + wd as u32));
+        }
         if fstype != Some(vfs::FsType::Cloud) {
             return Err(Errno::EOPNOTSUPP.into());
+        }
+        if entry.metadata.file_type != FileType::Dir {
+            return Err(Errno::ENOTDIR.into());
         }
         let cloud_mount = Rc::clone(&self.vfs_rt.borrow().cloud_mount);
         let cloud_path = cloud_mount
@@ -21946,6 +22083,80 @@ mod l25c_ioctl_validation_tests {
         assert_eq!(
             crate::builtin_app_id_for_verified_service("sysmon"),
             Some("sysmon")
+        );
+    }
+
+    #[test]
+    fn browser_cgroup_bridge_enqueues_freeze_io_and_kill_revocation_effects() {
+        let kernel = Kernel::new("cg-bridge-eff", "inst-cg-bridge-eff").unwrap();
+        let state = Rc::clone(&kernel.state);
+        let bridge = BrowserCgroupBridge::new(Rc::clone(&state));
+        let root_cred = Cred::root();
+
+        bridge
+            .create_cgroup(&root_cred, "/user/br-eff")
+            .expect("create cgroup");
+        let child_pid = {
+            let mut st = state.borrow_mut();
+            let mut cred = kernel::proc_table::LocalCred::local_only(Identity::root(), 0o022);
+            cred.remote = Some(kernel::proc_table::RemoteCredRef {
+                token: "tok-browser-cg-kill".to_string(),
+                uid: 0,
+                gid: 0,
+                groups: vec![0],
+                instance_id: "inst-cg-bridge-eff".to_string(),
+                lineage: "lin-1".to_string(),
+                cloud_access: true,
+                scope: abi::auth_v2::RemoteScope::default(),
+            });
+            let mut spec =
+                kernel::proc_table::SpawnSpec::new("/usr/bin/work", cred, "browser-host");
+            spec.cgroup = Some("/user/br-eff".to_string());
+            st.table.spawn(spec, crate::now_secs()).unwrap().pid
+        };
+
+        bridge
+            .set_control(&root_cred, "/user/br-eff", "cgroup.freeze", "1")
+            .unwrap();
+        bridge
+            .set_control(
+                &root_cred,
+                "/user/br-eff",
+                "io.max",
+                "254:0 rbps=4096 wbps=2048 riops=10 wiops=5",
+            )
+            .unwrap();
+        bridge
+            .set_control(&root_cred, "/user/br-eff", "cgroup.kill", "1")
+            .unwrap();
+
+        let pending = std::mem::take(&mut state.borrow_mut().pending_cgroup_effects);
+        assert!(
+            pending
+                .freeze_transitions
+                .iter()
+                .any(|f| f.pid == child_pid && f.frozen),
+            "BrowserCgroupBridge MUST queue freeze transition instead of dropping it"
+        );
+        assert!(
+            pending
+                .io_policy_changes
+                .iter()
+                .any(|i| i.path == "/user/br-eff" && i.rbps == Some(4096) && i.wiops == Some(5)),
+            "BrowserCgroupBridge MUST queue io_policy_changes instead of dropping them"
+        );
+        assert!(
+            pending
+                .signals
+                .iter()
+                .any(|s| s.pid == child_pid && s.signal == abi::SIGKILL && s.killed),
+            "BrowserCgroupBridge MUST queue SIGKILL from cgroup.kill instead of dropping it"
+        );
+        assert!(
+            pending
+                .revoked_tokens
+                .contains(&"tok-browser-cg-kill".to_string()),
+            "BrowserCgroupBridge MUST queue revoked remote token from cgroup.kill"
         );
     }
 }

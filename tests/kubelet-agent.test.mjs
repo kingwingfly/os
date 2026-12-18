@@ -802,3 +802,33 @@ test('Wave E Round-4b (#8b): _publishResult chunks >200 KiB key_custody across .
   assert.equal(createHash('sha384').update(joined64).digest('hex'), manifest64.sha384);
   assert.deepEqual(JSON.parse(joined64.toString('utf8')), big64);
 });
+
+test('parseTaskSpec parses optional cgroup v2 cpu_max, cpu_weight, and io_max_json labels and rejects invalid bounds', () => {
+  const valid = parseTaskSpec({
+    workload_id: 'wl-cg-limits',
+    image_ref: 'oci:team/base:v1',
+    labels: {
+      'os.task/sdk_version': '1',
+      'os.task/entrypoint': '/usr/bin/job',
+      'os.task/output_repo': 'team/out',
+      'os.task/cpu_max': '50000 100000',
+      'os.task/cpu_weight': '250',
+      'os.task/io_max_json': JSON.stringify(['254:0 rbps=1048576 riops=200']),
+    },
+  });
+  assert.equal(valid.cpu_max, '50000 100000');
+  assert.equal(valid.cpu_weight, 250);
+  assert.deepEqual(valid.io_max, ['254:0 rbps=1048576 riops=200']);
+
+  const badWeight = parseTaskSpec({
+    workload_id: 'wl-cg-bad',
+    image_ref: 'oci:team/base:v1',
+    labels: {
+      'os.task/sdk_version': '1',
+      'os.task/entrypoint': '/usr/bin/job',
+      'os.task/output_repo': 'team/out',
+      'os.task/cpu_weight': '20000',
+    },
+  });
+  assert.equal(badWeight, null);
+});

@@ -19,7 +19,7 @@ use crate::pty::{PtyTable, ioctl as pty_ioctl};
 use crate::release::{
     LocalFileBlobStore, VerifiedReleaseBundle, compose_system_image_entries, image_to_vfs_entries,
 };
-use crate::signals::SignalControl;
+use crate::signals::{NativeCgroupRuntime, SignalControl};
 use abi::contract::{
     Durability, InstanceIdentity, WriterModel, cowfs_ioctl, dm_ioctl, fs_magic, loop_ioctl,
     mount_flags, unshare_flags,
@@ -34,6 +34,7 @@ use os_cowfs::{CowFs, CowFsConfig, CowFsOpenMode, CowFsVolumeDevice, open_archiv
 use os_gui_proto::gui_ioctl;
 use os_image::{Image, Node};
 use os_kernel::accounts::{LocalAccountStore, UseraddReq, UsermodReq};
+use os_kernel::cgroup_accounting::{CgroupEffectBatch, IoDirection};
 use os_kernel::proc_table::{LocalCred, LocalProcessTable, ReexecSpec, SpawnSpec, WaitOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,7 +46,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
-use vfs::cgroupfs::{CgroupBridge, CgroupDirInfo, CgroupFs};
+use vfs::cgroupfs::{
+    CgroupBridge, CgroupCpuStat, CgroupDirInfo, CgroupFs, CgroupIoDeviceStat, CgroupMemoryEvents,
+    CgroupPidsEvents,
+};
 use vfs::debugfs::new_debugfs;
 use vfs::devfs::{DefaultDeviceBackend, DevPtsFs, DevTmpFs};
 use vfs::dmcrypt::{DmCryptRegistry, DmNodeManager, is_dm_control_rdev, parse_dm_rdev};
@@ -66,8 +70,8 @@ use vfs::vblk::{
 };
 use vfs::{
     Cred, DefaultFilesystemFactory, FileType, Filesystem, FsId, FsType, MountBacking, MountFlags,
-    MountedFs, OpenOptions, RenameFlags, SeekFrom, SetAttr, StartAnchor, Timespec, Vfs, WriteAt,
-    XattrFlags,
+    MountedFs, OpenOptions, RenameFlags, SeekFrom, SetAttr, StartAnchor, Timespec, Vfs, VfsIoHook,
+    WriteAt, XattrFlags,
 };
 
 pub const HOST_LABEL: &str = "os-native";
@@ -579,7 +583,9 @@ pub struct KernelActor {
     pub verified_gui_images: HashMap<u32, &'static str>,
     /// Supervised GUI unit image (`"desktop-shell"` or `"greeter"`) spawned by verified `init`.
     pub gui_unit_images: HashMap<u32, &'static str>,
-    pub sig_ctrls: HashMap<u32, Arc<SignalControl>>,
+    pub sig_ctrls: Rc<RefCell<HashMap<u32, Arc<SignalControl>>>>,
+    pub cgroup_rt: Arc<NativeCgroupRuntime>,
+    pub io_pace: Rc<NativeIoPaceControl>,
     pub rights_side_table: HashMap<u32, RightsFd>,
     pub next_rights_handle: u32,
     pub wake: Arc<WakeBus>,
@@ -900,12 +906,147 @@ impl os_kernel::accounts::AccountFs for MergedHomedAccountFs<'_> {
     }
 }
 
-struct NativeCgroupBridge {
-    proc_table: Rc<RefCell<LocalProcessTable>>,
+pub(crate) fn apply_native_cgroup_effects(
+    proc_table: &Rc<RefCell<LocalProcessTable>>,
+    sig_ctrls: &Rc<RefCell<HashMap<u32, Arc<SignalControl>>>>,
+    cgroup_rt: &Arc<NativeCgroupRuntime>,
+    wake: &Arc<WakeBus>,
+    batch: CgroupEffectBatch,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut should_wake = false;
+    if batch.scheduler_dirty {
+        let tbl = proc_table.borrow();
+        cgroup_rt.sync_from_table(&tbl);
+        drop(tbl);
+    }
+    let ctrls_snapshot: Vec<(u32, Arc<SignalControl>)> = {
+        let map = sig_ctrls.borrow();
+        map.iter().map(|(&p, c)| (p, Arc::clone(c))).collect()
+    };
+    let lookup_ctrl = |pid: u32| -> Option<Arc<SignalControl>> {
+        ctrls_snapshot
+            .iter()
+            .find(|(p, _)| *p == pid)
+            .map(|(_, c)| Arc::clone(c))
+    };
+    for ft in &batch.freeze_transitions {
+        if let Some(ctrl) = lookup_ctrl(ft.pid) {
+            ctrl.set_freeze(ft.frozen, ft.freeze_gen);
+            should_wake = true;
+        }
+    }
+    for d in &batch.signals {
+        if let Some(ctrl) = lookup_ctrl(d.pid) {
+            ctrl.deliver(d.signal);
+            should_wake = true;
+        }
+    }
+    if batch.scheduler_dirty {
+        for (_, ctrl) in &ctrls_snapshot {
+            ctrl.notify_sched_change();
+        }
+        should_wake = true;
+    }
+    if !batch.watch_events.is_empty() {
+        should_wake = true;
+    }
+    if should_wake {
+        wake.notify();
+    }
+}
+
+#[derive(Default)]
+pub struct NativeIoPaceControl {
+    pub skip_once: Cell<bool>,
+    pub defer_sleep: Cell<bool>,
+    pub deferred_sleep_ms: Cell<u64>,
+}
+
+pub(crate) struct NativeVfsIoHook {
+    pub(crate) proc_table: Rc<RefCell<LocalProcessTable>>,
+    pub(crate) cgroup_rt: Arc<NativeCgroupRuntime>,
+    pub(crate) pace: Rc<NativeIoPaceControl>,
+}
+
+impl VfsIoHook for NativeVfsIoHook {
+    fn pace_io<'a>(
+        &'a self,
+        pid: u32,
+        dev_key: &'a str,
+        is_write: bool,
+        bytes: u64,
+        nonblock: bool,
+    ) -> vfs::BoxFuture<'a, ()> {
+        if self.pace.skip_once.replace(false) || bytes == 0 {
+            return Box::pin(async { Ok(()) });
+        }
+        let dir = if is_write {
+            IoDirection::Write
+        } else {
+            IoDirection::Read
+        };
+        let now_ms = self.cgroup_rt.now_usec() / 1_000;
+        let decision = {
+            let mut tbl = self.proc_table.borrow_mut();
+            tbl.pace_local_io(pid, dev_key, dir, bytes, 1, now_ms, nonblock)
+        };
+        let defer = self.pace.defer_sleep.get();
+        let pace = Rc::clone(&self.pace);
+        Box::pin(async move {
+            match decision {
+                Ok(dec) => {
+                    if dec.sleep_ms > 0 {
+                        if defer {
+                            // Never stall the single-threaded KernelActor: return deferred pacing
+                            // delay to the guest OS thread (capped at the 30 s admission ceiling).
+                            let next = pace
+                                .deferred_sleep_ms
+                                .get()
+                                .saturating_add(dec.sleep_ms)
+                                .min(30_000);
+                            pace.deferred_sleep_ms.set(next);
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(dec.sleep_ms)).await;
+                        }
+                    }
+                    Ok(())
+                }
+                Err(e) if e.errno == Errno::EAGAIN => Err(Errno::EAGAIN),
+                Err(_) => Ok(()),
+            }
+        })
+    }
+
+    fn record_io(&self, pid: u32, dev_key: &str, is_write: bool, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let dir = if is_write {
+            IoDirection::Write
+        } else {
+            IoDirection::Read
+        };
+        if let Ok(mut tbl) = self.proc_table.try_borrow_mut() {
+            let _ = tbl.record_local_io(pid, dev_key, dir, bytes);
+        }
+    }
+}
+
+pub(crate) struct NativeCgroupBridge {
+    pub(crate) proc_table: Rc<RefCell<LocalProcessTable>>,
+    pub(crate) sig_ctrls: Rc<RefCell<HashMap<u32, Arc<SignalControl>>>>,
+    pub(crate) cgroup_rt: Arc<NativeCgroupRuntime>,
+    pub(crate) wake: Arc<WakeBus>,
 }
 
 impl CgroupBridge for NativeCgroupBridge {
     fn stat_cgroup(&self, path: &str) -> vfs::Result<CgroupDirInfo> {
+        if let Ok(mut tbl) = self.proc_table.try_borrow_mut() {
+            self.cgroup_rt.sync_stats_into_table(&mut tbl);
+        }
         let tbl = self.proc_table.borrow();
         let snap = tbl.cgroup_snapshot(path).map_err(|e| e.errno)?;
         Ok(CgroupDirInfo {
@@ -914,11 +1055,45 @@ impl CgroupBridge for NativeCgroupBridge {
             controllers: snap.controllers,
             pids_current: snap.pids_current,
             pids_max: snap.pids_max,
+            pids_events: CgroupPidsEvents {
+                max: snap.pids_events.max,
+            },
             memory_current: snap.memory_current,
             memory_max: snap.memory_max,
+            memory_peak: snap.memory_peak,
+            memory_events: CgroupMemoryEvents {
+                max: snap.memory_events.max,
+                oom: snap.memory_events.oom,
+                oom_kill: snap.memory_events.oom_kill,
+            },
             io_max: snap.io_max,
+            io_stat: snap
+                .io_stat
+                .devices
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        k,
+                        CgroupIoDeviceStat {
+                            rbytes: v.rbytes,
+                            wbytes: v.wbytes,
+                            rios: v.rios,
+                            wios: v.wios,
+                        },
+                    )
+                })
+                .collect(),
             cpu_max: snap.cpu_max,
             cpu_weight: snap.cpu_weight,
+            cpu_stat: CgroupCpuStat {
+                usage_usec: snap.cpu_stat.usage_usec,
+                user_usec: snap.cpu_stat.user_usec,
+                system_usec: snap.cpu_stat.system_usec,
+                nr_periods: snap.cpu_stat.nr_periods,
+                nr_throttled: snap.cpu_stat.nr_throttled,
+                throttled_usec: snap.cpu_stat.throttled_usec,
+            },
+            requested_freeze: snap.requested_freeze,
             frozen: snap.frozen,
             devices_allow: snap.devices_allow,
             devices_deny: snap.devices_deny,
@@ -947,29 +1122,58 @@ impl CgroupBridge for NativeCgroupBridge {
         self.proc_table
             .borrow_mut()
             .cgroup_create(&cred.identity, None, path, None, None)
-            .map_err(|e| e.errno)
+            .map_err(|e| e.errno)?;
+        let tbl = self.proc_table.borrow();
+        self.cgroup_rt.sync_from_table(&tbl);
+        Ok(())
     }
 
     fn remove_cgroup(&self, cred: &Cred, path: &str) -> vfs::Result<()> {
-        self.proc_table
-            .borrow_mut()
-            .cgroup_remove(&cred.identity, path)
-            .map_err(|e| e.errno)
+        let batch = {
+            let mut tbl = self.proc_table.borrow_mut();
+            tbl.cgroup_remove_effects(&cred.identity, path)
+                .map_err(|e| e.errno)?
+        };
+        apply_native_cgroup_effects(
+            &self.proc_table,
+            &self.sig_ctrls,
+            &self.cgroup_rt,
+            &self.wake,
+            batch,
+        );
+        Ok(())
     }
 
     fn set_control(&self, cred: &Cred, path: &str, key: &str, value: &str) -> vfs::Result<()> {
-        self.proc_table
-            .borrow_mut()
-            .cgroup_set(&cred.identity, path, key, value, now_secs())
-            .map(|_| ())
-            .map_err(|e| e.errno)
+        let batch = {
+            let mut tbl = self.proc_table.borrow_mut();
+            tbl.cgroup_set_effects(&cred.identity, path, key, value, now_secs())
+                .map_err(|e| e.errno)?
+        };
+        apply_native_cgroup_effects(
+            &self.proc_table,
+            &self.sig_ctrls,
+            &self.cgroup_rt,
+            &self.wake,
+            batch,
+        );
+        Ok(())
     }
 
     fn attach_pid(&self, cred: &Cred, pid: u32, path: &str) -> vfs::Result<()> {
-        self.proc_table
-            .borrow_mut()
-            .cgroup_attach(&cred.identity, pid, path)
-            .map_err(|e| e.errno)
+        let batch = {
+            let mut tbl = self.proc_table.borrow_mut();
+            tbl.cgroup_attach_effects(&cred.identity, pid, path)
+                .map_err(|e| e.errno)?
+        };
+        apply_native_cgroup_effects(
+            &self.proc_table,
+            &self.sig_ctrls,
+            &self.cgroup_rt,
+            &self.wake,
+            batch,
+        );
+        Ok(())
     }
 }
 
@@ -5001,6 +5205,16 @@ impl KernelActor {
         .await
         .map_err(|e| format!("mount /proc: {e:?}"))?;
 
+        let cgroup_rt = NativeCgroupRuntime::new();
+        let sig_ctrls: Rc<RefCell<HashMap<u32, Arc<SignalControl>>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        let io_pace = Rc::new(NativeIoPaceControl::default());
+        vfs.set_io_hook(Rc::new(NativeVfsIoHook {
+            proc_table: Rc::clone(&proc_table),
+            cgroup_rt: Arc::clone(&cgroup_rt),
+            pace: Rc::clone(&io_pace),
+        }));
+
         // 3b. `/sys` (`SysFs` backed by live `vblk`/`loop`/`dm`/`tun`) and `/sys/fs/cgroup` (`CgroupFs`).
         {
             let sys_provider = RegistrySysFsProvider::new()
@@ -5010,6 +5224,9 @@ impl KernelActor {
                 .with_tun(Rc::clone(&tun_reg));
             let cg_bridge: Rc<dyn CgroupBridge> = Rc::new(NativeCgroupBridge {
                 proc_table: Rc::clone(&proc_table),
+                sig_ctrls: Rc::clone(&sig_ctrls),
+                cgroup_rt: Arc::clone(&cgroup_rt),
+                wake: Arc::clone(&wake),
             });
             let sys_provider_mounter = sys_provider.clone();
             factory.register_system_mounter(FsType::SysFs, move |_cred, _src, _flags, _data| {
@@ -5673,8 +5890,9 @@ impl KernelActor {
         }
 
         let pid1_sig = SignalControl::new();
-        let mut sig_ctrls = HashMap::new();
-        sig_ctrls.insert(1, Arc::clone(&pid1_sig));
+        pid1_sig.bind_cgroup_runtime(Arc::clone(&cgroup_rt));
+        sig_ctrls.borrow_mut().insert(1, Arc::clone(&pid1_sig));
+        cgroup_rt.sync_from_table(&proc_table.borrow());
 
         let exportd_sha384 = release
             .base
@@ -5767,6 +5985,8 @@ impl KernelActor {
             verified_gui_images: HashMap::new(),
             gui_unit_images: HashMap::new(),
             sig_ctrls,
+            cgroup_rt,
+            io_pace,
             rights_side_table: HashMap::new(),
             next_rights_handle: 1,
             wake,
@@ -5838,14 +6058,41 @@ impl KernelActor {
 
     fn deliver_signals(&self, deliveries: Vec<os_kernel::proc_table::SignalDelivery>) {
         let mut any = false;
+        let map = self.sig_ctrls.borrow();
         for d in deliveries {
-            if let Some(ctrl) = self.sig_ctrls.get(&d.pid) {
+            if let Some(ctrl) = map.get(&d.pid) {
                 ctrl.deliver(d.signal);
                 any = true;
             }
         }
+        drop(map);
         if any {
             self.wake.notify();
+        }
+    }
+
+    fn apply_cgroup_effects(&self, batch: CgroupEffectBatch) {
+        apply_native_cgroup_effects(
+            &self.proc_table,
+            &self.sig_ctrls,
+            &self.cgroup_rt,
+            &self.wake,
+            batch,
+        );
+    }
+
+    fn bind_child_cgroup_ctrl(&self, pid: u32, ctrl: &Arc<SignalControl>) {
+        ctrl.bind_cgroup_runtime(Arc::clone(&self.cgroup_rt));
+        let (frozen, freeze_gen) = {
+            let tbl = self.proc_table.borrow();
+            self.cgroup_rt.sync_from_table(&tbl);
+            tbl.proc_snapshot(pid)
+                .and_then(|s| tbl.cgroups().get(&s.cgroup))
+                .map(|g| (g.effective_freeze_requested(), g.freeze_gen))
+                .unwrap_or((false, 0))
+        };
+        if frozen {
+            ctrl.set_freeze(true, freeze_gen);
         }
     }
 
@@ -6142,7 +6389,7 @@ impl KernelActor {
                     match cmd {
                         Some(KernelCmd::Shutdown { reply }) => {
                             self.overlay.shutdown_all();
-                            for ctrl in self.sig_ctrls.values() {
+                            for ctrl in self.sig_ctrls.borrow().values() {
                                 ctrl.deliver(abi::SIGKILL);
                             }
                             self.wake.notify();
@@ -8061,14 +8308,48 @@ impl KernelActor {
                 let res = self.vfs.get_file(pid, kfd).map(|f| f.is_append());
                 let _ = reply.send(res);
             }
+            KernelCmd::PaceKfdIo {
+                pid,
+                kfd,
+                is_write,
+                bytes,
+                reply,
+            } => {
+                let res = match self.vfs.io_device_for_fd(pid, kfd) {
+                    Ok(Some((dev, nonblock))) => {
+                        let dir = if is_write {
+                            IoDirection::Write
+                        } else {
+                            IoDirection::Read
+                        };
+                        let now_ms = self.cgroup_rt.now_usec() / 1_000;
+                        match self
+                            .proc_table
+                            .borrow_mut()
+                            .pace_local_io(pid, &dev, dir, bytes, 1, now_ms, nonblock)
+                        {
+                            Ok(dec) => Ok(dec.sleep_ms),
+                            Err(e) if e.errno == Errno::EAGAIN => Err(Errno::EAGAIN),
+                            Err(_) => Ok(0),
+                        }
+                    }
+                    Ok(None) => Ok(0),
+                    Err(e) => Err(e),
+                };
+                let _ = reply.send(res);
+            }
             KernelCmd::ReadKfd {
                 pid,
                 kfd,
                 offset,
                 len,
+                already_paced,
                 reply,
             } => {
                 self.gui_caller.set(Some(pid));
+                if already_paced {
+                    self.io_pace.skip_once.set(true);
+                }
                 let capped = len.min(4 * 1024 * 1024);
                 let mut buf = vec![0u8; capped];
                 let res = match offset {
@@ -8079,6 +8360,7 @@ impl KernelActor {
                     buf.truncate(n);
                     buf
                 });
+                self.io_pace.skip_once.set(false);
                 self.gui_caller.set(None);
                 let _ = reply.send(res);
             }
@@ -8087,13 +8369,18 @@ impl KernelActor {
                 kfd,
                 offset,
                 data,
+                already_paced,
                 reply,
             } => {
                 self.gui_caller.set(Some(pid));
+                if already_paced {
+                    self.io_pace.skip_once.set(true);
+                }
                 let res = match offset {
                     Some(off) => self.vfs.pwrite(pid, kfd, &data, off).await,
                     None => self.vfs.write(pid, kfd, &data).await,
                 };
+                self.io_pace.skip_once.set(false);
                 self.gui_caller.set(None);
                 let _ = reply.send(res);
             }
@@ -9047,8 +9334,12 @@ impl KernelActor {
                 guest_fds,
                 reply,
             } => {
+                self.io_pace.defer_sleep.set(true);
+                self.io_pace.deferred_sleep_ms.set(0);
                 let results = self.eval_batch(pid, umask, calls, &guest_fds).await;
-                let _ = reply.send(results);
+                self.io_pace.defer_sleep.set(false);
+                let deferred_io_sleep_ms = self.io_pace.deferred_sleep_ms.replace(0);
+                let _ = reply.send((results, deferred_io_sleep_ms));
             }
             KernelCmd::GetCreds { pid, reply } => {
                 let res = self.eval_getcreds(pid).await;
@@ -9212,12 +9503,25 @@ impl KernelActor {
                 let _ = reply.send(res);
             }
             KernelCmd::ReserveMemory { pid, bytes, reply } => {
-                let res = self
-                    .proc_table
-                    .borrow_mut()
-                    .reserve_memory(HOST_LABEL, pid, bytes)
-                    .map_err(|e| e.errno);
-                let _ = reply.send(res);
+                let (res, batch) = {
+                    let mut tbl = self.proc_table.borrow_mut();
+                    tbl.reserve_memory_with_effects(HOST_LABEL, pid, bytes, true, now_secs())
+                };
+                self.apply_cgroup_effects(batch);
+                let _ = reply.send(res.map_err(|e| e.errno));
+            }
+            KernelCmd::AckFreeze {
+                pid,
+                freeze_gen,
+                parked,
+            } => {
+                let batch = {
+                    let mut tbl = self.proc_table.borrow_mut();
+                    tbl.ack_freeze(pid, freeze_gen, parked).ok()
+                };
+                if let Some(batch) = batch {
+                    self.apply_cgroup_effects(batch);
+                }
             }
             KernelCmd::PrepareFork {
                 parent_pid,
@@ -9396,7 +9700,7 @@ impl KernelActor {
             }
             KernelCmd::Shutdown { reply } => {
                 // Terminate any remaining guest process threads cleanly before closing CowFs.
-                for ctrl in self.sig_ctrls.values() {
+                for ctrl in self.sig_ctrls.borrow().values() {
                     ctrl.deliver(abi::SIGKILL);
                 }
                 self.wake.notify();
@@ -9478,7 +9782,10 @@ impl KernelActor {
         }
 
         let ctrl = SignalControl::new();
-        self.sig_ctrls.insert(child_pid, Arc::clone(&ctrl));
+        self.bind_child_cgroup_ctrl(child_pid, &ctrl);
+        self.sig_ctrls
+            .borrow_mut()
+            .insert(child_pid, Arc::clone(&ctrl));
         self.wake.notify();
         Ok((child_pid, ctrl, child_fds))
     }
@@ -9713,10 +10020,29 @@ impl KernelActor {
                 .map_err(|e| e.errno)?;
             let pid = forked.pid;
             if let Some(ref cg) = req.cgroup {
-                let _ = self
+                let attach_res = self
                     .proc_table
                     .borrow_mut()
-                    .cgroup_attach(&parent_cred.identity, pid, cg);
+                    .cgroup_attach_effects(&parent_cred.identity, pid, cg);
+                match attach_res {
+                    Ok(batch) => self.apply_cgroup_effects(batch),
+                    Err(e) => {
+                        let _ = self.proc_table.borrow_mut().exit(
+                            HOST_LABEL,
+                            pid,
+                            1,
+                            Some(abi::SIGKILL),
+                            now_secs(),
+                        );
+                        let _ = self.proc_table.borrow_mut().waitpid(
+                            HOST_LABEL,
+                            parent_pid,
+                            pid as i32,
+                            1,
+                        );
+                        return Err(e.errno);
+                    }
+                }
             }
             if child_ident.id != parent_cred.identity.id
                 || child_ident.group != parent_cred.identity.group
@@ -9950,7 +10276,10 @@ impl KernelActor {
         );
 
         let ctrl = SignalControl::new();
-        self.sig_ctrls.insert(child_pid, Arc::clone(&ctrl));
+        self.bind_child_cgroup_ctrl(child_pid, &ctrl);
+        self.sig_ctrls
+            .borrow_mut()
+            .insert(child_pid, Arc::clone(&ctrl));
         let wants_export_impersonate = req
             .service_grant
             .as_ref()
@@ -10493,7 +10822,8 @@ impl KernelActor {
                     boot_menu: false,
                 });
         }
-        self.sig_ctrls.remove(&pid);
+        self.sig_ctrls.borrow_mut().remove(&pid);
+        self.cgroup_rt.remove_pid(pid);
         self.exportd_pids.remove(&pid);
         self.init_pids.remove(&pid);
         self.kubelet_pids.remove(&pid);
@@ -11742,7 +12072,38 @@ impl KernelActor {
                     Err(e) => ret_err(e),
                 }
             }
-            Call::InotifyAddWatch { .. } | Call::InotifyRmWatch { .. } => ret_err(Errno::ENOSYS),
+            Call::InotifyAddWatch { path, mask, .. } => {
+                match self
+                    .vfs
+                    .open_file(pid, StartAnchor::AtFdCwd, &path, abi::O_RDONLY, 0)
+                    .await
+                {
+                    Ok((f, _)) => {
+                        let _ = f.close().await;
+                        match self
+                            .proc_table
+                            .borrow_mut()
+                            .watches_mut()
+                            .add_watch(pid, &path, mask)
+                        {
+                            Ok(wd) => ret_ok(wd),
+                            Err(e) => ret_err(e),
+                        }
+                    }
+                    Err(e) => ret_err(e),
+                }
+            }
+            Call::InotifyRmWatch { wd } => {
+                match self
+                    .proc_table
+                    .borrow_mut()
+                    .watches_mut()
+                    .rm_watch(pid, wd as i32)
+                {
+                    Ok(()) => ret_ok(Value::Null),
+                    Err(e) => ret_err(e),
+                }
+            }
 
             // ---- Process / Cgroup Registry Syscalls ----
             Call::Getpid => ret_ok(pid),
@@ -11825,14 +12186,18 @@ impl KernelActor {
                     Ok(c) => c,
                     Err(e) => return ret_err(e),
                 };
-                match self.proc_table.borrow_mut().cgroup_create(
+                let create_res = self.proc_table.borrow_mut().cgroup_create(
                     &cred,
                     Some(pid),
                     &path,
                     controllers.as_deref(),
                     lifetime,
-                ) {
-                    Ok(()) => ret_ok(Value::Null),
+                );
+                match create_res {
+                    Ok(()) => {
+                        self.cgroup_rt.sync_from_table(&self.proc_table.borrow());
+                        ret_ok(Value::Null)
+                    }
                     Err(e) => ret_err(e),
                 }
             }
@@ -11841,8 +12206,15 @@ impl KernelActor {
                     Ok(c) => c,
                     Err(e) => return ret_err(e),
                 };
-                match self.proc_table.borrow_mut().cgroup_remove(&cred, &path) {
-                    Ok(()) => ret_ok(Value::Null),
+                let res = {
+                    let mut tbl = self.proc_table.borrow_mut();
+                    tbl.cgroup_remove_effects(&cred, &path)
+                };
+                match res {
+                    Ok(batch) => {
+                        self.apply_cgroup_effects(batch);
+                        ret_ok(Value::Null)
+                    }
                     Err(e) => ret_err(e),
                 }
             }
@@ -11851,15 +12223,13 @@ impl KernelActor {
                     Ok(c) => c,
                     Err(e) => return ret_err(e),
                 };
-                match self.proc_table.borrow_mut().cgroup_set(
-                    &cred,
-                    &path,
-                    &key,
-                    &value,
-                    now_secs(),
-                ) {
-                    Ok(deliveries) => {
-                        self.deliver_signals(deliveries);
+                let res = {
+                    let mut tbl = self.proc_table.borrow_mut();
+                    tbl.cgroup_set_effects(&cred, &path, &key, &value, now_secs())
+                };
+                match res {
+                    Ok(batch) => {
+                        self.apply_cgroup_effects(batch);
                         ret_ok(Value::Null)
                     }
                     Err(e) => ret_err(e),
@@ -11870,19 +12240,28 @@ impl KernelActor {
                     Ok(c) => c,
                     Err(e) => return ret_err(e),
                 };
-                match self
-                    .proc_table
-                    .borrow_mut()
-                    .cgroup_attach(&cred, target, &path)
-                {
-                    Ok(()) => ret_ok(Value::Null),
+                let res = {
+                    let mut tbl = self.proc_table.borrow_mut();
+                    tbl.cgroup_attach_effects(&cred, target, &path)
+                };
+                match res {
+                    Ok(batch) => {
+                        self.apply_cgroup_effects(batch);
+                        ret_ok(Value::Null)
+                    }
                     Err(e) => ret_err(e),
                 }
             }
-            Call::CgroupStat { path } => match self.proc_table.borrow().cgroup_stat(&path) {
-                Ok(v) => ret_ok(v),
-                Err(e) => ret_err(e),
-            },
+            Call::CgroupStat { path } => {
+                {
+                    let mut tbl = self.proc_table.borrow_mut();
+                    self.cgroup_rt.sync_stats_into_table(&mut tbl);
+                }
+                match self.proc_table.borrow().cgroup_stat(&path) {
+                    Ok(v) => ret_ok(v),
+                    Err(e) => ret_err(e),
+                }
+            }
             Call::CgroupList { path } => ret_ok(self.proc_table.borrow().cgroup_list(&path)),
             Call::Kill {
                 pid: target,
@@ -13760,9 +14139,10 @@ impl KernelActor {
             .collect();
         other_pids.sort_unstable_by(|a, b| b.cmp(a));
         for &p in &other_pids {
-            if let Some(ctrl) = self.sig_ctrls.remove(&p) {
+            if let Some(ctrl) = self.sig_ctrls.borrow_mut().remove(&p) {
                 ctrl.deliver(abi::SIGKILL);
             }
+            self.cgroup_rt.remove_pid(p);
             let _ = self.vfs.exit_process(p).await;
             self.socks.release_process(p);
             self.exportd_pids.remove(&p);
@@ -14767,7 +15147,7 @@ impl KernelActor {
                         Some(KernelCmd::Shutdown { reply }) => {
                             self.netd_host.abort_all_tasks();
                             self.overlay.shutdown_all();
-                            for ctrl in self.sig_ctrls.values() {
+                            for ctrl in self.sig_ctrls.borrow().values() {
                                 ctrl.deliver(abi::SIGKILL);
                             }
                             self.wake.notify();
@@ -15839,7 +16219,12 @@ fn native_cgroup_bridge_reports_subtree_control_separately_from_controllers() {
         },
         1_700_000_000,
     )));
-    let bridge = NativeCgroupBridge { proc_table };
+    let bridge = NativeCgroupBridge {
+        proc_table,
+        sig_ctrls: Rc::new(RefCell::new(HashMap::new())),
+        cgroup_rt: NativeCgroupRuntime::new(),
+        wake: WakeBus::new(),
+    };
     let root_cred = Cred::root();
     bridge.create_cgroup(&root_cred, "/user/native-grp").unwrap();
 
@@ -15863,6 +16248,66 @@ fn native_cgroup_bridge_reports_subtree_control_separately_from_controllers() {
         bridge.stat_cgroup("/user/native-grp").unwrap().controllers,
         "cpu io memory pids devices"
     );
+}
+
+#[test]
+fn native_cgroup_bridge_applies_freeze_and_kill_effects_without_dropping() {
+    let proc_table = Rc::new(RefCell::new(LocalProcessTable::new(
+        InstanceIdentity {
+            instance: "native-cg-effects".to_string(),
+            host: HOST_LABEL.to_string(),
+        },
+        1_700_000_000,
+    )));
+    proc_table
+        .borrow_mut()
+        .boot_init(HOST_LABEL, 1_700_000_000)
+        .unwrap();
+    let root_cred = Cred::root();
+    proc_table
+        .borrow_mut()
+        .cgroup_create(&root_cred.identity, None, "/user/eff-grp", None, None)
+        .unwrap();
+    let mut spec = SpawnSpec::new("/usr/bin/app", LocalCred::local_only(Identity::root(), 0o022), HOST_LABEL);
+    spec.cgroup = Some("/user/eff-grp".into());
+    let child_pid = proc_table
+        .borrow_mut()
+        .spawn(spec, 1_700_000_001)
+        .unwrap()
+        .pid;
+
+    let ctrl = SignalControl::new();
+    let cgroup_rt = NativeCgroupRuntime::new();
+    ctrl.bind_cgroup_runtime(Arc::clone(&cgroup_rt));
+    cgroup_rt.sync_from_table(&proc_table.borrow());
+    let sig_ctrls = Rc::new(RefCell::new(HashMap::from([(child_pid, Arc::clone(&ctrl))])));
+    let wake = WakeBus::new();
+
+    let bridge = NativeCgroupBridge {
+        proc_table: Rc::clone(&proc_table),
+        sig_ctrls,
+        cgroup_rt,
+        wake,
+    };
+
+    // Freeze via CgroupFs bridge MUST deliver freeze transition to SignalControl.
+    bridge
+        .set_control(&root_cred, "/user/eff-grp", "cgroup.freeze", "1")
+        .unwrap();
+    assert!(ctrl.is_freeze_requested());
+    assert!(ctrl.freeze_gen() >= 1);
+
+    // Thaw MUST clear freeze request on SignalControl.
+    bridge
+        .set_control(&root_cred, "/user/eff-grp", "cgroup.freeze", "0")
+        .unwrap();
+    assert!(!ctrl.is_freeze_requested());
+
+    // `cgroup.kill` via CgroupFs bridge MUST deliver SIGKILL without dropping!
+    bridge
+        .set_control(&root_cred, "/user/eff-grp", "cgroup.kill", "1")
+        .unwrap();
+    assert_eq!(ctrl.killed_signal(), Some(abi::SIGKILL));
 }
 
 #[test]
@@ -16486,7 +16931,9 @@ async fn r6_b1_and_r6_h8_kernel_cmd_mount_enforces_pin_pre_move_and_subvol_hygie
                 trusted_gui_digests: HashMap::new(),
                 verified_gui_images: HashMap::new(),
                 gui_unit_images: HashMap::new(),
-                sig_ctrls: HashMap::new(),
+                sig_ctrls: Rc::new(RefCell::new(HashMap::new())),
+                cgroup_rt: NativeCgroupRuntime::new(),
+                io_pace: Rc::new(NativeIoPaceControl::default()),
                 rights_side_table: HashMap::new(),
                 next_rights_handle: 1,
                 wake,
@@ -18030,7 +18477,9 @@ mod phase4_r2_tests {
             trusted_gui_digests: HashMap::new(),
             verified_gui_images: HashMap::new(),
             gui_unit_images: HashMap::new(),
-            sig_ctrls: HashMap::new(),
+            sig_ctrls: Rc::new(RefCell::new(HashMap::new())),
+            cgroup_rt: NativeCgroupRuntime::new(),
+            io_pace: Rc::new(NativeIoPaceControl::default()),
             rights_side_table: HashMap::new(),
             next_rights_handle: 1,
             wake,
@@ -21047,7 +21496,7 @@ mod phase4_r2_tests {
                     reply: tx,
                 })
                 .await;
-            let res_a = rx.await.unwrap();
+            let (res_a, _) = rx.await.unwrap();
             assert_eq!(
                 res_a[0].clone().into_result().unwrap_err().errno,
                 Errno::EPERM,
@@ -21069,7 +21518,7 @@ mod phase4_r2_tests {
                 })
                 .await;
             assert_eq!(
-                rx.await.unwrap()[0].clone().into_result().unwrap_err().errno,
+                rx.await.unwrap().0[0].clone().into_result().unwrap_err().errno,
                 Errno::EACCES
             );
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -21086,7 +21535,8 @@ mod phase4_r2_tests {
                 })
                 .await;
             rx.await
-                .unwrap()[0]
+                .unwrap()
+                .0[0]
                 .clone()
                 .into_result()
                 .expect("R2-H9: non-wheel homed user allowed via %ops in /etc/sudoers must succeed");
@@ -24124,7 +24574,9 @@ mod phase5_native_tests {
             trusted_gui_digests: HashMap::new(),
             verified_gui_images: HashMap::new(),
             gui_unit_images: HashMap::new(),
-            sig_ctrls: HashMap::new(),
+            sig_ctrls: Rc::new(RefCell::new(HashMap::new())),
+            cgroup_rt: NativeCgroupRuntime::new(),
+            io_pace: Rc::new(NativeIoPaceControl::default()),
             rights_side_table: HashMap::new(),
             next_rights_handle: 1,
             wake,
@@ -27731,6 +28183,121 @@ mod phase5_native_tests {
                 actor.gui_state.lookup_pinned(pin2, 100).err(),
                 Some(Errno::ENOENT)
             );
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_cgroup_create_oom_and_spawn_attach_rollback_regressions() {
+        let dir = std::env::temp_dir().join(format!("os-native-cg-reg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let (mut actor, _hs, _ps) = build_p5_actor(&dir, "cg-reg").await;
+
+            // 1. P0 #1 regression: `Call::CgroupCreate` via `SysBatch` MUST NOT panic on RefCell borrow!
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            actor
+                .handle_cmd(KernelCmd::SysBatch {
+                    pid: 1,
+                    umask: 0o022,
+                    calls: vec![
+                        abi::Call::CgroupCreate {
+                            path: "/user/reg".into(),
+                            controllers: None,
+                            lifetime: None,
+                        },
+                        abi::Call::CgroupSet {
+                            path: "/user/reg".into(),
+                            key: "memory.max".into(),
+                            value: "131072".into(),
+                        },
+                        abi::Call::CgroupSet {
+                            path: "/user/reg".into(),
+                            key: "pids.max".into(),
+                            value: "1".into(),
+                        },
+                    ],
+                    guest_fds: BTreeMap::new(),
+                    reply: tx,
+                })
+                .await;
+            let (results, deferred_ms) = rx.await.unwrap();
+            assert_eq!(deferred_ms, 0);
+            for (i, r) in results.iter().enumerate() {
+                assert!(r.clone().into_result().is_ok(), "call {i} failed: {r:?}");
+            }
+
+            // 2. Spawn one child into `/user/reg` and bind its SignalControl.
+            let mut spec = SpawnSpec::new(
+                "/usr/bin/app",
+                LocalCred::local_only(Identity::root(), 0o022),
+                HOST_LABEL,
+            );
+            spec.cgroup = Some("/user/reg".into());
+            spec.runtime = Some("resources-v1:wasmtime".into());
+            let c1 = actor
+                .proc_table
+                .borrow_mut()
+                .spawn(spec, now_secs())
+                .unwrap()
+                .pid;
+            let ctrl1 = SignalControl::new();
+            actor.bind_child_cgroup_ctrl(c1, &ctrl1);
+            actor
+                .sig_ctrls
+                .borrow_mut()
+                .insert(c1, Arc::clone(&ctrl1));
+
+            // 3. P1 #8 regression: `prepare_spawn` with target `/user/reg` (`pids.max=1` already full)
+            //    MUST return `Err(EAGAIN)` AND cleanly reap/unwind the forked child without leaking PIDs!
+            let pids_before = actor.proc_table.borrow().all_pids().len();
+            let spawn_err = actor
+                .prepare_spawn(crate::kernel_rpc::SpawnProcessReq {
+                    parent_pid: 1,
+                    argv: vec!["/usr/bin/true".into()],
+                    env: vec![],
+                    cwd: "/".into(),
+                    pgroup: None,
+                    cgroup: Some("/user/reg".into()),
+                    service_grant: None,
+                    umask: 0o022,
+                    fds: BTreeMap::new(),
+                    dup_kfds: vec![],
+                    close_kfds: vec![],
+                    clear_cloexec_kfds: vec![],
+                    signals: None,
+                    ctty: None,
+                    setsid: false,
+                    host_owned: false,
+                    host_uid: None,
+                })
+                .await
+                .err();
+            assert_eq!(spawn_err, Some(Errno::EAGAIN));
+            assert_eq!(
+                actor.proc_table.borrow().all_pids().len(),
+                pids_before,
+                "failed cgroup attach in prepare_spawn must unwind forked child"
+            );
+
+            // 4. P1 #9 regression: `KernelCmd::ReserveMemory` breaching `memory.max` returns `Err(EAGAIN)`
+            //    AND delivers OOM SIGKILL onto `ctrl1` without dropping the effect batch!
+            let (tx_mem, rx_mem) = tokio::sync::oneshot::channel();
+            actor
+                .handle_cmd(KernelCmd::ReserveMemory {
+                    pid: c1,
+                    bytes: 262_144,
+                    reply: tx_mem,
+                })
+                .await;
+            assert_eq!(rx_mem.await.unwrap(), Err(Errno::EAGAIN));
+            assert_eq!(ctrl1.killed_signal(), Some(abi::SIGKILL));
         });
         let _ = fs::remove_dir_all(&dir);
     }
