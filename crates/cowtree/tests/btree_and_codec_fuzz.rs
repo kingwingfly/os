@@ -1056,6 +1056,7 @@ fn build_valid_archive(
         subvols: BTreeMap::from([("@".into(), node_digests[0])]),
         allocated_bytes: 0,
         inode_count: 1,
+        subvol_catalog: None,
     };
     let (root_dig, root_bytes) = root_obj.encode().unwrap();
     if let Some(prefix) = writer.record_node(root_dig, &root_bytes).unwrap() {
@@ -1394,6 +1395,7 @@ fn cowtree_node_pack_stream_crypto_codec_fuzz() {
         subvols: BTreeMap::from([("@".into(), int_dig)]),
         allocated_bytes: 65536,
         inode_count: 3,
+        subvol_catalog: None,
     };
     let (root_dig, root_raw) = root_obj.encode().unwrap();
 

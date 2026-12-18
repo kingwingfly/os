@@ -14,12 +14,24 @@
 use crate::drivers::dmcrypt::{DM_MAJOR, DmCryptRegistry};
 use crate::drivers::loopdev::LoopRegistry;
 use crate::drivers::tundev::TunRegistry;
-use crate::drivers::vblk::VblkRegistry;
+use crate::drivers::vblk::{VBLK_MAJOR, VblkRegistry, vblk_major_minor};
 use crate::fs::kernfs::{Kernfs, KernfsNode, KernfsOps};
 use crate::{FileType, FsId, Timespec, profiles};
 use abi::contract::FsCapabilities;
 use std::rc::Rc;
 use std::sync::Arc;
+
+/// Live child partition snapshot rendered under `/sys/block/<disk>/<part>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SysBlockPartition {
+    pub name: String,
+    pub partition: u32,
+    pub start_lba: u64,
+    pub sectors: u64,
+    pub dev_major: u32,
+    pub dev_minor: u32,
+    pub read_only: bool,
+}
 
 /// Live block device snapshot rendered under `/sys/block/<name>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +46,8 @@ pub struct SysBlockDevice {
     pub physical_block_size: u32,
     pub removable: bool,
     pub backing_file: Option<String>,
+    pub partitions: Vec<SysBlockPartition>,
+    pub slaves: Vec<String>,
 }
 
 /// Live network interface snapshot rendered under `/sys/class/net/<name>`.
@@ -179,21 +193,41 @@ impl SysFsProvider for RegistrySysFsProvider {
     fn block_devices(&self) -> Vec<SysBlockDevice> {
         let mut out = Vec::new();
         if let Some(vblk) = &self.vblk {
-            for (idx, (name, dev)) in vblk.list_devices().into_iter().enumerate() {
-                let minor = name
-                    .strip_prefix("vd")
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(idx as u32);
+            for (idx, (name, dev)) in vblk.list_whole_disks().into_iter().enumerate() {
+                let (major, minor) =
+                    vblk_major_minor(&name).unwrap_or((VBLK_MAJOR, (idx as u32) * 129));
+                let size_bytes = dev.size_bytes().unwrap_or(0);
+                let partitions = vblk
+                    .list_partitions_for(&name)
+                    .into_iter()
+                    .map(|(pname, part_num, pdev)| {
+                        let (pmajor, pminor) = vblk_major_minor(&pname)
+                            .unwrap_or((VBLK_MAJOR, minor.saturating_add(part_num)));
+                        let pm = pdev.partition_meta();
+                        let pbytes = pdev.size_bytes().unwrap_or(0);
+                        SysBlockPartition {
+                            name: pname,
+                            partition: part_num,
+                            start_lba: pm.as_ref().map(|m| m.start_lba).unwrap_or(0),
+                            sectors: pbytes / 512,
+                            dev_major: pmajor,
+                            dev_minor: pminor,
+                            read_only: pdev.is_read_only(),
+                        }
+                    })
+                    .collect();
                 out.push(SysBlockDevice {
                     name,
-                    dev_major: 253,
+                    dev_major: major,
                     dev_minor: minor,
                     read_only: dev.is_read_only(),
-                    sectors: 0,
-                    logical_block_size: 4096,
-                    physical_block_size: 4096,
+                    sectors: size_bytes / 512,
+                    logical_block_size: dev.logical_block_size(),
+                    physical_block_size: dev.physical_block_size(),
                     removable: false,
                     backing_file: None,
+                    partitions,
+                    slaves: Vec::new(),
                 });
             }
         }
@@ -218,11 +252,20 @@ impl SysFsProvider for RegistrySysFsProvider {
                     } else {
                         Some(st.file_name)
                     },
+                    partitions: Vec::new(),
+                    slaves: Vec::new(),
                 });
             }
         }
         if let Some(dm_reg) = &self.dm_reg {
             for st in dm_reg.list_devices() {
+                let mut slaves = Vec::new();
+                if let Some(dev_short) = st.backing_path.strip_prefix("/dev/")
+                    && !dev_short.contains('/')
+                    && !dev_short.is_empty()
+                {
+                    slaves.push(dev_short.to_string());
+                }
                 out.push(SysBlockDevice {
                     name: format!("dm-{}", st.dm_minor),
                     dev_major: DM_MAJOR,
@@ -233,6 +276,8 @@ impl SysFsProvider for RegistrySysFsProvider {
                     physical_block_size: st.sector_size,
                     removable: false,
                     backing_file: None,
+                    partitions: Vec::new(),
+                    slaves,
                 });
             }
         }
@@ -352,6 +397,12 @@ impl<P: SysFsProvider> KernfsOps for SysFsOps<P> {
                         if self.provider.dm_info(dev_name).is_some() {
                             children.push(("dm".into(), FileType::Dir));
                         }
+                        if !dev.slaves.is_empty() {
+                            children.push(("slaves".into(), FileType::Dir));
+                        }
+                        for p in &dev.partitions {
+                            children.push((p.name.clone(), FileType::Dir));
+                        }
                         children.sort_by(|a, b| a.0.cmp(&b.0));
                         Some(KernfsNode::Dir {
                             mode: 0o555,
@@ -403,7 +454,52 @@ impl<P: SysFsProvider> KernfsOps for SysFsOps<P> {
                         let dm = self.provider.dm_info(dev_name)?;
                         Some(ro_file(format!("{}\n", dm.uuid).into_bytes()))
                     }
-                    _ => None,
+                    ["slaves"] if !dev.slaves.is_empty() => {
+                        let mut children: Vec<(String, FileType)> = dev
+                            .slaves
+                            .iter()
+                            .map(|s| (s.clone(), FileType::Symlink))
+                            .collect();
+                        children.sort_by(|a, b| a.0.cmp(&b.0));
+                        Some(KernfsNode::Dir {
+                            mode: 0o555,
+                            children,
+                        })
+                    }
+                    ["slaves", slave] if dev.slaves.iter().any(|s| s == slave) => {
+                        Some(KernfsNode::Symlink {
+                            target: format!("../../{slave}"),
+                        })
+                    }
+                    [part_name, part_rest @ ..] => {
+                        let part = dev.partitions.iter().find(|p| p.name == *part_name)?;
+                        match part_rest {
+                            [] => Some(KernfsNode::Dir {
+                                mode: 0o555,
+                                children: vec![
+                                    ("dev".into(), FileType::File),
+                                    ("partition".into(), FileType::File),
+                                    ("ro".into(), FileType::File),
+                                    ("size".into(), FileType::File),
+                                    ("start".into(), FileType::File),
+                                ],
+                            }),
+                            ["dev"] => Some(ro_file(
+                                format!("{}:{}\n", part.dev_major, part.dev_minor).into_bytes(),
+                            )),
+                            ["partition"] => {
+                                Some(ro_file(format!("{}\n", part.partition).into_bytes()))
+                            }
+                            ["ro"] => Some(ro_file(
+                                format!("{}\n", if part.read_only { 1 } else { 0 }).into_bytes(),
+                            )),
+                            ["size"] => Some(ro_file(format!("{}\n", part.sectors).into_bytes())),
+                            ["start"] => {
+                                Some(ro_file(format!("{}\n", part.start_lba).into_bytes()))
+                            }
+                            _ => None,
+                        }
+                    }
                 }
             }
             ["bus"] => Some(KernfsNode::Dir {
@@ -470,12 +566,13 @@ impl<P: SysFsProvider> KernfsOps for SysFsOps<P> {
             }),
             ["class", "misc", "tun", "dev"] => Some(ro_file(b"10:200\n".to_vec())),
             ["class", "block"] => {
-                let mut children: Vec<(String, FileType)> = self
-                    .provider
-                    .block_devices()
-                    .into_iter()
-                    .map(|d| (d.name, FileType::Symlink))
-                    .collect();
+                let mut children: Vec<(String, FileType)> = Vec::new();
+                for d in self.provider.block_devices() {
+                    children.push((d.name, FileType::Symlink));
+                    for p in d.partitions {
+                        children.push((p.name, FileType::Symlink));
+                    }
+                }
                 children.sort_by(|a, b| a.0.cmp(&b.0));
                 Some(KernfsNode::Dir {
                     mode: 0o555,
@@ -483,13 +580,20 @@ impl<P: SysFsProvider> KernfsOps for SysFsOps<P> {
                 })
             }
             ["class", "block", dev_name] => {
-                self.provider
-                    .block_devices()
-                    .into_iter()
-                    .find(|d| d.name == *dev_name)?;
-                Some(KernfsNode::Symlink {
-                    target: format!("../../block/{dev_name}"),
-                })
+                let devs = self.provider.block_devices();
+                if devs.iter().any(|d| d.name == *dev_name) {
+                    return Some(KernfsNode::Symlink {
+                        target: format!("../../block/{dev_name}"),
+                    });
+                }
+                for d in &devs {
+                    if d.partitions.iter().any(|p| p.name == *dev_name) {
+                        return Some(KernfsNode::Symlink {
+                            target: format!("../../block/{}/{dev_name}", d.name),
+                        });
+                    }
+                }
+                None
             }
             ["class", "net"] => {
                 let mut children: Vec<(String, FileType)> = self

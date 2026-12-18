@@ -1615,6 +1615,7 @@ impl Kernel {
             takeover: false,
             tenant: Some(tenant.to_string()),
             public_unencrypted: expected_root.is_some(),
+            ..Default::default()
         };
         let (vblk, devfs, cowfs_ctx) = {
             let rt = self.vfs_rt.borrow();
@@ -1761,6 +1762,7 @@ impl Kernel {
                     takeover: false,
                     tenant: Some(tenant),
                     public_unencrypted: is_official_public,
+                    ..Default::default()
                 };
                 let (vblk, devfs, cowfs_ctx) = {
                     let rt = self.vfs_rt.borrow();
@@ -2606,6 +2608,7 @@ impl Kernel {
                     takeover: false,
                     tenant: Some(tenant.clone()),
                     public_unencrypted: false,
+                    ..Default::default()
                 };
                 let (vblk, devfs, cowfs_ctx) = {
                     let rt = self.vfs_rt.borrow();
@@ -5858,6 +5861,7 @@ impl Kernel {
                     takeover: false,
                     tenant: Some(tenant.clone()),
                     public_unencrypted: *public_unencrypted,
+                    ..Default::default()
                 };
                 let (vblk, devfs, cowfs_ctx) = {
                     let rt = self.vfs_rt.borrow();

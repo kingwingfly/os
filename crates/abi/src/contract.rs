@@ -651,6 +651,16 @@ pub mod cowfs_ioctl {
     /// Grow a managed `os-cowfs` volume (or dm-crypt backing `BlockStore`) and update `repart`
     /// metadata (RW, root `uid == 0` only).
     pub const COWFS_IOC_REPART_GROW: u32 = 0x5457_0702;
+    /// Query block device geometry (capacity, logical/physical sector sizes, raw/partition state).
+    pub const BLK_GET_GEOMETRY: u32 = 0x5457_0703;
+    /// Query validated UEFI GPT partition table, generation, and active child consumers (raw block).
+    pub const BLK_GET_PARTITIONS: u32 = 0x5457_0704;
+    /// Validate and durably apply a candidate GPT partition table (`expected_generation`, root + RW).
+    pub const BLK_APPLY_GPT: u32 = 0x5457_0705;
+    /// Re-read GPT partition table from media and atomically republish `/dev/vdNpM` & `/sys/block`.
+    pub const BLKRRPART: u32 = 0x5457_0706;
+    /// Bounded read-only superblock/partition probe (`fstype`, `uuid`, `label`, `partuuid`, `role`).
+    pub const BLK_PROBE: u32 = 0x5457_0707;
 }
 
 /// Linux-numbered ioctl(2) constants for `/dev/loop-control` and `/dev/loopN` devices

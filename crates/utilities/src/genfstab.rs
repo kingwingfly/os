@@ -1,21 +1,119 @@
-//! `genfstab` — Linux `fstab(5)` generator from active mountinfo snapshots.
+//! `genfstab` — Linux `fstab(5)` and `crypttab(5)` generator from active mountinfo snapshots and
+//! live block/dm-crypt device probes.
 //!
 //! Inspects `/proc/self/mountinfo` (or an explicit `-f <MOUNTINFO>` file) for mounts rooted at
-//! `<TARGET_DIR>` and emits standard 6-column `fstab(5)` entries.
+//! `<TARGET_DIR>` and emits standard 6-column `fstab(5)` entries (or 4-column `crypttab(5)`
+//! entries with `--crypttab`).
 
-use abi::boot::{FstabEntry, OS_USR_IMAGE_CURRENT, format_fstab};
+use abi::boot::{
+    CryptMappingStatus, CrypttabEntry, DEV_MAPPER_CONTROL, FstabEntry, OS_USR_IMAGE_CURRENT,
+    format_crypttab, format_fstab,
+};
+use abi::contract::{cowfs_ioctl, dm_ioctl};
+use abi::volume::BlkProbeResp;
+use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fs;
 
 const GENFSTAB_USAGE: &str = "\
 Usage:
-  genfstab [-U] [-f <MOUNTINFO>] <TARGET_DIR>
+  genfstab [-U|-L] [--crypttab] [-f <MOUNTINFO>] <TARGET_DIR>
 
-Generate Linux /etc/fstab entries from active mounts rooted under <TARGET_DIR>.
+Generate Linux /etc/fstab (or /etc/crypttab with --crypttab) entries from active mounts rooted under <TARGET_DIR>.
 
 Options:
-  -U                     Prefer UUID=<id> specs for cowfs volumes when available
+  -U                     Prefer UUID=<id> specs for block devices and cowfs volumes when available
+  -L                     Prefer LABEL=<label> specs when available
+  --crypttab             Emit /etc/crypttab entries for active dm-crypt mappings mounted under <TARGET_DIR>
   -f <MOUNTINFO>         Alternate mountinfo source (default: /proc/self/mountinfo)
   -h, --help             Show this help";
+
+/// Specifier style requested by `genfstab` flags (`-U` vs `-L` vs raw device path).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecMode {
+    Device,
+    Uuid,
+    Label,
+}
+
+/// Optional live block & dm-crypt probe hook so `genfstab -U` / `-L` / `--crypttab` resolves
+/// authoritative UUIDs, labels, and LUKS backing mappings on `/dev/vdNpM` and `/dev/mapper/*`.
+pub trait GenfstabProbe {
+    fn probe_block(&self, dev_path: &str) -> Option<BlkProbeResp>;
+    fn dm_status(&self, dm_name: &str) -> Option<CryptMappingStatus>;
+}
+
+/// Offline no-op probe (used by pure mountinfo callers and backward-compatible helpers).
+pub struct NoopGenfstabProbe;
+
+impl GenfstabProbe for NoopGenfstabProbe {
+    fn probe_block(&self, _dev_path: &str) -> Option<BlkProbeResp> {
+        None
+    }
+
+    fn dm_status(&self, _dm_name: &str) -> Option<CryptMappingStatus> {
+        None
+    }
+}
+
+/// Real OS probe invoking `BLK_PROBE` and `DM_DEV_STATUS` ioctls via `os_posix::batch`.
+pub struct OsGenfstabProbe;
+
+impl GenfstabProbe for OsGenfstabProbe {
+    fn probe_block(&self, dev_path: &str) -> Option<BlkProbeResp> {
+        let mut open_rep = os_posix::batch(&[abi::Call::Open {
+            path: dev_path.to_string(),
+            flags: abi::O_RDONLY | abi::O_NOFOLLOW,
+            mode: 0,
+            size: None,
+            sha256: None,
+            version: None,
+        }])
+        .ok()?;
+        let val = open_rep.results.remove(0).into_result().ok()?;
+        let fd = val["fd"].as_u64().and_then(|n| u32::try_from(n).ok())?;
+        let probe_res = os_posix::batch(&[
+            abi::Call::Ioctl {
+                fd: fd.into(),
+                request: cowfs_ioctl::BLK_PROBE,
+                arg: Value::Null,
+            },
+            abi::Call::Close { fd: fd.into() },
+        ]);
+        let mut rep = probe_res.ok()?;
+        let probe_val = rep.results.remove(0).into_result().ok()?;
+        serde_json::from_value(probe_val).ok()
+    }
+
+    fn dm_status(&self, dm_name: &str) -> Option<CryptMappingStatus> {
+        let mut open_rep = os_posix::batch(&[abi::Call::Open {
+            path: DEV_MAPPER_CONTROL.to_string(),
+            flags: abi::O_RDONLY | abi::O_NOFOLLOW,
+            mode: 0,
+            size: None,
+            sha256: None,
+            version: None,
+        }])
+        .ok()?;
+        let val = open_rep.results.remove(0).into_result().ok()?;
+        let fd = val["fd"].as_u64().and_then(|n| u32::try_from(n).ok())?;
+        let arg = serde_json::to_value(dm_ioctl::DmStatusRequest {
+            name: dm_name.to_string(),
+        })
+        .ok()?;
+        let res = os_posix::batch(&[
+            abi::Call::Ioctl {
+                fd: fd.into(),
+                request: dm_ioctl::DM_DEV_STATUS,
+                arg,
+            },
+            abi::Call::Close { fd: fd.into() },
+        ]);
+        let mut rep = res.ok()?;
+        let st_val = rep.results.remove(0).into_result().ok()?;
+        serde_json::from_value(st_val).ok()
+    }
+}
 
 fn normalize_abs_path(raw: &str) -> String {
     let trimmed = raw.trim_end_matches('/');
@@ -118,12 +216,7 @@ fn is_pseudo_fstype(fstype: &str) -> bool {
     )
 }
 
-/// Generate Linux `fstab(5)` text from a `mountinfo` snapshot rooted at `target_root`.
-pub fn generate_fstab_from_mountinfo(
-    mountinfo: &str,
-    target_root: &str,
-    prefer_uuid: bool,
-) -> String {
+fn parse_all_mountinfo(mountinfo: &str, target_root: &str) -> Vec<ParsedMountinfo> {
     let norm_root = normalize_abs_path(target_root);
     let mut all_mounts = Vec::new();
     for line in mountinfo.lines() {
@@ -163,7 +256,80 @@ pub fn generate_fstab_from_mountinfo(
             rel_target,
         });
     }
+    all_mounts
+}
 
+fn resolve_spec(source: &str, mode: SpecMode, probe: &impl GenfstabProbe) -> String {
+    match mode {
+        SpecMode::Device => source.to_string(),
+        SpecMode::Uuid => {
+            if let Some(rest) = source
+                .strip_prefix("cowfs:")
+                .or_else(|| source.strip_prefix("volume:"))
+            {
+                if rest.starts_with("sr:") {
+                    return rest.to_string();
+                }
+                let base_uuid = rest.split(':').next().unwrap_or(rest);
+                return format!("UUID={base_uuid}");
+            }
+            if source.starts_with("/dev/")
+                && let Some(info) = probe.probe_block(source)
+            {
+                if let Some(uuid) = info.uuid.filter(|u| !u.is_empty()) {
+                    return format!("UUID={uuid}");
+                }
+                if let Some(partuuid) = info.partuuid.filter(|u| !u.is_empty()) {
+                    return format!("PARTUUID={partuuid}");
+                }
+            }
+            source.to_string()
+        }
+        SpecMode::Label => {
+            if source.starts_with("/dev/")
+                && let Some(info) = probe.probe_block(source)
+            {
+                if let Some(label) = info
+                    .label
+                    .filter(|l| !l.is_empty() && !l.contains(char::is_whitespace))
+                {
+                    return format!("LABEL={label}");
+                }
+                if let Some(partlabel) = info
+                    .partlabel
+                    .filter(|l| !l.is_empty() && !l.contains(char::is_whitespace))
+                {
+                    return format!("PARTLABEL={partlabel}");
+                }
+            }
+            source.to_string()
+        }
+    }
+}
+
+/// Generate Linux `fstab(5)` text from a `mountinfo` snapshot rooted at `target_root` (offline).
+pub fn generate_fstab_from_mountinfo(
+    mountinfo: &str,
+    target_root: &str,
+    prefer_uuid: bool,
+) -> String {
+    let mode = if prefer_uuid {
+        SpecMode::Uuid
+    } else {
+        SpecMode::Device
+    };
+    generate_fstab_with_probe(mountinfo, target_root, mode, &NoopGenfstabProbe)
+}
+
+/// Generate Linux `fstab(5)` text from a `mountinfo` snapshot using live block probes when
+/// resolving `-U` (`UUID=`) or `-L` (`LABEL=`) specs.
+pub fn generate_fstab_with_probe(
+    mountinfo: &str,
+    target_root: &str,
+    mode: SpecMode,
+    probe: &impl GenfstabProbe,
+) -> String {
+    let all_mounts = parse_all_mountinfo(mountinfo, target_root);
     let mut entries = Vec::new();
     let mut notes = Vec::new();
 
@@ -251,24 +417,7 @@ pub fn generate_fstab_from_mountinfo(
             continue;
         }
 
-        let spec = if prefer_uuid {
-            if let Some(rest) = m
-                .source
-                .strip_prefix("cowfs:")
-                .or_else(|| m.source.strip_prefix("volume:"))
-            {
-                if rest.starts_with("sr:") {
-                    rest.to_string()
-                } else {
-                    let base_uuid = rest.split(':').next().unwrap_or(rest);
-                    format!("UUID={base_uuid}")
-                }
-            } else {
-                m.source.clone()
-            }
-        } else {
-            m.source.clone()
-        };
+        let spec = resolve_spec(&m.source, mode, probe);
 
         let passno = if rel_target == "/" {
             1
@@ -329,59 +478,186 @@ pub fn generate_fstab_from_mountinfo(
     out
 }
 
-pub fn run_genfstab(args: &[String]) -> i32 {
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{GENFSTAB_USAGE}");
-        return 0;
+/// Generate Linux `crypttab(5)` entries for active `/dev/mapper/<name>` devices mounted under
+/// `target_root`, using `DM_DEV_STATUS` + `BLK_PROBE` to resolve LUKS UUIDs safely with ZERO
+/// secret material emitted.
+pub fn generate_crypttab_with_probe(
+    mountinfo: &str,
+    target_root: &str,
+    mode: SpecMode,
+    probe: &impl GenfstabProbe,
+) -> String {
+    let all_mounts = parse_all_mountinfo(mountinfo, target_root);
+    let mut seen = BTreeSet::new();
+    let mut entries = Vec::new();
+    let mut notes = Vec::new();
+
+    for m in all_mounts {
+        if m.rel_target.is_none() || is_pseudo_fstype(&m.fstype) {
+            continue;
+        }
+        let Some(dm_name) = m.source.strip_prefix("/dev/mapper/") else {
+            continue;
+        };
+        if !abi::boot::valid_mapper_name(dm_name) || !seen.insert(dm_name.to_string()) {
+            continue;
+        }
+        let Some(status) = probe.dm_status(dm_name) else {
+            notes.push(format!(
+                "# genfstab: unable to query dm-crypt status for /dev/mapper/{dm_name}\n"
+            ));
+            continue;
+        };
+        let device = match mode {
+            SpecMode::Uuid => {
+                let probed_uuid = probe
+                    .probe_block(&status.backing_path)
+                    .and_then(|p| p.luks_uuid.or(p.uuid))
+                    .filter(|u| !u.is_empty());
+                if let Some(u) = probed_uuid {
+                    format!("UUID={u}")
+                } else if !status.uuid.is_empty() {
+                    format!("UUID={}", status.uuid)
+                } else {
+                    status.backing_path.clone()
+                }
+            }
+            SpecMode::Label => {
+                if !status.label.is_empty() && !status.label.contains(char::is_whitespace) {
+                    format!("LABEL={}", status.label)
+                } else {
+                    status.backing_path.clone()
+                }
+            }
+            SpecMode::Device => status.backing_path.clone(),
+        };
+        let mut options = vec!["luks".to_string()];
+        if status.read_only {
+            options.push("readonly".to_string());
+        }
+        entries.push(CrypttabEntry {
+            name: status.name,
+            device,
+            key_file: None,
+            options,
+        });
     }
-    let mut prefer_uuid = false;
+
+    let mut out = format_crypttab(&entries);
+    for note in notes {
+        out.push_str(&note);
+    }
+    out
+}
+
+pub fn run_genfstab_with_probe(
+    args: &[String],
+    read_mountinfo: impl FnOnce(&str) -> std::io::Result<String>,
+    probe: &impl GenfstabProbe,
+) -> (String, Vec<String>, i32) {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        return (format!("{GENFSTAB_USAGE}\n"), Vec::new(), 0);
+    }
+    let mut mode = SpecMode::Device;
+    let mut crypttab = false;
     let mut mountinfo_path = "/proc/self/mountinfo".to_string();
     let mut target: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "-U" => prefer_uuid = true,
+            "-U" => mode = SpecMode::Uuid,
+            "-L" => mode = SpecMode::Label,
+            "--crypttab" => crypttab = true,
             "-f" => {
                 i += 1;
                 let Some(p) = args.get(i) else {
-                    eprintln!("genfstab: -f requires a path");
-                    return 2;
+                    return (
+                        String::new(),
+                        vec!["genfstab: -f requires a path".into()],
+                        2,
+                    );
                 };
                 mountinfo_path = p.clone();
             }
             other if other.starts_with('-') => {
-                eprintln!("genfstab: unknown option '{other}'");
-                return 2;
+                return (
+                    String::new(),
+                    vec![format!("genfstab: unknown option '{other}'")],
+                    2,
+                );
             }
             pos => {
                 if target.is_none() {
                     target = Some(pos.to_string());
                 } else {
-                    eprintln!("genfstab: unexpected argument '{pos}'");
-                    return 2;
+                    return (
+                        String::new(),
+                        vec![format!("genfstab: unexpected argument '{pos}'")],
+                        2,
+                    );
                 }
             }
         }
         i += 1;
     }
     let Some(target) = target else {
-        eprintln!("genfstab: missing <TARGET_DIR>\n{GENFSTAB_USAGE}");
-        return 2;
+        return (
+            String::new(),
+            vec![format!("genfstab: missing <TARGET_DIR>\n{GENFSTAB_USAGE}")],
+            2,
+        );
     };
-    let raw = match fs::read_to_string(&mountinfo_path) {
+    let raw = match read_mountinfo(&mountinfo_path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("genfstab: read {mountinfo_path}: {e}");
-            return 1;
+            return (
+                String::new(),
+                vec![format!("genfstab: read {mountinfo_path}: {e}")],
+                1,
+            );
         }
     };
-    print!("{}", generate_fstab_from_mountinfo(&raw, &target, prefer_uuid));
-    0
+    let out = if crypttab {
+        generate_crypttab_with_probe(&raw, &target, mode, probe)
+    } else {
+        generate_fstab_with_probe(&raw, &target, mode, probe)
+    };
+    (out, Vec::new(), 0)
+}
+
+pub fn run_genfstab(args: &[String]) -> i32 {
+    let (out, errs, code) = run_genfstab_with_probe(
+        args,
+        |path| fs::read_to_string(path),
+        &OsGenfstabProbe,
+    );
+    if !out.is_empty() {
+        print!("{out}");
+    }
+    for err in errs {
+        eprintln!("{err}");
+    }
+    code
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    struct FakeProbe {
+        blocks: BTreeMap<String, BlkProbeResp>,
+        dms: BTreeMap<String, CryptMappingStatus>,
+    }
+
+    impl GenfstabProbe for FakeProbe {
+        fn probe_block(&self, dev_path: &str) -> Option<BlkProbeResp> {
+            self.blocks.get(dev_path).cloned()
+        }
+        fn dm_status(&self, dm_name: &str) -> Option<CryptMappingStatus> {
+            self.dms.get(dm_name).cloned()
+        }
+    }
 
     #[test]
     fn genfstab_filters_pseudo_fs_and_rebases_mountpoints() {
@@ -423,25 +699,21 @@ mod tests {
         let parsed = abi::boot::parse_fstab(&out);
         assert_eq!(parsed.len(), 5, "out=\n{out}");
 
-        // Root preserves subvol=@alt from mount_root/super_opts.
         assert_eq!(parsed[0].spec, "UUID=vol-alt");
         assert_eq!(parsed[0].file, "/");
         assert_eq!(parsed[0].vfstype, "cowfs");
         assert!(parsed[0].options.contains("subvol=@alt"));
 
-        // /boot respects superblock `ro` ceiling AND preserves subvol=@boot from source!
         assert_eq!(parsed[1].spec, "UUID=os-esp-boot-v1");
         assert_eq!(parsed[1].file, "/boot");
         assert!(parsed[1].options.split(',').any(|o| o == "ro"));
         assert!(!parsed[1].options.split(',').any(|o| o == "rw"));
         assert!(parsed[1].options.contains("subvol=@boot"));
 
-        // /usr preserves os.usr=release:2.1 from super_opts (never overwritten with current).
         assert_eq!(parsed[2].file, "/usr");
         assert!(parsed[2].options.contains("os.usr=release:2.1"));
         assert!(!parsed[2].options.contains("os.usr=current"));
 
-        // /tmp preserves mode=1777 from super_opts without duplicating rw.
         assert_eq!(parsed[3].file, "/tmp");
         assert!(parsed[3].options.contains("mode=1777"));
         assert_eq!(
@@ -449,15 +721,101 @@ mod tests {
             1
         );
 
-        // Bind mount /@alt/srv/data -> /var/data reconstructed as none + bind from /srv/data!
         assert_eq!(parsed[4].spec, "/srv/data");
         assert_eq!(parsed[4].file, "/var/data");
         assert_eq!(parsed[4].vfstype, "none");
         assert!(parsed[4].options.split(',').any(|o| o == "bind"));
         assert!(parsed[4].options.split(',').any(|o| o == "ro"));
         assert!(!parsed[4].options.split(',').any(|o| o == "rw"));
-
-        // Unresolvable cross-root bind mount is commented instead of emitted as bogus whole-fs mount.
         assert!(out.contains("skipped unresolvable bind mount /var/unresolvable"));
+    }
+
+    #[test]
+    fn genfstab_emits_luks_subvol_esp_fstab_and_strict_crypttab() {
+        let mi = "\
+10 1 253:0 /@ /mnt rw - cowfs /dev/mapper/cryptroot rw,subvol=@
+11 10 253:0 /@home /mnt/home rw - cowfs /dev/mapper/cryptroot rw,subvol=@home
+12 10 253:0 /@var /mnt/var rw - cowfs /dev/mapper/cryptroot rw,subvol=@var
+13 10 254:1 / /mnt/boot rw - vfat /dev/vd0p1 rw
+";
+        let mut probe = FakeProbe {
+            blocks: BTreeMap::new(),
+            dms: BTreeMap::new(),
+        };
+        probe.blocks.insert(
+            "/dev/mapper/cryptroot".into(),
+            BlkProbeResp {
+                device: "/dev/mapper/cryptroot".into(),
+                fstype: Some("cowfs".into()),
+                uuid: Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into()),
+                label: Some("os-root".into()),
+                ..Default::default()
+            },
+        );
+        probe.blocks.insert(
+            "/dev/vd0p1".into(),
+            BlkProbeResp {
+                device: "/dev/vd0p1".into(),
+                fstype: Some("vfat".into()),
+                uuid: Some("1234-ABCD".into()),
+                label: Some("EFI".into()),
+                ..Default::default()
+            },
+        );
+        probe.blocks.insert(
+            "/dev/vd0p2".into(),
+            BlkProbeResp {
+                device: "/dev/vd0p2".into(),
+                fstype: Some("crypto_LUKS".into()),
+                uuid: Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into()),
+                luks_uuid: Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into()),
+                ..Default::default()
+            },
+        );
+        probe.dms.insert(
+            "cryptroot".into(),
+            CryptMappingStatus {
+                name: "cryptroot".into(),
+                type_name: "LUKS2".into(),
+                device_path: "/dev/mapper/cryptroot".into(),
+                backing_path: "/dev/vd0p2".into(),
+                cipher: "aes-xts-plain64".into(),
+                key_bits: 512,
+                kdf: "argon2id".into(),
+                sector_size: 512,
+                data_offset: 16 * 1024 * 1024,
+                data_size: 64 * 1024 * 1024,
+                read_only: false,
+                uuid: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into(),
+                label: "luksroot".into(),
+                dm_minor: 0,
+            },
+        );
+
+        let fstab = generate_fstab_with_probe(mi, "/mnt", SpecMode::Uuid, &probe);
+        let parsed = abi::boot::parse_fstab(&fstab);
+        assert_eq!(parsed.len(), 4, "fstab=\n{fstab}");
+        assert_eq!(parsed[0].spec, "UUID=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+        assert_eq!(parsed[0].file, "/");
+        assert!(parsed[0].options.contains("subvol=@"));
+        assert_eq!(parsed[1].file, "/home");
+        assert!(parsed[1].options.contains("subvol=@home"));
+        assert_eq!(parsed[2].file, "/var");
+        assert!(parsed[2].options.contains("subvol=@var"));
+        assert_eq!(parsed[3].spec, "UUID=1234-ABCD");
+        assert_eq!(parsed[3].file, "/boot");
+        assert_eq!(parsed[3].vfstype, "vfat");
+        assert_eq!(parsed[3].passno, 2);
+
+        let crypttab = generate_crypttab_with_probe(mi, "/mnt", SpecMode::Uuid, &probe);
+        let ct_entries = abi::boot::parse_crypttab_strict(&crypttab).unwrap();
+        assert_eq!(ct_entries.len(), 1, "crypttab=\n{crypttab}");
+        assert_eq!(ct_entries[0].name, "cryptroot");
+        assert_eq!(
+            ct_entries[0].device,
+            "UUID=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        );
+        assert_eq!(ct_entries[0].key_file, None);
+        assert_eq!(ct_entries[0].options, vec!["luks"]);
     }
 }

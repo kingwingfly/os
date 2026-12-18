@@ -241,6 +241,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
             parent_root: None,
             allocated_bytes: 0,
             inode_count: 1,
+            subvol_catalog: None,
         };
         let (root_digest, root_bytes) = root_obj.encode()?;
         let head = VolumeHead {

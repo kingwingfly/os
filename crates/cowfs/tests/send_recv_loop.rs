@@ -1450,6 +1450,7 @@ fn audit_regressions_subvol_busy_ro_mkfs_empty_root_epoch_parity_and_c04_fork_gc
         parent_root: None,
         allocated_bytes: 0,
         inode_count: 1,
+        subvol_catalog: None,
     };
     let (empty_digest, empty_bytes) = empty_root.encode().unwrap();
     let mut bad_enc = cowtree::stream::StreamEncoder::new();

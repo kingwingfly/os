@@ -1464,6 +1464,7 @@ pub type DetachedDmCowFs = (crate::homed_ctl::DmCowFs, Box<dyn std::any::Any>);
 /// when dirty (e.g., `MNT_DETACH` skipped `sync_fs`, or writes occurred on an open FD after lazy
 /// detach) so `drain_detached_dm_cowfs_to_close()` ALWAYS commits/closes it before dropping
 /// (`R4-H7`).
+#[cfg(test)]
 fn build_dm_cowfs_mount_backing<G: 'static>(
     dm_mounts: &Rc<RefCell<Vec<crate::homed_ctl::DmCowFs>>>,
     detached_to_close: &Rc<RefCell<Vec<DetachedDmCowFs>>>,
@@ -1475,9 +1476,11 @@ fn build_dm_cowfs_mount_backing<G: 'static>(
     let dm_mounts_release = Rc::clone(dm_mounts);
     let detached_release = Rc::clone(detached_to_close);
     dm_mounts.borrow_mut().push(Rc::clone(&fs));
+    let vol_dev = Rc::new(cowfs_volume_device_for_subvol(Rc::clone(&fs), fs.subvol()));
     Rc::new(
         MountBacking::new(fs as Rc<dyn Filesystem>, FsType::Cowfs)
             .with_ceilings(ro, false)
+            .with_volume_device(vol_dev)
             .with_on_release(move || {
                 let mut removed: Vec<_> = {
                     let mut list = dm_mounts_release.borrow_mut();
@@ -1506,6 +1509,78 @@ fn build_dm_cowfs_mount_backing<G: 'static>(
                 }
             }),
     )
+}
+
+/// Mount-lifetime group keeping an active `dm-crypt` `CowFs` + `DmMountGuard` alive across
+/// simultaneous multi-subvolume mounts (`-o subvol=@`, `-o subvol=@home`, `-o subvol=@var`)
+/// without violating `R3-M8` (drops cleanly when the last subvolume view unmounts).
+struct ActiveDmCowFsGroup {
+    name: String,
+    fs: crate::homed_ctl::DmCowFs,
+    ro: bool,
+    active_map: Rc<RefCell<HashMap<String, std::rc::Weak<ActiveDmCowFsGroup>>>>,
+    dm_mounts: Rc<RefCell<Vec<crate::homed_ctl::DmCowFs>>>,
+    detached_to_close: Rc<RefCell<Vec<DetachedDmCowFs>>>,
+    dm_guard: Option<Box<dyn std::any::Any>>,
+}
+
+impl Drop for ActiveDmCowFsGroup {
+    fn drop(&mut self) {
+        {
+            let mut map = self.active_map.borrow_mut();
+            if map.get(&self.name).is_some_and(|w| w.strong_count() == 0) {
+                map.remove(&self.name);
+            }
+        }
+        let mut removed: Vec<_> = {
+            let mut list = self.dm_mounts.borrow_mut();
+            let mut dropped = Vec::new();
+            let mut i = 0;
+            while i < list.len() {
+                if Rc::as_ptr(&list[i]) == Rc::as_ptr(&self.fs) {
+                    dropped.push(list.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            dropped
+        };
+        let guard = self.dm_guard.take();
+        if !self.ro
+            && let Some(dirty_fs) = removed.pop()
+            && dirty_fs.has_dirty_overlay()
+            && let Some(g) = guard
+        {
+            drop(removed);
+            self.detached_to_close.borrow_mut().push((dirty_fs, g));
+        } else {
+            drop(removed);
+            drop(guard);
+        }
+    }
+}
+
+type RawBlockCowFs = Rc<
+    CowFs<
+        os_cowfs::BlockStore<os_cowfs::VolumeDeviceBlockBacking>,
+        os_cowfs::BlockStore<os_cowfs::VolumeDeviceBlockBacking>,
+    >,
+>;
+
+struct ActiveRawBlockCowFsGroup {
+    slot: String,
+    fs: RawBlockCowFs,
+    active_map: Rc<RefCell<HashMap<String, std::rc::Weak<ActiveRawBlockCowFsGroup>>>>,
+    _lease_guard: Box<dyn std::any::Any>,
+}
+
+impl Drop for ActiveRawBlockCowFsGroup {
+    fn drop(&mut self) {
+        let mut map = self.active_map.borrow_mut();
+        if map.get(&self.slot).is_some_and(|w| w.strong_count() == 0) {
+            map.remove(&self.slot);
+        }
+    }
 }
 
 /// Normalize an absolute `/etc/fstab` mountpoint target (`//mnt/`, `/mnt/.` -> `/mnt`), returning
@@ -3660,6 +3735,7 @@ impl KernelActor {
             loop_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn vfs::loopdev::LoopNodeManager>);
             let _ = dev_fs.register_dm_devices();
             dm_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn DmNodeManager>);
+            vblk.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn vfs::vblk::VblkNodeSync>);
             let _ = dev_fs
                 .mknod(&root_cred, &dev_root, "display", 0o600, "gui:display")
                 .await;
@@ -3755,6 +3831,11 @@ impl KernelActor {
             let mounts_m = Rc::clone(&cowfs_mounts);
             let dm_mounts_m = Rc::clone(&dm_cowfs_mounts);
             let detached_dm_m = Rc::clone(&detached_dm_cowfs_to_close);
+            let active_dm_groups: Rc<RefCell<HashMap<String, std::rc::Weak<ActiveDmCowFsGroup>>>> =
+                Rc::new(RefCell::new(HashMap::new()));
+            let active_raw_groups: Rc<
+                RefCell<HashMap<String, std::rc::Weak<ActiveRawBlockCowFsGroup>>>,
+            > = Rc::new(RefCell::new(HashMap::new()));
             let volatile_m = Rc::clone(&boot_volatile_flag);
             let root_cf_m = Rc::clone(&root_cowfs);
             let esp_cf_m = Rc::clone(&esp_cowfs_cell);
@@ -3779,6 +3860,8 @@ impl KernelActor {
                     let mounts_m = Rc::clone(&mounts_m);
                     let dm_mounts_m = Rc::clone(&dm_mounts_m);
                     let detached_dm_m = Rc::clone(&detached_dm_m);
+                    let active_dm_groups = Rc::clone(&active_dm_groups);
+                    let active_raw_groups = Rc::clone(&active_raw_groups);
                     let volatile_m = Rc::clone(&volatile_m);
                     let root_cf_m = Rc::clone(&root_cf_m);
                     let esp_cf_m = Rc::clone(&esp_cf_m);
@@ -3845,9 +3928,54 @@ impl KernelActor {
 
                         // Case 1b: `/dev/mapper/<name>` dm-crypt mount: supports BOTH RW/RO
                         // `os-cowfs` block-store containers (`os_cowfs::DmCryptBlockBacking`,
-                        // magic `OSCOWB1\0`, `#135`) AND read-only `.cowpack` archives
-                        // (`BOOT-R3-P1-02`).
+                        // magic `OSCOWB1\0`, `#135`) — including simultaneous multi-subvolume
+                        // mounts (`-o subvol=@`, `-o subvol=@home`, `-o subvol=@var`) — AND
+                        // read-only `.cowpack` archives (`BOOT-R3-P1-02`).
                         if let Some(dm_name) = vfs::dmcrypt::parse_dm_device_path(&source) {
+                            let existing_dm = active_dm_groups
+                                .borrow()
+                                .get(dm_name)
+                                .and_then(std::rc::Weak::upgrade)
+                                .filter(|g| !g.fs.is_closed());
+                            if let Some(group) = existing_dm {
+                                if !ro && opts.excl {
+                                    return Err(Errno::EBUSY);
+                                }
+                                if !ro && group.fs.is_read_only() {
+                                    return Err(Errno::EROFS);
+                                }
+                                let target_subvol =
+                                    os_cowfs::resolve_mount_subvol_name(&group.fs, &opts)?;
+                                let view = group.fs.open_subvol_view(&target_subvol)?;
+                                let effective_ro =
+                                    ro || group.fs.is_subvol_read_only(&target_subvol);
+                                if let Err(e) = root_pin_ctx_m.verify_if_acquiring(
+                                    &format!("dm:{dm_name}"),
+                                    None,
+                                    &target_subvol,
+                                    &group.fs.current_head().root,
+                                ) {
+                                    return Err(e);
+                                }
+                                let root = view.root();
+                                let vol_dev = Rc::new(cowfs_volume_device_for_subvol(
+                                    Rc::clone(&group.fs),
+                                    &target_subvol,
+                                ));
+                                let holder = Rc::clone(&group);
+                                let backing = Rc::new(
+                                    MountBacking::new(view, FsType::Cowfs)
+                                        .with_ceilings(effective_ro, false)
+                                        .with_volume_device(vol_dev)
+                                        .with_on_release(move || drop(holder)),
+                                );
+                                return Ok(MountedFs {
+                                    backing,
+                                    root,
+                                    root_in_fs: format!("/{target_subvol}"),
+                                });
+                            }
+
                             let (dm_dev, dm_guard) = dm_m.acquire_mount(dm_name, !ro)?;
                             let mut magic = [0u8; 8];
                             let n_magic = match dm_dev.read_at(0, &mut magic).await {
@@ -3873,8 +4001,10 @@ impl KernelActor {
                                 } else {
                                     CowFsOpenMode::ReadWrite(WriterMode::Exclusive)
                                 };
-                                let cfg = CowFsConfig::local_native(Rc::clone(&clk))
-                                    .with_subvol(&opts.subvol);
+                                let cfg = os_cowfs::apply_mount_subvol_options(
+                                    CowFsConfig::local_native(Rc::clone(&clk)),
+                                    &opts,
+                                );
                                 let fs = match CowFs::open(
                                     Rc::new(store.clone()),
                                     Rc::new(store),
@@ -3890,10 +4020,11 @@ impl KernelActor {
                                         return Err(e);
                                     }
                                 };
+                                let active_subvol = fs.subvol().to_string();
                                 if let Err(e) = root_pin_ctx_m.verify_if_acquiring(
                                     &format!("dm:{dm_name}"),
                                     None,
-                                    &opts.subvol,
+                                    &active_subvol,
                                     &fs.current_head().root,
                                 ) {
                                     let _ = fs.close_clean().await;
@@ -3911,17 +4042,34 @@ impl KernelActor {
                                     return Err(errno);
                                 }
                                 let root = fs.root();
-                                let backing = build_dm_cowfs_mount_backing(
-                                    &dm_mounts_m,
-                                    &detached_dm_m,
-                                    fs,
+                                let effective_ro = ro || fs.is_subvol_read_only(&active_subvol);
+                                dm_mounts_m.borrow_mut().push(Rc::clone(&fs));
+                                let vol_dev = Rc::new(cowfs_volume_device_for_subvol(
+                                    Rc::clone(&fs),
+                                    &active_subvol,
+                                ));
+                                let group = Rc::new(ActiveDmCowFsGroup {
+                                    name: dm_name.to_string(),
+                                    fs: Rc::clone(&fs),
                                     ro,
-                                    dm_guard,
+                                    active_map: Rc::clone(&active_dm_groups),
+                                    dm_mounts: Rc::clone(&dm_mounts_m),
+                                    detached_to_close: Rc::clone(&detached_dm_m),
+                                    dm_guard: Some(Box::new(dm_guard)),
+                                });
+                                active_dm_groups
+                                    .borrow_mut()
+                                    .insert(dm_name.to_string(), Rc::downgrade(&group));
+                                let backing = Rc::new(
+                                    MountBacking::new(fs as Rc<dyn Filesystem>, FsType::Cowfs)
+                                        .with_ceilings(effective_ro, false)
+                                        .with_volume_device(vol_dev)
+                                        .with_on_release(move || drop(group)),
                                 );
                                 return Ok(MountedFs {
                                     backing,
                                     root,
-                                    root_in_fs: "/".to_string(),
+                                    root_in_fs: format!("/{active_subvol}"),
                                 });
                             }
 
@@ -3975,6 +4123,129 @@ impl KernelActor {
                                 backing,
                                 root,
                                 root_in_fs: "/".to_string(),
+                            });
+                        }
+
+                        // Case 1c: Raw block virtual disk or GPT partition slice (`/dev/vdNpM` or
+                        // raw `/dev/vdN`) carrying an `OSCOWB1\0` `BlockStore`, with simultaneous
+                        // multi-subvolume reuse and parent-disk lease pinning.
+                        if let Some(slot) = source.strip_prefix("/dev/")
+                            && vfs::vblk::parse_vblk_name(slot).is_some()
+                            && let Some(raw_dev) = vblk_m.get(slot)
+                            && raw_dev.is_raw_block()
+                        {
+                            let existing_raw = active_raw_groups
+                                .borrow()
+                                .get(slot)
+                                .and_then(std::rc::Weak::upgrade)
+                                .filter(|g| !g.fs.is_closed());
+                            if let Some(group) = existing_raw {
+                                if !ro && opts.excl {
+                                    return Err(Errno::EBUSY);
+                                }
+                                if !ro && group.fs.is_read_only() {
+                                    return Err(Errno::EROFS);
+                                }
+                                let target_subvol =
+                                    os_cowfs::resolve_mount_subvol_name(&group.fs, &opts)?;
+                                let view = group.fs.open_subvol_view(&target_subvol)?;
+                                let effective_ro =
+                                    ro || group.fs.is_subvol_read_only(&target_subvol);
+                                let root = view.root();
+                                let vol_dev = Rc::new(cowfs_volume_device_for_subvol(
+                                    Rc::clone(&group.fs),
+                                    &target_subvol,
+                                ));
+                                let holder = Rc::clone(&group);
+                                let backing = Rc::new(
+                                    MountBacking::new(view, FsType::Cowfs)
+                                        .with_ceilings(effective_ro, false)
+                                        .with_volume_device(vol_dev)
+                                        .with_on_release(move || drop(holder)),
+                                );
+                                return Ok(MountedFs {
+                                    backing,
+                                    root,
+                                    root_in_fs: format!("/{target_subvol}"),
+                                });
+                            }
+
+                            let rdev = vblk_m.registered_rdev(slot)?;
+                            let lease_guard = vblk_m.acquire_lease(&rdev, !ro)?;
+                            let mut magic = [0u8; 8];
+                            let has_magic = os_cowfs::read_raw_exact(&*raw_dev, 0, &mut magic)
+                                .await
+                                .is_ok()
+                                && magic == os_cowfs::BLOCK_STORE_MAGIC;
+                            if !has_magic {
+                                drop(lease_guard);
+                                return Err(Errno::EINVAL);
+                            }
+                            let block_backing = match os_cowfs::VolumeDeviceBlockBacking::new(raw_dev) {
+                                Ok(b) => Rc::new(b),
+                                Err(e) => {
+                                    drop(lease_guard);
+                                    return Err(e);
+                                }
+                            };
+                            let store = match os_cowfs::open_block_store(block_backing).await {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    drop(lease_guard);
+                                    return Err(e);
+                                }
+                            };
+                            let vid = store.volume_id();
+                            let mode = if ro {
+                                CowFsOpenMode::ReadOnly
+                            } else {
+                                CowFsOpenMode::ReadWrite(WriterMode::Exclusive)
+                            };
+                            let cfg = os_cowfs::apply_mount_subvol_options(
+                                CowFsConfig::local_native(Rc::clone(&clk)),
+                                &opts,
+                            );
+                            let fs = match CowFs::open(
+                                Rc::new(store.clone()),
+                                Rc::new(store),
+                                vid,
+                                mode,
+                                cfg,
+                            )
+                            .await
+                            {
+                                Ok(f) => Rc::new(f),
+                                Err(e) => {
+                                    drop(lease_guard);
+                                    return Err(e);
+                                }
+                            };
+                            let active_subvol = fs.subvol().to_string();
+                            let effective_ro = ro || fs.is_subvol_read_only(&active_subvol);
+                            let root = fs.root();
+                            let vol_dev = Rc::new(cowfs_volume_device_for_subvol(
+                                Rc::clone(&fs),
+                                &active_subvol,
+                            ));
+                            let group = Rc::new(ActiveRawBlockCowFsGroup {
+                                slot: slot.to_string(),
+                                fs: Rc::clone(&fs),
+                                active_map: Rc::clone(&active_raw_groups),
+                                _lease_guard: Box::new(lease_guard),
+                            });
+                            active_raw_groups
+                                .borrow_mut()
+                                .insert(slot.to_string(), Rc::downgrade(&group));
+                            let backing = Rc::new(
+                                MountBacking::new(fs as Rc<dyn Filesystem>, FsType::Cowfs)
+                                    .with_ceilings(effective_ro, false)
+                                    .with_volume_device(vol_dev)
+                                    .with_on_release(move || drop(group)),
+                            );
+                            return Ok(MountedFs {
+                                backing,
+                                root,
+                                root_in_fs: format!("/{active_subvol}"),
                             });
                         }
 
@@ -4054,7 +4325,7 @@ impl KernelActor {
                         // R5-H12 (#134): Always enforce the signed UKI `os.cowfs.root.sha384` pin
                         // when this reused subvolume view is mounted as Stage 1 `/sysroot`.
                         // R5-H17 (#134): Bind `CowFsVolumeDevice` to `&opts.subvol` (not primary `@`).
-                        let existing_root = if opts.subvol != "@" {
+                        let existing_root = if opts.subvol_explicit || opts.subvolid.is_some() {
                             root_cf_m.borrow().clone()
                         } else {
                             None
@@ -4074,67 +4345,73 @@ impl KernelActor {
                                 false
                             };
                             if matches_existing {
-                                if !ro && existing.is_read_only() {
-                                    return Err(Errno::EROFS);
-                                }
-                                if !existing.has_subvol(&opts.subvol) {
-                                    return Err(Errno::ENOENT);
-                                }
-                                // R6-H8 / R7-H13 (#134): Require a clean, quiescent handle before
-                                // reusing a live `CowFs` subvolume view during pinned `/sysroot`
-                                // acquisition, and for signed read-only acquisition open an
-                                // independent `CowFsOpenMode::ReadOnly` pinned handle rather than
-                                // sharing the live writable parent's mutable overlay.
-                                let pinned_sysroot = root_pin_ctx_m.is_acquiring_sysroot()
-                                    && root_pin_ctx_m.has_expected_pin();
-                                if pinned_sysroot && cowfs_has_dirty_overlay_seam(&existing) {
-                                    return Err(Errno::EBUSY);
-                                }
-                                if pinned_sysroot && (ro || existing.is_read_only()) {
-                                    return open_pinned_ro_subvol_isolated(
-                                        &hs,
-                                        &ps,
-                                        &clk,
-                                        &existing,
+                                let target_subvol =
+                                    os_cowfs::resolve_mount_subvol_name(&existing, &opts)?;
+                                if target_subvol != existing.subvol() || opts.subvolid.is_some() {
+                                    if !ro && existing.is_read_only() {
+                                        return Err(Errno::EROFS);
+                                    }
+                                    if !existing.has_subvol(&target_subvol) {
+                                        return Err(Errno::ENOENT);
+                                    }
+                                    let pinned_sysroot = root_pin_ctx_m.is_acquiring_sysroot()
+                                        && root_pin_ctx_m.has_expected_pin();
+                                    if pinned_sysroot && cowfs_has_dirty_overlay_seam(&existing) {
+                                        return Err(Errno::EBUSY);
+                                    }
+                                    if pinned_sysroot && (ro || existing.is_read_only()) {
+                                        return open_pinned_ro_subvol_isolated(
+                                            &hs,
+                                            &ps,
+                                            &clk,
+                                            &existing,
+                                            &existing.volume_id().0,
+                                            &target_subvol,
+                                            &root_pin_ctx_m,
+                                            &mounts_m,
+                                        )
+                                        .await;
+                                    }
+                                    root_pin_ctx_m.verify_if_acquiring(
                                         &existing.volume_id().0,
-                                        &opts.subvol,
-                                        &root_pin_ctx_m,
-                                        &mounts_m,
-                                    )
-                                    .await;
+                                        None,
+                                        &target_subvol,
+                                        &existing.current_head().root,
+                                    )?;
+                                    let view = existing.open_subvol_view(&target_subvol)?;
+                                    if acquiring_sysroot
+                                        && let Err((errno, msg)) = verify_amutable_root_fs_errno(
+                                            view.as_ref(),
+                                            &format!("{}:{}", existing.volume_id().0, target_subvol),
+                                        )
+                                        .await
+                                    {
+                                        eprintln!("os-native: {msg}");
+                                        return Err(errno);
+                                    }
+                                    let root = view.root();
+                                    let effective_ro = ro
+                                        || existing.is_read_only()
+                                        || existing.is_subvol_read_only(&target_subvol);
+                                    let dev = Rc::new(cowfs_volume_device_for_subvol(
+                                        Rc::clone(&existing),
+                                        &target_subvol,
+                                    ));
+                                    let backing = Rc::new(
+                                        MountBacking::new(view, FsType::Cowfs)
+                                            .with_ceilings(effective_ro, false)
+                                            .with_volume_device(dev),
+                                    );
+                                    return Ok(MountedFs {
+                                        backing,
+                                        root,
+                                        root_in_fs: if target_subvol == "@" {
+                                            "/".to_string()
+                                        } else {
+                                            format!("/{target_subvol}")
+                                        },
+                                    });
                                 }
-                                root_pin_ctx_m.verify_if_acquiring(
-                                    &existing.volume_id().0,
-                                    None,
-                                    &opts.subvol,
-                                    &existing.current_head().root,
-                                )?;
-                                let view = existing.open_subvol_view(&opts.subvol)?;
-                                if acquiring_sysroot
-                                    && let Err((errno, msg)) = verify_amutable_root_fs_errno(
-                                        view.as_ref(),
-                                        &format!("{}:{}", existing.volume_id().0, opts.subvol),
-                                    )
-                                    .await
-                                {
-                                    eprintln!("os-native: {msg}");
-                                    return Err(errno);
-                                }
-                                let root = view.root();
-                                let dev = Rc::new(cowfs_volume_device_for_subvol(
-                                    Rc::clone(&existing),
-                                    &opts.subvol,
-                                ));
-                                let backing = Rc::new(
-                                    MountBacking::new(view, FsType::Cowfs)
-                                        .with_ceilings(ro || existing.is_read_only(), false)
-                                        .with_volume_device(dev),
-                                );
-                                return Ok(MountedFs {
-                                    backing,
-                                    root,
-                                    root_in_fs: "/".to_string(),
-                                });
                             }
                         }
 
@@ -4357,9 +4634,11 @@ impl KernelActor {
                                 } else {
                                     !ro
                                 };
-                                let cfg = CowFsConfig::local_native(Rc::clone(&clk))
-                                    .with_subvol(&opts.subvol)
-                                    .with_defer_orphan_reap(want_rw);
+                                let cfg = os_cowfs::apply_mount_subvol_options(
+                                    CowFsConfig::local_native(Rc::clone(&clk))
+                                        .with_defer_orphan_reap(want_rw),
+                                    &opts,
+                                );
                                 let fs = if want_rw {
                                     match CowFs::open(
                                         Rc::clone(&hs),
@@ -4374,8 +4653,10 @@ impl KernelActor {
                                         Err(Errno::EROFS | Errno::EBUSY)
                                             if is_sysroot_main_subvol =>
                                         {
-                                            let ro_cfg = CowFsConfig::local_native(Rc::clone(&clk))
-                                                .with_subvol(&opts.subvol);
+                                            let ro_cfg = os_cowfs::apply_mount_subvol_options(
+                                                CowFsConfig::local_native(Rc::clone(&clk)),
+                                                &opts,
+                                            );
                                             Rc::new(
                                                 CowFs::open(
                                                     Rc::clone(&hs),
@@ -12084,11 +12365,15 @@ impl KernelActor {
             } else {
                 serde_json::to_vec(&effective_arg).unwrap_or_default()
             };
-            if request == cowfs_ioctl::COWFS_IOC_MKFS
-                && stat
-                    .rdev
-                    .as_deref()
-                    .is_some_and(|r| is_dm_control_rdev(r) || parse_dm_rdev(r).is_some())
+            if matches!(
+                request,
+                cowfs_ioctl::COWFS_IOC_MKFS
+                    | cowfs_ioctl::BLK_PROBE
+                    | cowfs_ioctl::BLK_GET_GEOMETRY
+            ) && stat
+                .rdev
+                .as_deref()
+                .is_some_and(|r| is_dm_control_rdev(r) || parse_dm_rdev(r).is_some())
             {
                 let file = match self.vfs.get_file(pid, kfd) {
                     Ok(f) => f,
@@ -12112,12 +12397,49 @@ impl KernelActor {
                     && let Some(rdev) = meta.rdev.as_deref()
                 {
                     if is_dm_control_rdev(rdev) {
-                        if cred.identity.id != 0 {
-                            return ret_err(Errno::EPERM);
+                        if request == cowfs_ioctl::COWFS_IOC_MKFS {
+                            if cred.identity.id != 0 {
+                                return ret_err(Errno::EPERM);
+                            }
+                            return ret_err(Errno::ENOTBLK);
                         }
-                        return ret_err(Errno::ENOTBLK);
+                        return ret_err(Errno::ENOTTY);
                     }
                     if let Some(dm_name) = parse_dm_rdev(rdev) {
+                        let dm_reg = Arc::clone(self.dev_fs.backend().dm_reg());
+                        if request == cowfs_ioctl::BLK_PROBE {
+                            if !file.access().reads() && cred.identity.id != 0 {
+                                return ret_err(Errno::EBADF);
+                            }
+                            let Some(dm_dev) = dm_reg.get_device(dm_name) else {
+                                return ret_err(Errno::ENODEV);
+                            };
+                            return match os_cowfs::probe_dm_device(
+                                dm_dev,
+                                dm_name,
+                                Rc::clone(&self.clock),
+                            )
+                            .await
+                            {
+                                Ok(resp) => match serde_json::to_value(resp) {
+                                    Ok(val) => ret_ok(val),
+                                    Err(_) => ret_err(Errno::EIO),
+                                },
+                                Err(e) => ret_err(e),
+                            };
+                        }
+                        if request == cowfs_ioctl::BLK_GET_GEOMETRY {
+                            if !file.access().reads() && cred.identity.id != 0 {
+                                return ret_err(Errno::EBADF);
+                            }
+                            let Some(dm_dev) = dm_reg.get_device(dm_name) else {
+                                return ret_err(Errno::ENODEV);
+                            };
+                            return match serde_json::to_value(os_cowfs::dm_geometry(&dm_dev, dm_name)) {
+                                Ok(val) => ret_ok(val),
+                                Err(_) => ret_err(Errno::EIO),
+                            };
+                        }
                         if cred.identity.id != 0 {
                             return ret_err(Errno::EPERM);
                         }
@@ -12125,7 +12447,6 @@ impl KernelActor {
                             Ok(r) => r,
                             Err(e) => return ret_err(e),
                         };
-                        let dm_reg = Arc::clone(self.dev_fs.backend().dm_reg());
                         let now = (self.clock)();
                         return match mkfs_dm_cowfs(&dm_reg, dm_name, &mkfs_req, now).await {
                             Ok(info) => match serde_json::to_value(info) {

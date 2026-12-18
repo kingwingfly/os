@@ -14,17 +14,24 @@ use abi::registry::{
     CowfsOciPullResp, CowfsOciPushReq, CowfsOciPushResp,
 };
 use abi::volume::{
-    BlkInfoResp, BlkLeaseResp, CowfsForkReq, CowfsForkResp, CowfsFsckReq, CowfsFsckResp,
-    CowfsGcReq, CowfsGcResp, CowfsInfoResp, CowfsMkfsReq, CowfsReceiveReq, CowfsReceiveResp,
-    CowfsSendReq, CowfsSendResp, CowfsSnapDeleteReq, CowfsSnapListResp, CowfsSnapshotReq,
-    CowfsSnapshotResp, CowfsSubvolReq, CowfsSubvolResp, RepartGrowReq, RepartGrowResp,
-    RepartListResp,
+    BlkApplyGptReq, BlkGeometryResp, BlkInfoResp, BlkLeaseResp, BlkPartitionsResp, BlkProbeResp,
+    CowfsForkReq, CowfsForkResp, CowfsFsckReq, CowfsFsckResp, CowfsGcReq, CowfsGcResp,
+    CowfsInfoResp, CowfsMkfsReq, CowfsReceiveReq, CowfsReceiveResp, CowfsSendReq, CowfsSendResp,
+    CowfsSnapDeleteReq, CowfsSnapListResp, CowfsSnapshotReq, CowfsSnapshotResp, CowfsSubvolReq,
+    CowfsSubvolResp, RepartGrowReq, RepartGrowResp, RepartListResp,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
-/// Prefix carried in `Metadata::rdev` for `/dev/vdN` volume devices registered in `DevTmpFs`.
+/// Linux virtual block (`vblk`) major device number (`254`, distinct from `DM_MAJOR = 253`).
+pub const VBLK_MAJOR: u32 = 254;
+/// Maximum GPT partition number per disk (`1..=128`).
+pub const VBLK_PART_MAX: u32 = 128;
+/// Minor stride per disk (`disk_idx * 129` = whole disk `vdN`, `+ M` = partition `vdNpM`).
+pub const VBLK_PART_STRIDE: u32 = VBLK_PART_MAX + 1;
+
+/// Prefix carried in `Metadata::rdev` for `/dev/vdN` and `/dev/vdNpM` volume devices registered in `DevTmpFs`.
 pub const VBLK_RDEV_PREFIX: &str = "vblk:";
 
 /// Maximum JSON ioctl payload accepted by `/dev/vdN` (`10 MiB`, contract §2.16 bounded payloads;
@@ -32,14 +39,71 @@ pub const VBLK_RDEV_PREFIX: &str = "vblk:";
 /// keyring on `COWFS_IOC_OCI_PULL`).
 pub const VBLK_IOCTL_PAYLOAD_MAX: usize = 10 * 1024 * 1024;
 
-/// Format the `rdev` tag for a `/dev/vdN` node (`"vblk:vd0"`).
+/// Format the `rdev` tag for a `/dev/vdN` or `/dev/vdNpM` node (`"vblk:vd0"`, `"vblk:vd0p1"`).
 pub fn vblk_rdev(name: &str) -> String {
     format!("{VBLK_RDEV_PREFIX}{name}")
 }
 
+fn parse_decimal_no_leading_zeros(s: &str, allow_zero: bool) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    let val = s.parse::<u32>().ok()?;
+    if !allow_zero && val == 0 {
+        return None;
+    }
+    Some(val)
+}
+
+/// Parse a virtual block device name into `(disk_index, Option<partition_number>)`.
+///
+/// Accepts whole disks (`"vd0"`, `"vd1"`, ...) and 1-based GPT partitions (`"vd0p1"`..=`"vd0p128"`).
+pub fn parse_vblk_name(name: &str) -> Option<(u32, Option<u32>)> {
+    let rest = name.strip_prefix("vd")?;
+    if let Some((disk_str, part_str)) = rest.split_once('p') {
+        let disk = parse_decimal_no_leading_zeros(disk_str, true)?;
+        let part = parse_decimal_no_leading_zeros(part_str, false)?;
+        if part > VBLK_PART_MAX {
+            return None;
+        }
+        Some((disk, Some(part)))
+    } else {
+        let disk = parse_decimal_no_leading_zeros(rest, true)?;
+        Some((disk, None))
+    }
+}
+
+/// Returns `true` if `name` is a whole virtual block disk (`vd0`, `vd1`, ...).
+pub fn is_whole_disk_name(name: &str) -> bool {
+    matches!(parse_vblk_name(name), Some((_, None)))
+}
+
+/// Returns `true` if `name` is a partition slice (`vd0p1`..`vd0p128`).
+pub fn is_partition_name(name: &str) -> bool {
+    matches!(parse_vblk_name(name), Some((_, Some(_))))
+}
+
+/// Return the parent whole-disk name (`"vd0"`) for a partition name (`"vd0p1"`).
+pub fn parent_disk_name(name: &str) -> Option<String> {
+    let (disk, part) = parse_vblk_name(name)?;
+    part.map(|_| format!("vd{disk}"))
+}
+
+/// Compute checked `(major, minor)` for `/dev/vdN` or `/dev/vdNpM` using `VBLK_MAJOR = 254` and
+/// 129-entry stride (`disk * 129 + part.unwrap_or(0)`).
+pub fn vblk_major_minor(name: &str) -> Option<(u32, u32)> {
+    let (disk, part) = parse_vblk_name(name)?;
+    let minor = disk
+        .checked_mul(VBLK_PART_STRIDE)?
+        .checked_add(part.unwrap_or(0))?;
+    Some((VBLK_MAJOR, minor))
+}
+
 fn valid_slot(name: &str) -> bool {
-    name.strip_prefix("vd")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    parse_vblk_name(name).is_some()
 }
 
 /// Preserve the registered instance suffix when forwarding a resolved device to a mounter.
@@ -81,6 +145,11 @@ pub const fn is_cowfs_or_blk_ioctl(request: u32) -> bool {
             | cowfs_ioctl::COWFS_IOC_OCI_EXPORT
             | cowfs_ioctl::COWFS_IOC_REPART_LIST
             | cowfs_ioctl::COWFS_IOC_REPART_GROW
+            | cowfs_ioctl::BLK_GET_GEOMETRY
+            | cowfs_ioctl::BLK_GET_PARTITIONS
+            | cowfs_ioctl::BLK_APPLY_GPT
+            | cowfs_ioctl::BLKRRPART
+            | cowfs_ioctl::BLK_PROBE
     )
 }
 
@@ -107,11 +176,15 @@ pub fn is_non_block_tree_source(source: &str) -> bool {
     true
 }
 
-/// Validate `mount -t cowfs` options (`subvol=<name>`, `ro`, `excl`, `refresh`,
+/// Validate `mount -t cowfs` options (`subvol=<name>`, `subvolid=<id>`, `ro`, `excl`, `refresh`,
 /// `public_unencrypted`, contract §5).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CowfsMountOptions {
     pub subvol: String,
+    /// `true` if `subvol=<name>` was explicitly passed by the caller (overrides persisted default).
+    pub subvol_explicit: bool,
+    /// Optional numeric subvolume ID (`subvolid=5` for administrative top-level, or `>= 256`).
+    pub subvolid: Option<u64>,
     pub ro: bool,
     pub excl: bool,
     pub refresh: bool,
@@ -128,6 +201,8 @@ impl CowfsMountOptions {
     pub fn parse(data: Option<&str>) -> Result<Self> {
         let mut opts = Self {
             subvol: "@".to_string(),
+            subvol_explicit: false,
+            subvolid: None,
             ro: false,
             excl: false,
             ..Self::default()
@@ -150,10 +225,19 @@ impl CowfsMountOptions {
                     };
                     match key {
                         "subvol" => {
-                            if val.is_empty() || val.contains(['/', '\0']) {
+                            let clean = val.trim_start_matches('/');
+                            if clean.is_empty() || clean.contains(['/', '\0']) {
                                 return Err(Errno::EINVAL);
                             }
-                            opts.subvol = val.to_string();
+                            opts.subvol = clean.to_string();
+                            opts.subvol_explicit = true;
+                        }
+                        "subvolid" => {
+                            let id = val.parse::<u64>().map_err(|_| Errno::EINVAL)?;
+                            if id != 5 && id < 256 {
+                                return Err(Errno::EINVAL);
+                            }
+                            opts.subvolid = Some(id);
                         }
                         "tenant" => {
                             if !abi::cluster_state::valid_tenant_name(val) {
@@ -247,8 +331,60 @@ pub enum IoctlStream<'a> {
     Oci(Rc<dyn OciTransport>),
 }
 
+/// Authoritative partition slice identity exported by a child `/dev/vdNpM` [`VolumeDevice`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionMeta {
+    pub parent_name: String,
+    pub number: u32,
+    pub start_lba: u64,
+    pub last_lba: u64,
+    pub unique_guid: String,
+    pub type_guid: String,
+    pub attributes: u64,
+    pub name: String,
+    pub gpt_generation: u64,
+}
+
+/// Snapshot of `/dev/disk/by-{uuid,partuuid,label,partlabel}` symlinks synchronized into `DevTmpFs`.
+///
+/// Entries with `None` indicate an ambiguous duplicate across attached block devices and are
+/// intentionally omitted from `/dev/disk/by-*`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskSymlinks {
+    pub by_uuid: BTreeMap<String, Option<String>>,
+    pub by_partuuid: BTreeMap<String, Option<String>>,
+    pub by_label: BTreeMap<String, Option<String>>,
+    pub by_partlabel: BTreeMap<String, Option<String>>,
+}
+
+impl DiskSymlinks {
+    pub fn record(map: &mut BTreeMap<String, Option<String>>, key: &str, target_dev: &str) {
+        if key.is_empty() || key.contains(['/', '\0']) || key == "." || key == ".." {
+            return;
+        }
+        match map.get_mut(key) {
+            None => {
+                map.insert(key.to_string(), Some(target_dev.to_string()));
+            }
+            Some(existing) => {
+                if existing.as_deref() != Some(target_dev) {
+                    *existing = None;
+                }
+            }
+        }
+    }
+}
+
+/// Dynamic `/dev/vdN`, `/dev/vdNpM`, and `/dev/disk/by-*` node manager backed by `DevTmpFs`.
+pub trait VblkNodeSync {
+    fn ensure_vblk_node(&self, name: &str, rdev: &str, mode: u16) -> Result<()>;
+    fn remove_vblk_node(&self, name: &str) -> Result<()>;
+    fn sync_disk_symlinks(&self, links: &DiskSymlinks) -> Result<()>;
+}
+
 /// Portable backend trait implemented by managed `os-cowfs` volume devices attached at `/dev/vdN`
-/// or attached to a mounted `FsType::Cowfs` [`crate::MountBacking`].
+/// (and GPT partition slices at `/dev/vdNpM`) or attached to a mounted `FsType::Cowfs`
+/// [`crate::MountBacking`].
 pub trait VolumeDevice {
     fn volume_id(&self) -> &str;
     fn remote_source(&self) -> Option<String> {
@@ -262,6 +398,18 @@ pub trait VolumeDevice {
     }
     fn is_raw_block(&self) -> bool {
         false
+    }
+    /// Logical sector size in bytes (`512` for raw partitionable block disks, `4096` for managed volumes).
+    fn logical_block_size(&self) -> u32 {
+        if self.is_raw_block() { 512 } else { 4096 }
+    }
+    /// Physical sector size in bytes (`4096` default).
+    fn physical_block_size(&self) -> u32 {
+        4096
+    }
+    /// Non-`None` iff this device is a GPT child partition slice (`/dev/vdNpM`).
+    fn partition_meta(&self) -> Option<PartitionMeta> {
+        None
     }
     /// Synchronous live block capacity in bytes when known. Defaults to probing `blk_info`
     /// via `now_or_never` for raw block devices so `/dev/vdN` metadata reports live capacity.
@@ -359,6 +507,71 @@ pub trait VolumeDevice {
     }
     fn cowfs_repart_grow<'a>(&'a self, _req: &'a RepartGrowReq) -> BoxFuture<'a, RepartGrowResp> {
         Box::pin(async { Err(Errno::ENOTTY) })
+    }
+    fn blk_geometry<'a>(&'a self, dev_name: &'a str) -> BoxFuture<'a, BlkGeometryResp> {
+        let pm = self.partition_meta();
+        let size_bytes = self.size_bytes().unwrap_or(0);
+        let logical_block_size = self.logical_block_size();
+        let physical_block_size = self.physical_block_size();
+        let is_raw_block = self.is_raw_block();
+        let read_only = self.is_read_only();
+        let device = format!("/dev/{dev_name}");
+        Box::pin(async move {
+            Ok(BlkGeometryResp {
+                device,
+                size_bytes,
+                logical_block_size,
+                physical_block_size,
+                is_raw_block,
+                read_only,
+                is_partition: pm.is_some(),
+                parent_device: pm.as_ref().map(|p| format!("/dev/{}", p.parent_name)),
+                partition_number: pm.as_ref().map(|p| p.number),
+                start_lba: pm.as_ref().map(|p| p.start_lba),
+                last_lba: pm.as_ref().map(|p| p.last_lba),
+                part_uuid: pm.as_ref().map(|p| p.unique_guid.clone()),
+                part_type_guid: pm.as_ref().map(|p| p.type_guid.clone()),
+                part_label: pm
+                    .as_ref()
+                    .filter(|p| !p.name.is_empty())
+                    .map(|p| p.name.clone()),
+            })
+        })
+    }
+    fn blk_get_partitions<'a>(&'a self, _dev_name: &'a str) -> BoxFuture<'a, BlkPartitionsResp> {
+        Box::pin(async { Err(Errno::ENOTTY) })
+    }
+    fn blk_apply_gpt<'a>(
+        &'a self,
+        _dev_name: &'a str,
+        _req: &'a BlkApplyGptReq,
+    ) -> BoxFuture<'a, BlkPartitionsResp> {
+        Box::pin(async { Err(Errno::ENOTTY) })
+    }
+    fn blk_reread_partitions<'a>(&'a self, _dev_name: &'a str) -> BoxFuture<'a, BlkPartitionsResp> {
+        Box::pin(async { Err(Errno::ENOTTY) })
+    }
+    fn blk_probe<'a>(&'a self, dev_name: &'a str) -> BoxFuture<'a, BlkProbeResp> {
+        let pm = self.partition_meta();
+        let is_raw = self.is_raw_block();
+        let vol = self.volume_id().to_string();
+        let device = format!("/dev/{dev_name}");
+        Box::pin(async move {
+            Ok(BlkProbeResp {
+                device,
+                fstype: (!is_raw).then(|| "cowfs".to_string()),
+                uuid: (!is_raw).then_some(vol),
+                label: None,
+                partuuid: pm.as_ref().map(|p| p.unique_guid.clone()),
+                partlabel: pm
+                    .as_ref()
+                    .filter(|p| !p.name.is_empty())
+                    .map(|p| p.name.clone()),
+                parttype: pm.as_ref().map(|p| p.type_guid.clone()),
+                luks_uuid: None,
+                role: None,
+            })
+        })
     }
 }
 
@@ -616,35 +829,46 @@ impl<D: DeviceBackend> DeviceBackend for VblkDeviceBackend<D> {
 }
 
 /// RAII generation-pinned lease guard held by stacking consumers (such as `dm-crypt` or mounts)
-/// on a `/dev/vdN` virtual block device so `VblkRegistry::detach` refuses with `EBUSY` until the
-/// consumer tears down.
+/// on a `/dev/vdN` or `/dev/vdNpM` virtual block device so `VblkRegistry::detach` and
+/// destructive `BLK_APPLY_GPT` changes refuse with `EBUSY` until the consumer tears down.
 pub struct VblkLeaseGuard {
     registry: Rc<VblkRegistry>,
     slot: String,
+    parent_slot: Option<String>,
     instance_id: u64,
 }
 
 impl Drop for VblkLeaseGuard {
     fn drop(&mut self) {
-        if let Ok(mut slots) = self.registry.devices.try_borrow_mut()
-            && let Some(slot) = slots.get_mut(&self.slot)
-            && slot.instance_id == self.instance_id
-        {
-            slot.active_leases = slot.active_leases.saturating_sub(1);
+        if let Ok(mut slots) = self.registry.devices.try_borrow_mut() {
+            if let Some(slot) = slots.get_mut(&self.slot)
+                && slot.instance_id == self.instance_id
+            {
+                slot.active_leases = slot.active_leases.saturating_sub(1);
+            }
+            if let Some(parent_name) = &self.parent_slot
+                && let Some(parent) = slots.get_mut(parent_name)
+            {
+                parent.child_leases = parent.child_leases.saturating_sub(1);
+            }
         }
     }
 }
 
-/// Registry mapping `/dev/vdN` device names to managed [`VolumeDevice`] instances.
+/// Registry mapping `/dev/vdN` and `/dev/vdNpM` device names to managed [`VolumeDevice`] instances.
 #[derive(Default)]
 struct Slot {
     instance_id: u64,
     active_leases: usize,
+    child_leases: usize,
+    ever_attached: bool,
     device: Option<Rc<dyn VolumeDevice>>,
 }
 #[derive(Default)]
 pub struct VblkRegistry {
     devices: RefCell<BTreeMap<String, Slot>>,
+    node_sync: RefCell<Option<Weak<dyn VblkNodeSync>>>,
+    probe_cache: RefCell<BTreeMap<String, BlkProbeResp>>,
 }
 
 impl VblkRegistry {
@@ -652,7 +876,17 @@ impl VblkRegistry {
         Self::default()
     }
 
-    /// Attach a volume device under the next free name (`vd0`, `vd1`, ...).
+    /// Attach a weak [`VblkNodeSync`] (`DevTmpFs`) handle so dynamic partition rescans
+    /// automatically publish/remove `/dev/vdNpM` and `/dev/disk/by-*` symlinks.
+    pub fn attach_devfs(&self, mgr: Rc<dyn VblkNodeSync>) {
+        *self.node_sync.borrow_mut() = Some(Rc::downgrade(&mgr));
+    }
+
+    fn upgrade_node_sync(&self) -> Option<Rc<dyn VblkNodeSync>> {
+        self.node_sync.borrow().as_ref().and_then(Weak::upgrade)
+    }
+
+    /// Attach a volume device under the next free whole-disk name (`vd0`, `vd1`, ...).
     pub fn attach(&self, device: Rc<dyn VolumeDevice>) -> String {
         let name = (0u64..)
             .map(|i| format!("vd{i}"))
@@ -672,6 +906,7 @@ impl VblkRegistry {
             return Err(Errno::EEXIST);
         }
         slot.instance_id = slot.instance_id.checked_add(1).ok_or(Errno::ENOSPC)?;
+        slot.ever_attached = true;
         slot.device = Some(device);
         Ok(())
     }
@@ -690,8 +925,39 @@ impl VblkRegistry {
         self.attach_named(name, device)
     }
 
-    /// Acquire a generation-pinned lease on a registered `/dev/vdN` device for stacking consumers
-    /// (e.g., `dm-crypt`), refusing `VblkRegistry::detach` with `EBUSY` until the guard drops.
+    /// Return the current direct active lease count for `name` (`vdN` or `vdNpM`).
+    pub fn active_leases(&self, name: &str) -> usize {
+        self.devices
+            .borrow()
+            .get(name)
+            .map(|s| s.active_leases)
+            .unwrap_or(0)
+    }
+
+    /// Return all 1-based partition numbers under whole disk `disk_name` that currently hold an
+    /// active consumer lease (`mount`, `dm-crypt`, or `mkfs`).
+    pub fn active_lease_partitions(&self, disk_name: &str) -> Vec<u32> {
+        let Some((disk_idx, None)) = parse_vblk_name(disk_name) else {
+            return Vec::new();
+        };
+        self.devices
+            .borrow()
+            .iter()
+            .filter_map(|(name, slot)| {
+                if slot.active_leases == 0 {
+                    return None;
+                }
+                let (d, Some(p)) = parse_vblk_name(name)? else {
+                    return None;
+                };
+                (d == disk_idx).then_some(p)
+            })
+            .collect()
+    }
+
+    /// Acquire a generation-pinned lease on a registered `/dev/vdN` or `/dev/vdNpM` device for
+    /// stacking consumers (e.g., `dm-crypt` or mounts), refusing `VblkRegistry::detach` and
+    /// conflicting `BLK_APPLY_GPT` updates with `EBUSY` until the guard drops.
     pub fn acquire_lease(
         self: &Rc<Self>,
         rdev: &str,
@@ -702,37 +968,279 @@ impl VblkRegistry {
         if want_writable && dev.is_read_only() {
             return Err(Errno::EROFS);
         }
+        let parent_slot = parent_disk_name(name);
         let mut slots = self.devices.borrow_mut();
-        let slot = slots.get_mut(name).ok_or(Errno::ENODEV)?;
-        if slot.device.is_none() {
-            return Err(Errno::ENODEV);
+        let instance_id = {
+            let slot = slots.get_mut(name).ok_or(Errno::ENODEV)?;
+            if slot.device.is_none() {
+                return Err(Errno::ENODEV);
+            }
+            slot.active_leases = slot.active_leases.saturating_add(1);
+            slot.instance_id
+        };
+        if let Some(ref p_name) = parent_slot
+            && let Some(parent) = slots.get_mut(p_name)
+        {
+            parent.child_leases = parent.child_leases.saturating_add(1);
         }
-        let instance_id = slot.instance_id;
-        slot.active_leases = slot.active_leases.saturating_add(1);
         Ok(VblkLeaseGuard {
             registry: Rc::clone(self),
             slot: name.to_owned(),
+            parent_slot,
             instance_id,
         })
     }
 
+    /// Number of active direct leases strictly on `name` (excluding child partition leases).
+    pub fn direct_leases(&self, name: &str) -> usize {
+        self.devices
+            .borrow()
+            .get(name)
+            .map_or(0, |s| s.active_leases)
+    }
+
     pub fn detach(&self, name: &str) -> Result<()> {
-        let mut slots = self.devices.borrow_mut();
-        let slot = slots.get_mut(name).ok_or(Errno::ENODEV)?;
-        if slot.device.is_none() {
-            return Err(Errno::ENODEV);
+        let mut child_names: Vec<String> = Vec::new();
+        {
+            let mut slots = self.devices.borrow_mut();
+            let slot = slots.get(name).ok_or(Errno::ENODEV)?;
+            if slot.device.is_none() {
+                return Err(Errno::ENODEV);
+            }
+            if slot.active_leases > 0 || slot.child_leases > 0 {
+                return Err(Errno::EBUSY);
+            }
+            if let Some((disk_idx, None)) = parse_vblk_name(name) {
+                for (cname, cslot) in slots.iter() {
+                    if let Some((d, Some(_))) = parse_vblk_name(cname)
+                        && d == disk_idx
+                        && cslot.device.is_some()
+                    {
+                        if cslot.active_leases > 0 {
+                            return Err(Errno::EBUSY);
+                        }
+                        child_names.push(cname.clone());
+                    }
+                }
+            }
+            if let Some(slot) = slots.get_mut(name) {
+                slot.device = None;
+            }
+            for cname in &child_names {
+                if let Some(cslot) = slots.get_mut(cname) {
+                    cslot.device = None;
+                }
+            }
         }
-        if slot.active_leases > 0 {
-            return Err(Errno::EBUSY);
+        {
+            let mut cache = self.probe_cache.borrow_mut();
+            cache.remove(name);
+            for cname in &child_names {
+                cache.remove(cname);
+            }
         }
-        slot.device = None;
+        if let Some(sync) = self.upgrade_node_sync() {
+            for cname in &child_names {
+                let _ = sync.remove_vblk_node(cname);
+            }
+            let _ = sync.remove_vblk_node(name);
+            let _ = sync.sync_disk_symlinks(&self.build_disk_symlinks());
+        }
         Ok(())
     }
+
+    /// Atomically synchronize child partition devices (`/dev/vdNpM`) for whole raw disk `disk_name`.
+    ///
+    /// - Rejects non-raw or non-whole-disk targets (`EINVAL`).
+    /// - Refuses removing or altering any partition that currently holds an active consumer lease
+    ///   (`EBUSY`).
+    /// - Bumps `instance_id` for newly created or altered partitions so stale open descriptors
+    ///   fail closed with `ESTALE`, and updates `/dev/vdNpM` and `/dev/disk/by-*` symlinks.
+    pub fn sync_partitions(
+        &self,
+        disk_name: &str,
+        partitions: Vec<(u32, Rc<dyn VolumeDevice>)>,
+        probes: Vec<(String, BlkProbeResp)>,
+    ) -> Result<()> {
+        let Some((disk_idx, None)) = parse_vblk_name(disk_name) else {
+            return Err(Errno::EINVAL);
+        };
+        let parent_dev = self.get(disk_name).ok_or(Errno::ENODEV)?;
+        if !parent_dev.is_raw_block() {
+            return Err(Errno::EINVAL);
+        }
+
+        let mut incoming: BTreeMap<String, Rc<dyn VolumeDevice>> = BTreeMap::new();
+        for (part_num, dev) in partitions {
+            if part_num == 0 || part_num > VBLK_PART_MAX {
+                return Err(Errno::EINVAL);
+            }
+            let pname = format!("{disk_name}p{part_num}");
+            if incoming.insert(pname, dev).is_some() {
+                return Err(Errno::EINVAL);
+            }
+        }
+
+        let mut to_remove: Vec<String> = Vec::new();
+        let mut to_ensure: Vec<(String, String, u16)> = Vec::new();
+
+        {
+            let mut slots = self.devices.borrow_mut();
+
+            // Pre-check: never remove or alter a partition with active consumer leases.
+            let existing_children: Vec<String> = slots
+                .iter()
+                .filter_map(|(name, slot)| {
+                    if slot.device.is_none() {
+                        return None;
+                    }
+                    let (d, Some(_)) = parse_vblk_name(name)? else {
+                        return None;
+                    };
+                    (d == disk_idx).then(|| name.clone())
+                })
+                .collect();
+
+            for cname in &existing_children {
+                let slot = &slots[cname];
+                if slot.active_leases > 0 {
+                    match incoming.get(cname) {
+                        None => return Err(Errno::EBUSY),
+                        Some(new_dev) => {
+                            let old_meta = slot.device.as_ref().and_then(|d| d.partition_meta());
+                            let new_meta = new_dev.partition_meta();
+                            let same_bounds = match (old_meta, new_meta) {
+                                (Some(a), Some(b)) => {
+                                    a.start_lba == b.start_lba
+                                        && a.last_lba == b.last_lba
+                                        && a.unique_guid == b.unique_guid
+                                        && a.type_guid == b.type_guid
+                                        && a.attributes == b.attributes
+                                        && a.name == b.name
+                                }
+                                _ => false,
+                            };
+                            if !same_bounds {
+                                return Err(Errno::EBUSY);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Detach removed partitions.
+            for cname in existing_children {
+                if !incoming.contains_key(&cname) {
+                    if let Some(slot) = slots.get_mut(&cname) {
+                        slot.device = None;
+                    }
+                    to_remove.push(cname);
+                }
+            }
+
+            // Attach or update incoming partitions.
+            for (pname, dev) in incoming {
+                let mode = if dev.is_read_only() { 0o440 } else { 0o660 };
+                let slot = slots.entry(pname.clone()).or_default();
+                let keep_instance = slot.device.as_ref().is_some_and(|old| {
+                    match (old.partition_meta(), dev.partition_meta()) {
+                        (Some(a), Some(b)) => {
+                            a.start_lba == b.start_lba
+                                && a.last_lba == b.last_lba
+                                && a.unique_guid == b.unique_guid
+                                && a.type_guid == b.type_guid
+                                && a.attributes == b.attributes
+                                && a.name == b.name
+                                && old.is_read_only() == dev.is_read_only()
+                        }
+                        _ => false,
+                    }
+                });
+                if !keep_instance {
+                    slot.instance_id = slot.instance_id.checked_add(1).ok_or(Errno::ENOSPC)?;
+                }
+                slot.ever_attached = true;
+                slot.device = Some(dev);
+                let mut tag = vblk_rdev(&pname);
+                if slot.instance_id > 1 {
+                    tag.push_str(&format!("@{}", slot.instance_id));
+                }
+                to_ensure.push((pname, tag, mode));
+            }
+        }
+
+        {
+            let mut cache = self.probe_cache.borrow_mut();
+            for name in &to_remove {
+                cache.remove(name);
+            }
+            for (name, probe) in probes {
+                cache.insert(name, probe);
+            }
+        }
+
+        if let Some(sync) = self.upgrade_node_sync() {
+            for name in to_remove {
+                let _ = sync.remove_vblk_node(&name);
+            }
+            for (name, rdev, mode) in to_ensure {
+                sync.ensure_vblk_node(&name, &rdev, mode)?;
+            }
+            let links = self.build_disk_symlinks();
+            sync.sync_disk_symlinks(&links)?;
+        }
+        Ok(())
+    }
+
+    /// Update cached probe metadata for `dev_name` and refresh `/dev/disk/by-*` symlinks.
+    pub fn record_probe(&self, dev_name: &str, probe: BlkProbeResp) {
+        self.probe_cache
+            .borrow_mut()
+            .insert(dev_name.to_string(), probe);
+        if let Some(sync) = self.upgrade_node_sync() {
+            let _ = sync.sync_disk_symlinks(&self.build_disk_symlinks());
+        }
+    }
+
+    /// Compute the global `/dev/disk/by-{uuid,partuuid,label,partlabel}` symlink table across all
+    /// attached block devices (omitting ambiguous duplicate keys).
+    pub fn build_disk_symlinks(&self) -> DiskSymlinks {
+        let mut links = DiskSymlinks::default();
+        let devices = self.list_devices();
+        let cache = self.probe_cache.borrow();
+        for (name, dev) in devices {
+            if let Some(pm) = dev.partition_meta() {
+                DiskSymlinks::record(&mut links.by_partuuid, &pm.unique_guid, &name);
+                if !pm.name.is_empty() {
+                    DiskSymlinks::record(&mut links.by_partlabel, &pm.name, &name);
+                }
+            }
+            if let Some(probe) = cache.get(&name) {
+                if let Some(ref uuid) = probe.uuid {
+                    DiskSymlinks::record(&mut links.by_uuid, uuid, &name);
+                }
+                if let Some(ref luks_uuid) = probe.luks_uuid {
+                    DiskSymlinks::record(&mut links.by_uuid, luks_uuid, &name);
+                }
+                if let Some(ref label) = probe.label {
+                    DiskSymlinks::record(&mut links.by_label, label, &name);
+                }
+                if let Some(ref partuuid) = probe.partuuid {
+                    DiskSymlinks::record(&mut links.by_partuuid, partuuid, &name);
+                }
+                if let Some(ref partlabel) = probe.partlabel {
+                    DiskSymlinks::record(&mut links.by_partlabel, partlabel, &name);
+                }
+            }
+        }
+        links
+    }
+
     pub fn get(&self, name: &str) -> Option<Rc<dyn VolumeDevice>> {
         self.devices.borrow().get(name)?.device.clone()
     }
 
-    /// Snapshot all currently attached virtual block devices (`vd0`, `vd1`, ...) for `/sys/block`.
+    /// Snapshot all currently attached virtual block devices (`vd0`, `vd0p1`, `vd1`, ...) for `/sys/block`.
     pub fn list_devices(&self) -> Vec<(String, Rc<dyn VolumeDevice>)> {
         self.devices
             .borrow()
@@ -741,12 +1249,55 @@ impl VblkRegistry {
             .collect()
     }
 
+    /// Snapshot currently attached whole-disk devices (`vd0`, `vd1`, ...).
+    pub fn list_whole_disks(&self) -> Vec<(String, Rc<dyn VolumeDevice>)> {
+        self.devices
+            .borrow()
+            .iter()
+            .filter_map(|(name, slot)| {
+                if !is_whole_disk_name(name) {
+                    return None;
+                }
+                slot.device.as_ref().map(|d| (name.clone(), Rc::clone(d)))
+            })
+            .collect()
+    }
+
+    /// Snapshot currently attached partition devices (`vdNpM`) belonging to `disk_name`.
+    pub fn list_partitions_for(&self, disk_name: &str) -> Vec<(String, u32, Rc<dyn VolumeDevice>)> {
+        let Some((disk_idx, None)) = parse_vblk_name(disk_name) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, u32, Rc<dyn VolumeDevice>)> = self
+            .devices
+            .borrow()
+            .iter()
+            .filter_map(|(name, slot)| {
+                let (d, Some(part)) = parse_vblk_name(name)? else {
+                    return None;
+                };
+                if d != disk_idx {
+                    return None;
+                }
+                slot.device
+                    .as_ref()
+                    .map(|dev| (name.clone(), part, Rc::clone(dev)))
+            })
+            .collect();
+        out.sort_by_key(|(_, part, _)| *part);
+        out
+    }
+
     pub fn registered_rdev(&self, name: &str) -> Result<String> {
         let slots = self.devices.borrow();
-        let slot = slots
-            .get(name)
-            .filter(|s| s.device.is_some())
-            .ok_or(Errno::ENODEV)?;
+        let slot = slots.get(name).ok_or(Errno::ENODEV)?;
+        if slot.device.is_none() {
+            return Err(if is_partition_name(name) && slot.ever_attached {
+                Errno::ESTALE
+            } else {
+                Errno::ENODEV
+            });
+        }
         // The original rdev spelling identifies the first instance of a slot.
         let mut tag = vblk_rdev(name);
         if slot.instance_id > 1 {
@@ -757,8 +1308,13 @@ impl VblkRegistry {
 
     pub fn device_for_rdev(&self, tag: &str) -> Result<Rc<dyn VolumeDevice>> {
         let name = parse_vblk_rdev(tag).ok_or(Errno::ENOTTY)?;
-        if self.registered_rdev(name)? != tag {
-            return Err(Errno::ENODEV);
+        let current = self.registered_rdev(name)?;
+        if current != tag {
+            return Err(if is_partition_name(name) {
+                Errno::ESTALE
+            } else {
+                Errno::ENODEV
+            });
         }
         self.get(name).ok_or(Errno::ENODEV)
     }
@@ -827,6 +1383,7 @@ impl VblkRegistry {
             vfs_ctx.map(|(v, p)| IoctlStream::KernelFds(v, p)),
             cred,
             fd_readable,
+            true,
             mount_rdonly,
             request,
             payload,
@@ -841,6 +1398,7 @@ impl VblkRegistry {
         stream: Option<IoctlStream<'_>>,
         cred: &Cred,
         fd_readable: bool,
+        fd_writable: bool,
         mount_rdonly: bool,
         request: u32,
         payload: &[u8],
@@ -901,12 +1459,17 @@ impl VblkRegistry {
                 let req: CowfsSubvolReq =
                     serde_json::from_slice(payload).map_err(|_| Errno::EINVAL)?;
                 match &req {
-                    CowfsSubvolReq::List {} => {
+                    CowfsSubvolReq::List {}
+                    | CowfsSubvolReq::GetDefault {}
+                    | CowfsSubvolReq::Show { .. } => {
                         if !fd_readable && cred.identity.id != 0 {
                             return Err(Errno::EBADF);
                         }
                     }
-                    CowfsSubvolReq::Create { .. } | CowfsSubvolReq::Delete { .. } => {
+                    CowfsSubvolReq::Create { .. }
+                    | CowfsSubvolReq::Delete { .. }
+                    | CowfsSubvolReq::Snapshot { .. }
+                    | CowfsSubvolReq::SetDefault { .. } => {
                         if cred.identity.id != 0 {
                             return Err(Errno::EPERM);
                         }
@@ -1131,6 +1694,63 @@ impl VblkRegistry {
                 let resp = dev.cowfs_repart_grow(&req).await?;
                 serde_json::to_vec(&resp).map_err(|_| Errno::EIO)
             }
+            cowfs_ioctl::BLK_GET_GEOMETRY => {
+                let name = dev_name.ok_or(Errno::ENOTTY)?;
+                if !fd_readable && cred.identity.id != 0 {
+                    return Err(Errno::EBADF);
+                }
+                let resp = dev.blk_geometry(name).await?;
+                serde_json::to_vec(&resp).map_err(|_| Errno::EIO)
+            }
+            cowfs_ioctl::BLK_GET_PARTITIONS => {
+                let name = dev_name.ok_or(Errno::ENOTTY)?;
+                if !dev.is_raw_block() || is_partition_name(name) {
+                    return Err(Errno::ENOTTY);
+                }
+                if !fd_readable && cred.identity.id != 0 {
+                    return Err(Errno::EBADF);
+                }
+                let resp = dev.blk_get_partitions(name).await?;
+                serde_json::to_vec(&resp).map_err(|_| Errno::EIO)
+            }
+            cowfs_ioctl::BLK_APPLY_GPT => {
+                let name = dev_name.ok_or(Errno::ENOTTY)?;
+                if !dev.is_raw_block() || is_partition_name(name) {
+                    return Err(Errno::ENOTTY);
+                }
+                if cred.identity.id != 0 {
+                    return Err(Errno::EPERM);
+                }
+                if !fd_writable {
+                    return Err(Errno::EBADF);
+                }
+                if effective_rdonly {
+                    return Err(Errno::EROFS);
+                }
+                let req: BlkApplyGptReq =
+                    serde_json::from_slice(payload).map_err(|_| Errno::EINVAL)?;
+                let resp = dev.blk_apply_gpt(name, &req).await?;
+                serde_json::to_vec(&resp).map_err(|_| Errno::EIO)
+            }
+            cowfs_ioctl::BLKRRPART => {
+                let name = dev_name.ok_or(Errno::ENOTTY)?;
+                if !dev.is_raw_block() || is_partition_name(name) {
+                    return Err(Errno::ENOTTY);
+                }
+                if cred.identity.id != 0 {
+                    return Err(Errno::EPERM);
+                }
+                let resp = dev.blk_reread_partitions(name).await?;
+                serde_json::to_vec(&resp).map_err(|_| Errno::EIO)
+            }
+            cowfs_ioctl::BLK_PROBE => {
+                let name = dev_name.ok_or(Errno::ENOTTY)?;
+                if !fd_readable && cred.identity.id != 0 {
+                    return Err(Errno::EBADF);
+                }
+                let resp = dev.blk_probe(name).await?;
+                serde_json::to_vec(&resp).map_err(|_| Errno::EIO)
+            }
             _ => Err(Errno::ENOTTY),
         }
     }
@@ -1204,6 +1824,7 @@ impl VblkRegistry {
             return Err(Errno::ENOTTY);
         }
         let fd_readable = file.access().reads();
+        let fd_writable = file.access().writes();
         let meta = file.metadata_as(&cred).await?;
         if meta.file_type == FileType::CharDevice {
             let Some(rdev) = meta.rdev.as_deref() else {
@@ -1219,6 +1840,7 @@ impl VblkRegistry {
                 Some(stream),
                 &cred,
                 fd_readable,
+                fd_writable,
                 false,
                 request,
                 payload,
@@ -1254,7 +1876,10 @@ impl VblkRegistry {
                 }
                 cowfs_ioctl::COWFS_IOC_SUBVOL => matches!(
                     serde_json::from_slice::<CowfsSubvolReq>(payload),
-                    Ok(CowfsSubvolReq::Create { .. } | CowfsSubvolReq::Delete { .. })
+                    Ok(CowfsSubvolReq::Create { .. }
+                        | CowfsSubvolReq::Delete { .. }
+                        | CowfsSubvolReq::Snapshot { .. }
+                        | CowfsSubvolReq::SetDefault { .. })
                 ),
                 cowfs_ioctl::COWFS_IOC_REPART_GROW => {
                     serde_json::from_slice::<RepartGrowReq>(payload).is_ok_and(|req| {
@@ -1279,6 +1904,7 @@ impl VblkRegistry {
                 Some(stream),
                 &cred,
                 fd_readable,
+                fd_writable,
                 pin.effective_rdonly(),
                 request,
                 payload,

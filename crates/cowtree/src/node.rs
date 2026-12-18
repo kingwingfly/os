@@ -20,6 +20,45 @@ pub const ROOT_FEATURE_ACCOUNTING: u64 = 1 << 0;
 /// `RootObject::features` flag indicating a raw LBA block-addressable volume (`RawVolumeMeta` +
 /// `KIND_EXTENT_DATA` under `RAW_BLOCK_INO`), incompatible with POSIX `CowFs::open`.
 pub const ROOT_FEATURE_RAW_BLOCK: u64 = 1 << 1;
+/// `RootObject::features` flag indicating trailing persistent btrfs-compatible subvolume catalog
+/// metadata (monotonic numeric subvolume IDs, parent IDs, creation generations, RO flags, snapshot
+/// lineage, and persisted `default_subvol_id`).
+pub const ROOT_FEATURE_SUBVOL_CATALOG: u64 = 1 << 2;
+
+/// Administrative top-level subvolume ID (matching Linux btrfs `BTRFS_FS_TREE_OBJECTID = 5`).
+pub const SUBVOL_TOP_LEVEL_ID: u64 = 5;
+/// First user/root subvolume numeric ID (`"@" = 256`, matching Linux btrfs).
+pub const SUBVOL_FIRST_ID: u64 = 256;
+/// Subvolume catalog flag bit 0: subvolume is read-only (`EROFS` on writes).
+pub const SUBVOL_FLAG_READ_ONLY: u64 = 1 << 0;
+
+/// Persistent metadata entry for one named subvolume inside [`SubvolCatalog`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubvolCatalogEntry {
+    pub id: u64,
+    pub parent_id: u64,
+    pub created_gen: u64,
+    pub flags: u64,
+    pub snapshot_of: Option<String>,
+}
+
+impl SubvolCatalogEntry {
+    pub const fn is_read_only(&self) -> bool {
+        (self.flags & SUBVOL_FLAG_READ_ONLY) != 0
+    }
+}
+
+/// Persistent versioned subvolume catalog stored in [`RootObject`] when
+/// [`ROOT_FEATURE_SUBVOL_CATALOG`] is enabled.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubvolCatalog {
+    /// Persisted default subvolume ID (`0` means `"@"` / `SUBVOL_FIRST_ID`).
+    pub default_subvol_id: u64,
+    /// Next monotonic subvolume ID to allocate (`>= SUBVOL_FIRST_ID`).
+    pub next_subvol_id: u64,
+    /// Per-subvolume metadata keyed by subvolume name (sorted deterministically).
+    pub entries: BTreeMap<String, SubvolCatalogEntry>,
+}
 
 pub const RAW_VOLUME_META_VERSION: u8 = 1;
 pub const RAW_VOLUME_MIN_BLOCK_SIZE: u32 = 512;
@@ -296,6 +335,7 @@ pub struct RootObject {
     pub parent_root: Option<Digest>,
     pub allocated_bytes: u64,
     pub inode_count: u64,
+    pub subvol_catalog: Option<SubvolCatalog>,
 }
 
 impl RootObject {
@@ -303,11 +343,15 @@ impl RootObject {
         let include_accounting = (self.features & ROOT_FEATURE_ACCOUNTING) != 0
             || self.allocated_bytes != 0
             || self.inode_count != 0;
-        let features = if include_accounting {
-            self.features | ROOT_FEATURE_ACCOUNTING
-        } else {
-            self.features
-        };
+        let include_catalog =
+            (self.features & ROOT_FEATURE_SUBVOL_CATALOG) != 0 || self.subvol_catalog.is_some();
+        let mut features = self.features;
+        if include_accounting {
+            features |= ROOT_FEATURE_ACCOUNTING;
+        }
+        if include_catalog {
+            features |= ROOT_FEATURE_SUBVOL_CATALOG;
+        }
         let mut buf = Vec::with_capacity(256);
         buf.extend_from_slice(&COWFS_ROOT_MAGIC);
         buf.extend_from_slice(&self.format_version.to_be_bytes());
@@ -338,6 +382,11 @@ impl RootObject {
             buf.extend_from_slice(&self.allocated_bytes.to_be_bytes());
             buf.extend_from_slice(&self.inode_count.to_be_bytes());
         }
+        if include_catalog {
+            let default_cat = SubvolCatalog::default();
+            let cat = self.subvol_catalog.as_ref().unwrap_or(&default_cat);
+            encode_subvol_catalog(&mut buf, cat)?;
+        }
         if buf.len() > NODE_MAX_BYTES {
             return Err(Errno::ENOSPC);
         }
@@ -363,7 +412,10 @@ impl RootObject {
             return Err(Errno::EPROTONOSUPPORT);
         }
         let features = read_u64(bytes, &mut cursor)?;
-        if features & !(ROOT_FEATURE_ACCOUNTING | ROOT_FEATURE_RAW_BLOCK) != 0 {
+        if features
+            & !(ROOT_FEATURE_ACCOUNTING | ROOT_FEATURE_RAW_BLOCK | ROOT_FEATURE_SUBVOL_CATALOG)
+            != 0
+        {
             return Err(Errno::EPROTONOSUPPORT);
         }
         let uuid_len = read_u16(bytes, &mut cursor)? as usize;
@@ -402,6 +454,11 @@ impl RootObject {
         } else {
             (0, 0)
         };
+        let subvol_catalog = if (features & ROOT_FEATURE_SUBVOL_CATALOG) != 0 {
+            Some(decode_subvol_catalog(bytes, &mut cursor, &subvols)?)
+        } else {
+            None
+        };
         if cursor != bytes.len() {
             return Err(Errno::EIO);
         }
@@ -415,8 +472,101 @@ impl RootObject {
             parent_root,
             allocated_bytes,
             inode_count,
+            subvol_catalog,
         })
     }
+}
+
+pub(crate) fn encode_subvol_catalog(buf: &mut Vec<u8>, cat: &SubvolCatalog) -> Result<()> {
+    buf.extend_from_slice(&cat.default_subvol_id.to_be_bytes());
+    buf.extend_from_slice(&cat.next_subvol_id.to_be_bytes());
+    let entry_count = u32::try_from(cat.entries.len()).map_err(|_| Errno::EINVAL)?;
+    buf.extend_from_slice(&entry_count.to_be_bytes());
+    for (name, entry) in &cat.entries {
+        let nb = name.as_bytes();
+        let nlen = u16::try_from(nb.len()).map_err(|_| Errno::EINVAL)?;
+        buf.extend_from_slice(&nlen.to_be_bytes());
+        buf.extend_from_slice(nb);
+        buf.extend_from_slice(&entry.id.to_be_bytes());
+        buf.extend_from_slice(&entry.parent_id.to_be_bytes());
+        buf.extend_from_slice(&entry.created_gen.to_be_bytes());
+        buf.extend_from_slice(&entry.flags.to_be_bytes());
+        match &entry.snapshot_of {
+            Some(src) => {
+                let sb = src.as_bytes();
+                let slen = u16::try_from(sb.len()).map_err(|_| Errno::EINVAL)?;
+                buf.push(1);
+                buf.extend_from_slice(&slen.to_be_bytes());
+                buf.extend_from_slice(sb);
+            }
+            None => buf.push(0),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_subvol_catalog(
+    bytes: &[u8],
+    cursor: &mut usize,
+    subvols: &BTreeMap<String, Digest>,
+) -> Result<SubvolCatalog> {
+    let default_subvol_id = read_u64(bytes, cursor)?;
+    let next_subvol_id = read_u64(bytes, cursor)?;
+    let entry_count = read_u32(bytes, cursor)? as usize;
+    let mut entries = BTreeMap::new();
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for _ in 0..entry_count {
+        let nlen = read_u16(bytes, cursor)? as usize;
+        let name = std::str::from_utf8(read_slice(bytes, cursor, nlen)?)
+            .map_err(|_| Errno::EIO)?
+            .to_string();
+        let id = read_u64(bytes, cursor)?;
+        let parent_id = read_u64(bytes, cursor)?;
+        let created_gen = read_u64(bytes, cursor)?;
+        let flags = read_u64(bytes, cursor)?;
+        if flags & !SUBVOL_FLAG_READ_ONLY != 0 {
+            return Err(Errno::EPROTONOSUPPORT);
+        }
+        let has_snap = read_u8(bytes, cursor)?;
+        let snapshot_of = match has_snap {
+            0 => None,
+            1 => {
+                let slen = read_u16(bytes, cursor)? as usize;
+                Some(
+                    std::str::from_utf8(read_slice(bytes, cursor, slen)?)
+                        .map_err(|_| Errno::EIO)?
+                        .to_string(),
+                )
+            }
+            _ => return Err(Errno::EIO),
+        };
+        if id < SUBVOL_FIRST_ID
+            || !seen_ids.insert(id)
+            || !subvols.contains_key(&name)
+            || entries
+                .insert(
+                    name,
+                    SubvolCatalogEntry {
+                        id,
+                        parent_id,
+                        created_gen,
+                        flags,
+                        snapshot_of,
+                    },
+                )
+                .is_some()
+        {
+            return Err(Errno::EIO);
+        }
+    }
+    if default_subvol_id != 0 && !seen_ids.contains(&default_subvol_id) {
+        return Err(Errno::EIO);
+    }
+    Ok(SubvolCatalog {
+        default_subvol_id,
+        next_subvol_id,
+        entries,
+    })
 }
 
 const EXTENT_TAG_INLINE: u8 = 0;
@@ -699,6 +849,7 @@ mod tests {
             parent_root: None,
             allocated_bytes: 0,
             inode_count: 0,
+            subvol_catalog: None,
         };
         let (digest, bytes) = root.encode().unwrap();
         assert_eq!(RootObject::decode_verified(&digest, &bytes).unwrap(), root);
@@ -762,5 +913,72 @@ mod tests {
         let mut bad = bytes.clone();
         bad[0] = RAW_VOLUME_META_VERSION + 1;
         assert_eq!(RawVolumeMeta::decode(&bad), Err(Errno::EPROTONOSUPPORT));
+    }
+
+    #[test]
+    fn root_object_subvol_catalog_roundtrip_and_validation() {
+        let mut subvols = BTreeMap::new();
+        subvols.insert("@".into(), CasDigest([0x11; 48]));
+        subvols.insert("@home".into(), CasDigest([0x22; 48]));
+        subvols.insert("@snap".into(), CasDigest([0x11; 48]));
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "@".into(),
+            SubvolCatalogEntry {
+                id: SUBVOL_FIRST_ID,
+                parent_id: SUBVOL_TOP_LEVEL_ID,
+                created_gen: 1,
+                flags: 0,
+                snapshot_of: None,
+            },
+        );
+        entries.insert(
+            "@home".into(),
+            SubvolCatalogEntry {
+                id: SUBVOL_FIRST_ID + 1,
+                parent_id: SUBVOL_TOP_LEVEL_ID,
+                created_gen: 2,
+                flags: 0,
+                snapshot_of: None,
+            },
+        );
+        entries.insert(
+            "@snap".into(),
+            SubvolCatalogEntry {
+                id: SUBVOL_FIRST_ID + 2,
+                parent_id: SUBVOL_TOP_LEVEL_ID,
+                created_gen: 3,
+                flags: SUBVOL_FLAG_READ_ONLY,
+                snapshot_of: Some("@".into()),
+            },
+        );
+        let root = RootObject {
+            format_version: COWFS_FORMAT_VERSION,
+            features: ROOT_FEATURE_ACCOUNTING | ROOT_FEATURE_SUBVOL_CATALOG,
+            volume_uuid: "vol-btrfs".into(),
+            subvols,
+            next_ino: 10,
+            generation: 3,
+            parent_root: None,
+            allocated_bytes: 4096,
+            inode_count: 3,
+            subvol_catalog: Some(SubvolCatalog {
+                default_subvol_id: SUBVOL_FIRST_ID,
+                next_subvol_id: SUBVOL_FIRST_ID + 3,
+                entries,
+            }),
+        };
+        let (digest, bytes) = root.encode().unwrap();
+        let decoded = RootObject::decode_verified(&digest, &bytes).unwrap();
+        assert_eq!(decoded, root);
+        assert!(
+            decoded.subvol_catalog.as_ref().unwrap().entries["@snap"].is_read_only()
+        );
+
+        // Invalid default_subvol_id referencing missing entry fails closed with EIO.
+        let mut bad_default = root.clone();
+        bad_default.subvol_catalog.as_mut().unwrap().default_subvol_id = 999;
+        let (bd, bb) = bad_default.encode().unwrap();
+        assert_eq!(RootObject::decode_verified(&bd, &bb), Err(Errno::EIO));
     }
 }

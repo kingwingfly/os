@@ -2129,6 +2129,7 @@ async fn pack_entry_refs_to_cowpack<S: StreamSink + ?Sized>(
         parent_root: None,
         allocated_bytes,
         inode_count,
+        subvol_catalog: None,
     };
     let (root_digest, raw_root) = root_obj.encode()?;
     if let Some(len_be) = writer.record_node(root_digest, &raw_root)? {
@@ -3334,6 +3335,7 @@ mod tests {
                 parent_root: None,
                 allocated_bytes: file_size,
                 inode_count: 2,
+                subvol_catalog: None,
             };
             let (enc_root_digest, enc_root_bytes) = crypto
                 .encode_root_with_levels(&root_obj, &subvol_levels)

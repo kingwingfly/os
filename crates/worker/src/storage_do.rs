@@ -15005,6 +15005,7 @@ mod security_tests {
             parent_root: None,
             allocated_bytes: 0,
             inode_count: 3,
+            subvol_catalog: None,
         };
         let (root_digest, root_bytes) = root.encode().unwrap();
         (
@@ -15104,6 +15105,7 @@ mod security_tests {
             parent_root: None,
             allocated_bytes: 0,
             inode_count: 3,
+            subvol_catalog: None,
         };
         let (root_digest, root_bytes) = ctx.seal_root_with_levels(&root, &subvol_levels).unwrap();
         out_nodes.push((root_digest, root_bytes));
@@ -16462,6 +16464,7 @@ mod security_tests {
             parent_root: Some(root1),
             allocated_bytes: 0,
             inode_count: 3,
+            subvol_catalog: None,
         };
         let mut subvol_levels_e2 = std::collections::BTreeMap::new();
         subvol_levels_e2.insert("default".into(), 0u8);
@@ -16996,6 +16999,7 @@ mod security_tests {
                     parent_root: Some(enc_root0),
                     allocated_bytes: 0,
                     inode_count: 1,
+                    subvol_catalog: None,
                 },
                 &splice_levels,
             )
@@ -17067,6 +17071,7 @@ mod security_tests {
             parent_root: Some(pub_root1),
             allocated_bytes: 0,
             inode_count: 1,
+            subvol_catalog: None,
         }
         .encode()
         .unwrap();
@@ -17132,6 +17137,7 @@ mod security_tests {
             parent_root: Some(pf_root0),
             allocated_bytes: 0,
             inode_count: 1,
+            subvol_catalog: None,
         }
         .encode()
         .unwrap();
@@ -18361,6 +18367,7 @@ mod security_tests {
             parent_root: None,
             allocated_bytes: 0,
             inode_count: 1,
+            subvol_catalog: None,
         };
         let mut root_levels = std::collections::BTreeMap::new();
         root_levels.insert("default".into(), 0u8);
@@ -19203,6 +19210,7 @@ mod security_tests {
                     parent_root: Some(pr),
                     allocated_bytes: 0,
                     inode_count: 1,
+                    subvol_catalog: None,
                 },
                 &levels0,
             )
@@ -19246,6 +19254,7 @@ mod security_tests {
                     parent_root: Some(pr),
                     allocated_bytes: 0,
                     inode_count: 1,
+                    subvol_catalog: None,
                 },
                 &levels0,
             )
@@ -19378,6 +19387,7 @@ mod security_tests {
                     parent_root: Some(r0),
                     allocated_bytes: 0,
                     inode_count: 2,
+                    subvol_catalog: None,
                 },
                 &levels1,
             )
@@ -19420,6 +19430,7 @@ mod security_tests {
                     parent_root: Some(r1),
                     allocated_bytes: 0,
                     inode_count: 1,
+                    subvol_catalog: None,
                 },
                 &levels2,
             )
@@ -19656,6 +19667,7 @@ mod security_tests {
                     parent_root: None,
                     allocated_bytes: 0,
                     inode_count: 2,
+                    subvol_catalog: None,
                 },
                 &levels,
             )
@@ -19729,6 +19741,7 @@ mod security_tests {
             parent_root: None,
             allocated_bytes: 0,
             inode_count: 1,
+            subvol_catalog: None,
         };
         // `seal_root` emits wildcard `0xff` (`ENVELOPE_EDGE_LEVEL_ANY`).
         let (wild_root, wild_root_b) = ctx.seal_root(&root_obj).unwrap();
@@ -21252,6 +21265,7 @@ mod security_tests {
             parent_root: None,
             allocated_bytes: 0,
             inode_count: 3,
+            subvol_catalog: None,
         };
         let ctx_child = cowtree::PackEncryptionCtx::new(lin_child, 1, dek_child.clone()).unwrap();
         let (child_root_d, child_root_bytes) = ctx_child
@@ -24681,6 +24695,7 @@ mod security_tests {
             parent_root: None,
             allocated_bytes: 0,
             inode_count: 1,
+            subvol_catalog: None,
         }
         .encode()
         .unwrap()

@@ -3473,6 +3473,7 @@ mod tests {
                     parent_root: None,
                     allocated_bytes: 0,
                     inode_count: 1,
+                    subvol_catalog: None,
                 }
             };
             let mut subvol_levels = std::collections::BTreeMap::new();
@@ -3684,6 +3685,7 @@ mod tests {
                 parent_root: None,
                 allocated_bytes: 0,
                 inode_count: 2,
+                subvol_catalog: None,
             };
             let (p_next_digest, p_next_bytes) = parent_enc
                 .encode_root_with_levels(&p_next_root, &subvol_levels)

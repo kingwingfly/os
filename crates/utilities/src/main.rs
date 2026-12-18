@@ -14,7 +14,6 @@ mod cowfsck;
 mod cryptsetup;
 mod exportctl;
 mod findmnt;
-mod genfstab;
 mod iamctl;
 mod imagectl;
 mod importctl;
@@ -145,7 +144,7 @@ fn main() {
         std::process::exit(bootctl::run(&args[1..]));
     }
     if args[0] == "genfstab" {
-        std::process::exit(genfstab::run_genfstab(&args[1..]));
+        std::process::exit(os_utilities::genfstab::run_genfstab(&args[1..]));
     }
     if args[0] == "reboot" {
         std::process::exit(os_utilities::service::run_reboot(&args[1..]));
@@ -167,6 +166,21 @@ fn main() {
     }
     if args[0] == "mkfs.cowfs" {
         std::process::exit(mkfs_cowfs::run(&args[1..]));
+    }
+    if args[0] == "mkfs.fat" {
+        std::process::exit(os_utilities::mkfs_fat::run(&args[1..]));
+    }
+    if args[0] == "lsblk" {
+        std::process::exit(os_utilities::lsblk::run(&args[1..]));
+    }
+    if args[0] == "fdisk" {
+        std::process::exit(os_utilities::fdisk::run(&args[1..]));
+    }
+    if args[0] == "cfdisk" {
+        std::process::exit(os_utilities::cfdisk::run(&args[1..]));
+    }
+    if args[0] == "btrfs" {
+        std::process::exit(os_utilities::btrfs::run(&args[1..]));
     }
     if args[0] == "cowfs" {
         std::process::exit(cowfs::run(&args[1..]));
