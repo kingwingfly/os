@@ -13,10 +13,10 @@
 use crate::ext_ctl::NativeExtController;
 use crate::kernel_rpc::WakeBus;
 use abi::Errno;
-use os_gui_proto::{DisplayCmd, GuiHostSink, SurfaceId};
+use os_gui_proto::{DisplayCmd, GuiHostSink, MAX_PIXEL_SCENE_IN_FLIGHT, PixelSceneFrame, SurfaceId};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -32,8 +32,8 @@ pub const MAX_GUI_PIN_READ_CHUNK: usize = 1 << 20;
 /// Maximum bytes returned per `READ_BUNDLE` ioctl chunk (`64 KiB`), matching `client-kernel`.
 pub const GUI_BUNDLE_READ_CHUNK: usize = 65_536;
 
-/// Pixel-surface command requested by a guest process via `os.gui_paint` / `os.gui_resize`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Pixel-surface command requested by a guest process via `os.gui_{paint,resize,submit}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NativePixelOp {
     Paint {
         surface_id: SurfaceId,
@@ -42,13 +42,22 @@ pub enum NativePixelOp {
     },
     Resize {
         surface_id: SurfaceId,
+        /// `Some(gen)` from versioned `os.gui_resize_gen` strictly pins to `b.generation`;
+        /// `None` preserves legacy 3-arg `os.gui_resize` backwards compatibility.
+        generation: Option<u32>,
         width: u32,
         height: u32,
+    },
+    SubmitScene {
+        surface_id: SurfaceId,
+        generation: u32,
+        frame_id: u32,
+        frame: PixelSceneFrame,
     },
 }
 
 /// Kernel-authenticated pixel-surface command forwarded to a native window host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NativePixelCmd {
     Paint {
         surface_id: SurfaceId,
@@ -59,8 +68,16 @@ pub enum NativePixelCmd {
     Resize {
         surface_id: SurfaceId,
         owner_pid: u32,
+        generation: u32,
         width: u32,
         height: u32,
+    },
+    SubmitScene {
+        surface_id: SurfaceId,
+        owner_pid: u32,
+        generation: u32,
+        frame_id: u32,
+        frame: PixelSceneFrame,
     },
 }
 
@@ -134,11 +151,15 @@ pub struct PinnedGuiFd {
     pub size: u64,
 }
 
+/// Bounded in-flight `pixel-scene-v1` frame slots per surface: `(owner_pid, generation, frame_ids)`.
+pub type InFlightScenesMap = Rc<RefCell<HashMap<SurfaceId, (u32, u32, VecDeque<u32>)>>>;
+
 /// Per-kernel GUI bookkeeping owned by `KernelActor`.
 pub struct NativeGuiState {
     pub pinned_fds: Rc<RefCell<HashMap<u64, PinnedGuiFd>>>,
     pub next_pin_id: u64,
     pub pick_fds: HashMap<u32, (u32, SurfaceId, u64)>,
+    pub in_flight_scenes: InFlightScenesMap,
     pub event_tx: Option<mpsc::UnboundedSender<NativeGuiEvent>>,
 }
 
@@ -154,8 +175,55 @@ impl NativeGuiState {
             pinned_fds: Rc::new(RefCell::new(HashMap::new())),
             next_pin_id: 1,
             pick_fds: HashMap::new(),
+            in_flight_scenes: Rc::new(RefCell::new(HashMap::new())),
             event_tx,
         }
+    }
+
+    /// Reserve one of at most `MAX_PIXEL_SCENE_IN_FLIGHT` (2) pending scene slots for
+    /// `(surface_id, generation)` so a guest cannot flood an attached native host channel.
+    pub fn try_reserve_scene_slot(
+        &self,
+        owner_pid: u32,
+        surface_id: SurfaceId,
+        generation: u32,
+        frame_id: u32,
+    ) -> Result<(), Errno> {
+        if self.event_tx.is_none() {
+            return Ok(());
+        }
+        let mut map = self.in_flight_scenes.borrow_mut();
+        let entry = map
+            .entry(surface_id)
+            .or_insert_with(|| (owner_pid, generation, VecDeque::new()));
+        if entry.0 != owner_pid || entry.1 != generation {
+            entry.0 = owner_pid;
+            entry.1 = generation;
+            entry.2.clear();
+        }
+        if entry.2.len() >= MAX_PIXEL_SCENE_IN_FLIGHT {
+            return Err(Errno::EAGAIN);
+        }
+        entry.2.push_back(frame_id);
+        Ok(())
+    }
+
+    pub fn complete_scene_slot(&self, surface_id: SurfaceId, generation: u32, frame_id: u32) {
+        let mut map = self.in_flight_scenes.borrow_mut();
+        if let Some((_, stored_gen, queue)) = map.get_mut(&surface_id)
+            && *stored_gen == generation
+        {
+            if let Some(pos) = queue.iter().position(|&id| id == frame_id) {
+                queue.remove(pos);
+            }
+            if queue.is_empty() {
+                map.remove(&surface_id);
+            }
+        }
+    }
+
+    pub fn clear_scene_slots(&self, surface_id: SurfaceId) {
+        self.in_flight_scenes.borrow_mut().remove(&surface_id);
     }
 
     pub fn emit_pixel(&self, cmd: NativePixelCmd) {
@@ -175,6 +243,9 @@ impl NativeGuiState {
         self.pinned_fds
             .borrow_mut()
             .retain(|_, pinned| pinned.owner_pid != pid);
+        self.in_flight_scenes
+            .borrow_mut()
+            .retain(|_, (owner_pid, _, _)| *owner_pid != pid);
     }
 
     pub fn pin_fd(
@@ -228,6 +299,7 @@ impl NativeGuiState {
 pub struct NativeGuiSinkAdapter {
     headless: Rc<HeadlessHostAdapter>,
     pinned_fds: Rc<RefCell<HashMap<u64, PinnedGuiFd>>>,
+    in_flight_scenes: InFlightScenesMap,
     event_tx: Option<mpsc::UnboundedSender<NativeGuiEvent>>,
     wake: Arc<WakeBus>,
 }
@@ -236,12 +308,14 @@ impl NativeGuiSinkAdapter {
     pub fn new(
         headless: Rc<HeadlessHostAdapter>,
         pinned_fds: Rc<RefCell<HashMap<u64, PinnedGuiFd>>>,
+        in_flight_scenes: InFlightScenesMap,
         event_tx: Option<mpsc::UnboundedSender<NativeGuiEvent>>,
         wake: Arc<WakeBus>,
     ) -> Self {
         Self {
             headless,
             pinned_fds,
+            in_flight_scenes,
             event_tx,
             wake,
         }
@@ -255,9 +329,14 @@ impl GuiHostSink for NativeGuiSinkAdapter {
                 self.pinned_fds
                     .borrow_mut()
                     .retain(|_, p| p.surface_id != *surface_id);
+                self.in_flight_scenes.borrow_mut().remove(surface_id);
+            }
+            DisplayCmd::RecreatePixelCanvas { surface_id, .. } => {
+                self.in_flight_scenes.borrow_mut().remove(surface_id);
             }
             DisplayCmd::SeatReset => {
                 self.pinned_fds.borrow_mut().clear();
+                self.in_flight_scenes.borrow_mut().clear();
             }
             _ => {}
         }
@@ -361,6 +440,7 @@ mod tests {
         let sink = NativeGuiSinkAdapter::new(
             Rc::clone(&headless),
             Rc::clone(&state.pinned_fds),
+            Rc::clone(&state.in_flight_scenes),
             Some(tx),
             Arc::clone(&wake),
         );

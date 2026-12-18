@@ -2627,6 +2627,16 @@ impl CompositorCore {
                 surface_id,
                 generation,
                 ..
+            }
+            | DisplayEvent::FramePresented {
+                surface_id,
+                generation,
+                ..
+            }
+            | DisplayEvent::FrameDropped {
+                surface_id,
+                generation,
+                ..
             } => (*surface_id, *generation),
         };
         let s = self.surfaces.get_mut(&id).ok_or(Errno::ESTALE)?;
@@ -2667,6 +2677,29 @@ impl CompositorCore {
                         surface_id: id,
                         generation: g,
                         backend,
+                    },
+                );
+            }
+            DisplayEvent::FramePresented { frame_id, .. } => {
+                self.send(
+                    id,
+                    ClientEvent::FramePresented {
+                        surface_id: id,
+                        generation: g,
+                        frame_id,
+                    },
+                );
+            }
+            DisplayEvent::FrameDropped {
+                frame_id, reason, ..
+            } => {
+                self.send(
+                    id,
+                    ClientEvent::FrameDropped {
+                        surface_id: id,
+                        generation: g,
+                        frame_id,
+                        reason,
                     },
                 );
             }

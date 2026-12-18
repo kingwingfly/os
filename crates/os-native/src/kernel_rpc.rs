@@ -606,6 +606,14 @@ pub enum KernelCmd {
         pid: u32,
         op: crate::gui_host::NativePixelOp,
     },
+    GuiPixelSubmit {
+        pid: u32,
+        surface_id: u64,
+        generation: u32,
+        frame_id: u32,
+        frame: os_gui_proto::PixelSceneFrame,
+        reply: oneshot::Sender<Result<(), Errno>>,
+    },
     GuiLocalGreeterStatus {
         active_uid: u32,
         reply: oneshot::Sender<Result<crate::gui_host::NativeGreeterStatus, Errno>>,

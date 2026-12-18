@@ -5,6 +5,7 @@
 //! remain in `abi::gui` and are re-exported here for convenience.
 
 pub mod bundle;
+pub mod pixel_scene;
 pub mod portal;
 pub mod preview;
 
@@ -13,6 +14,7 @@ pub use abi::gui::{
 };
 pub use bundle::*;
 pub use os_sha256::sha256_hex;
+pub use pixel_scene::*;
 pub use portal::*;
 pub use preview::*;
 
@@ -29,6 +31,7 @@ pub const CAPABILITIES: &[&str] = &[
     "document",
     "pixel",
     "pixel-input",
+    "pixel-scene-v1",
     "drag-lease",
     "clipboard",
     "dnd",
@@ -484,6 +487,17 @@ pub enum ClientEvent {
         generation: u32,
         backend: PixelBackend,
     },
+    FramePresented {
+        surface_id: SurfaceId,
+        generation: u32,
+        frame_id: u32,
+    },
+    FrameDropped {
+        surface_id: SurfaceId,
+        generation: u32,
+        frame_id: u32,
+        reason: String,
+    },
     Pointer {
         surface_id: SurfaceId,
         kind: PointerKind,
@@ -743,6 +757,17 @@ pub enum DisplayEvent {
         backend: PixelBackend,
         width: u32,
         height: u32,
+    },
+    FramePresented {
+        surface_id: SurfaceId,
+        generation: u32,
+        frame_id: u32,
+    },
+    FrameDropped {
+        surface_id: SurfaceId,
+        generation: u32,
+        frame_id: u32,
+        reason: String,
     },
 }
 #[allow(clippy::large_enum_variant)]

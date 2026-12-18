@@ -19,22 +19,24 @@ use crate::input::{is_lock_shortcut, key_event_to_input, pointer_down};
 use crate::pixel::PixelPresentError;
 use crate::portal::{LinuxPortalBackend, PortalBackend, sanitize_export_filename};
 use crate::preview_host::NativePreviewEngine;
+use crate::renderer::SoftwareSceneRenderer;
 use os_abi::Errno;
 use os_gui_proto::{
     A11y, AccountPortalAction, AccountPortalOutcome, AssetStreamMode, CloudAccountSummary,
     DesktopPortalAction, DesktopPortalOutcome, DisplayCmd, DisplayEvent, DragLease, DragMode,
     InputEvent, KeyInput, LocalIdentitySummary, MAX_ARCHIVE_BYTES, MAX_CLOUD_API_REQ_BODY_BYTES,
-    MAX_EXPORT_FD, MAX_PDF_BYTES, MediaControlOp, MediaEventPayload, MountConsentAction,
-    MountConsentOutcome, PixelBackend, PortalRequest, PortalResponse, PreviewJobKind,
-    PreviewJobOutput, Rect, SessionEventOp, ShellAction, ShellStateView, SurfaceId, SurfaceRole,
-    WindowChromeSpec, WindowState, valid_cloud_api_method, valid_cloud_api_path,
+    MAX_EXPORT_FD, MAX_PDF_BYTES, MAX_PIXEL_SCENE_IN_FLIGHT, MediaControlOp, MediaEventPayload,
+    MountConsentAction, MountConsentOutcome, PixelBackend, PixelSceneFrame, PortalRequest,
+    PortalResponse, PreviewJobKind, PreviewJobOutput, Rect, SessionEventOp, ShellAction,
+    ShellStateView, SurfaceId, SurfaceRole, WindowChromeSpec, WindowState,
+    valid_cloud_api_method, valid_cloud_api_path,
 };
 use os_native::{
     MAX_GUI_PIN_READ_CHUNK, NativeGreeterStatus, NativeGuiEvent, NativeLocalAccountSummary,
     NativeOsHost, NativePixelCmd, NativeSystemLifecycleEvent,
 };
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -707,6 +709,15 @@ pub trait WindowHostBackend {
         color: u32,
     ) -> Result<(), PixelPresentError>;
 
+    /// Present a validated `pixel-scene-v1` 3D/2D scene frame onto an active pixel surface.
+    fn present_pixel_scene(
+        &mut self,
+        _handle: PixelSurfaceHandle,
+        _scene: &PixelSceneFrame,
+    ) -> Result<(), PixelPresentError> {
+        Ok(())
+    }
+
     /// Resize the backing swapchain / software buffer of an active pixel surface.
     fn resize_pixel(
         &mut self,
@@ -758,6 +769,8 @@ pub struct SurfaceRecord {
     pub title: String,
     pub a11y: Option<A11y>,
     pub last_color: Option<u32>,
+    pub last_scene: Option<PixelSceneFrame>,
+    pub pending_scenes: VecDeque<PixelSceneFrame>,
     /// Per-surface secret capability token authenticating WebView -> Host IPC frames.
     pub ipc_token: Option<String>,
     /// Per-surface secret non-enumerable `window[dispatch_hook]` name for Host -> WebView scripts.
@@ -816,6 +829,9 @@ pub struct NativeWindowManager<B: WindowHostBackend, K: KernelGuiBridge> {
     fullscreen_surface: Option<SurfaceId>,
     cancelled_picks: HashSet<u64>,
     session_event_subscribers: HashSet<SurfaceId>,
+    desktop_pixel_renderers: HashMap<SurfaceId, SoftwareSceneRenderer>,
+    /// Bounded retry queue for mandatory `DisplayEvent`s that hit transient `EAGAIN` on `/dev/input`.
+    pending_display_events: VecDeque<(u32, DisplayEvent)>,
 }
 
 impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
@@ -863,6 +879,42 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
             fullscreen_surface: None,
             cancelled_picks: HashSet::new(),
             session_event_subscribers: HashSet::new(),
+            desktop_pixel_renderers: HashMap::new(),
+            pending_display_events: VecDeque::new(),
+        }
+    }
+
+    /// Deliver a mandatory `DisplayEvent` to the kernel, retrying on transient `EAGAIN`
+    /// so `FramePresented` / `FrameDropped` / `SurfaceReady` / `SurfaceDeviceLost` are never
+    /// silently stranded under `/dev/input` queue pressure.
+    fn emit_display_event(&mut self, owner_pid: u32, event: DisplayEvent) {
+        self.flush_pending_display_events();
+        if !self.pending_display_events.is_empty() {
+            if self.pending_display_events.len() < 64 {
+                self.pending_display_events.push_back((owner_pid, event));
+            }
+            return;
+        }
+        if let Err(Errno::EAGAIN) = self.kernel.inject_display(owner_pid, event.clone())
+            && self.pending_display_events.len() < 64
+        {
+            self.pending_display_events.push_back((owner_pid, event));
+        }
+    }
+
+    /// Retry any queued `DisplayEvent`s that previously hit transient `Errno::EAGAIN`.
+    pub fn flush_pending_display_events(&mut self) {
+        while let Some((pid, ev)) = self.pending_display_events.pop_front() {
+            match self.kernel.inject_display(pid, ev.clone()) {
+                Ok(()) => {}
+                Err(Errno::EAGAIN) => {
+                    self.pending_display_events.push_front((pid, ev));
+                    break;
+                }
+                Err(_) => {
+                    // Permanent error (e.g. stale generation or unmapped surface): drop cleanly.
+                }
+            }
         }
     }
 
@@ -1248,6 +1300,7 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
 
     /// Process a single [`NativeGuiEvent`] emitted by `os-native`.
     pub fn handle_kernel_event(&mut self, event: NativeGuiEvent) {
+        self.flush_pending_display_events();
         match event {
             NativeGuiEvent::Display(cmd) => self.handle_display_cmd(cmd),
             NativeGuiEvent::Pixel(cmd) => self.handle_pixel_cmd(cmd),
@@ -1336,6 +1389,8 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                             title,
                             a11y: None,
                             last_color: None,
+                            last_scene: None,
+                            pending_scenes: VecDeque::new(),
                             ipc_token: None,
                             dispatch_hook: None,
                             doc_ready: false,
@@ -1367,6 +1422,8 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                     title: title.clone(),
                     a11y: None,
                     last_color: None,
+                    last_scene: None,
+                    pending_scenes: VecDeque::new(),
                     ipc_token: None,
                     dispatch_hook: None,
                     doc_ready: false,
@@ -1887,8 +1944,11 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                     record.generation = generation;
                     record.backend = Some(PixelBackend::Software2d);
                     record.lost = false;
+                    record.last_scene = None;
+                    record.pending_scenes.clear();
                     record.rect.width = rect.width;
                     record.rect.height = rect.height;
+                    self.desktop_pixel_renderers.remove(&surface_id);
                     self.dispatch_desktop_shell_cmd(json!({
                         "kind": "resize-pixel",
                         "surface_id": surface_id,
@@ -1907,6 +1967,8 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                     );
                     return;
                 }
+                record.last_scene = None;
+                record.pending_scenes.clear();
                 let recreate_res = if let Some(handle) = record.handle {
                     self.backend
                         .recreate_pixel_surface(handle, requested, rect.width, rect.height)
@@ -2061,6 +2123,7 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                 }
                 self.preview_engine.close_surface(surface_id);
                 self.session_event_subscribers.remove(&surface_id);
+                self.desktop_pixel_renderers.remove(&surface_id);
                 if self.fullscreen_surface == Some(surface_id) {
                     let _ = self.backend.set_window_fullscreen(None, false);
                     self.fullscreen_surface = None;
@@ -2087,6 +2150,8 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                 self.preview_engine.clear();
                 self.session_event_subscribers.clear();
                 self.cancelled_picks.clear();
+                self.desktop_pixel_renderers.clear();
+                self.pending_display_events.clear();
                 if self.fullscreen_active {
                     let _ = self.backend.set_window_fullscreen(None, false);
                     self.fullscreen_active = false;
@@ -2774,6 +2839,7 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                     return;
                 }
                 record.last_color = Some(color);
+                record.last_scene = None;
                 if record.in_desktop_shell {
                     self.dispatch_desktop_shell_cmd(json!({
                         "kind": "paint-pixel",
@@ -2786,10 +2852,12 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                     return;
                 };
                 match self.backend.paint_pixel(handle, color) {
-                    Ok(()) => {}
+                    Ok(()) | Err(PixelPresentError::Occluded) => {}
                     Err(PixelPresentError::DeviceLost(reason)) => {
                         record.lost = true;
-                        let _ = self.kernel.inject_display(
+                        record.last_scene = None;
+                        record.pending_scenes.clear();
+                        self.emit_display_event(
                             owner_pid,
                             DisplayEvent::SurfaceDeviceLost {
                                 surface_id,
@@ -2809,13 +2877,18 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
             NativePixelCmd::Resize {
                 surface_id,
                 owner_pid,
+                generation,
                 width,
                 height,
             } => {
                 let Some(record) = self.surfaces.get_mut(&surface_id) else {
                     return;
                 };
-                if !record.is_pixel || record.lost || record.owner_pid != owner_pid {
+                if !record.is_pixel
+                    || record.lost
+                    || record.owner_pid != owner_pid
+                    || record.generation != generation
+                {
                     return;
                 }
                 let w = width.max(1);
@@ -2823,6 +2896,9 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                 record.rect.width = w;
                 record.rect.height = h;
                 if record.in_desktop_shell {
+                    if let Some(sw) = self.desktop_pixel_renderers.get_mut(&surface_id) {
+                        sw.resize(w.min(1280), h.min(800));
+                    }
                     self.dispatch_desktop_shell_cmd(json!({
                         "kind": "resize-pixel",
                         "surface_id": surface_id,
@@ -2839,6 +2915,8 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                 {
                     let generation = record.generation;
                     record.lost = true;
+                    record.last_scene = None;
+                    record.pending_scenes.clear();
                     let _ = self.kernel.inject_display(
                         owner_pid,
                         DisplayEvent::SurfaceDeviceLost {
@@ -2849,6 +2927,255 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
                         },
                     );
                 }
+            }
+            NativePixelCmd::SubmitScene {
+                surface_id,
+                owner_pid,
+                generation,
+                frame_id,
+                frame,
+            } => {
+                let Some(record) = self.surfaces.get_mut(&surface_id) else {
+                    return;
+                };
+                if !record.is_pixel
+                    || record.lost
+                    || record.owner_pid != owner_pid
+                    || record.generation != generation
+                {
+                    return;
+                }
+                if frame.frame_id != frame_id || frame.validate().is_err() {
+                    self.emit_display_event(
+                        owner_pid,
+                        DisplayEvent::FrameDropped {
+                            surface_id,
+                            generation,
+                            frame_id,
+                            reason: "invalid_scene".into(),
+                        },
+                    );
+                    return;
+                }
+                // Enforce bounded queue (max 2 frames in flight) and coalesce superseded frames.
+                let mut dropped = Vec::new();
+                while record.pending_scenes.len() >= MAX_PIXEL_SCENE_IN_FLIGHT {
+                    if let Some(superseded) = record.pending_scenes.pop_front() {
+                        dropped.push(superseded.frame_id);
+                    }
+                }
+                record.pending_scenes.push_back(frame);
+                for fid in dropped {
+                    self.emit_display_event(
+                        owner_pid,
+                        DisplayEvent::FrameDropped {
+                            surface_id,
+                            generation,
+                            frame_id: fid,
+                            reason: "superseded".into(),
+                        },
+                    );
+                }
+                self.present_pending_pixel_scenes(surface_id);
+            }
+        }
+    }
+
+    /// Enqueue a `pixel-scene-v1` frame without immediately presenting (for testing bounded
+    /// in-flight coalescing / `FrameDropped` backpressure).
+    pub fn queue_pixel_scene_for_present(
+        &mut self,
+        surface_id: SurfaceId,
+        owner_pid: u32,
+        generation: u32,
+        frame: PixelSceneFrame,
+    ) -> bool {
+        let Some(record) = self.surfaces.get_mut(&surface_id) else {
+            return false;
+        };
+        if !record.is_pixel
+            || record.lost
+            || record.owner_pid != owner_pid
+            || record.generation != generation
+            || frame.validate().is_err()
+        {
+            return false;
+        }
+        let mut dropped = Vec::new();
+        while record.pending_scenes.len() >= MAX_PIXEL_SCENE_IN_FLIGHT {
+            if let Some(superseded) = record.pending_scenes.pop_front() {
+                dropped.push(superseded.frame_id);
+            }
+        }
+        record.pending_scenes.push_back(frame);
+        for fid in dropped {
+            self.emit_display_event(
+                owner_pid,
+                DisplayEvent::FrameDropped {
+                    surface_id,
+                    generation,
+                    frame_id: fid,
+                    reason: "superseded".into(),
+                },
+            );
+        }
+        true
+    }
+
+    /// Coalesce any superseded queued frames and present the newest pending `pixel-scene-v1` frame.
+    pub fn present_pending_pixel_scenes(&mut self, surface_id: SurfaceId) {
+        let (owner_pid, generation, in_desktop, handle, target_w, target_h, latest, dropped_ids) = {
+            let Some(record) = self.surfaces.get_mut(&surface_id) else {
+                return;
+            };
+            if !record.is_pixel || record.lost || record.pending_scenes.is_empty() {
+                return;
+            }
+            let mut dropped_ids = Vec::new();
+            while record.pending_scenes.len() > 1 {
+                if let Some(old) = record.pending_scenes.pop_front() {
+                    dropped_ids.push(old.frame_id);
+                }
+            }
+            let Some(latest) = record.pending_scenes.pop_front() else {
+                return;
+            };
+            (
+                record.owner_pid,
+                record.generation,
+                record.in_desktop_shell,
+                record.handle,
+                record.rect.width.max(1),
+                record.rect.height.max(1),
+                latest,
+                dropped_ids,
+            )
+        };
+
+        for fid in dropped_ids {
+            self.emit_display_event(
+                owner_pid,
+                DisplayEvent::FrameDropped {
+                    surface_id,
+                    generation,
+                    frame_id: fid,
+                    reason: "superseded".into(),
+                },
+            );
+        }
+
+        let frame_id = latest.frame_id;
+        if in_desktop {
+            // Bounded offscreen CPU Software2d composite inside the Desktop Shell canvas rect
+            // without creating conflicting native swapchains on the shell window.
+            let cw = target_w.min(1280);
+            let ch = target_h.min(800);
+            let renderer = self
+                .desktop_pixel_renderers
+                .entry(surface_id)
+                .or_insert_with(|| SoftwareSceneRenderer::new(cw, ch));
+            renderer.resize(cw, ch);
+            renderer.render_scene(&latest);
+            let pixels_b64 = base64_encode(renderer.rgba_bytes());
+            if let Some(rec) = self.surfaces.get_mut(&surface_id) {
+                rec.last_scene = Some(latest);
+            }
+            self.dispatch_desktop_shell_cmd(json!({
+                "kind": "present-pixel-rgba",
+                "surface_id": surface_id,
+                "generation": generation,
+                "width": cw,
+                "height": ch,
+                "pixels_b64": pixels_b64,
+            }));
+            self.emit_display_event(
+                owner_pid,
+                DisplayEvent::FramePresented {
+                    surface_id,
+                    generation,
+                    frame_id,
+                },
+            );
+            return;
+        }
+
+        let Some(handle) = handle else {
+            self.emit_display_event(
+                owner_pid,
+                DisplayEvent::FrameDropped {
+                    surface_id,
+                    generation,
+                    frame_id,
+                    reason: "no_surface_handle".into(),
+                },
+            );
+            return;
+        };
+
+        match self.backend.present_pixel_scene(handle, &latest) {
+            Ok(()) => {
+                if let Some(rec) = self.surfaces.get_mut(&surface_id) {
+                    rec.last_scene = Some(latest);
+                }
+                self.emit_display_event(
+                    owner_pid,
+                    DisplayEvent::FramePresented {
+                        surface_id,
+                        generation,
+                        frame_id,
+                    },
+                );
+            }
+            Err(PixelPresentError::Occluded) => {
+                if let Some(rec) = self.surfaces.get_mut(&surface_id) {
+                    rec.last_scene = Some(latest);
+                }
+                self.emit_display_event(
+                    owner_pid,
+                    DisplayEvent::FrameDropped {
+                        surface_id,
+                        generation,
+                        frame_id,
+                        reason: "occluded".into(),
+                    },
+                );
+            }
+            Err(PixelPresentError::DeviceLost(reason)) => {
+                if let Some(rec) = self.surfaces.get_mut(&surface_id) {
+                    rec.lost = true;
+                    rec.last_scene = None;
+                    rec.pending_scenes.clear();
+                }
+                let truncated = truncate_reason(&reason);
+                self.emit_display_event(
+                    owner_pid,
+                    DisplayEvent::FrameDropped {
+                        surface_id,
+                        generation,
+                        frame_id,
+                        reason: truncated.clone(),
+                    },
+                );
+                self.emit_display_event(
+                    owner_pid,
+                    DisplayEvent::SurfaceDeviceLost {
+                        surface_id,
+                        generation,
+                        reason: truncated,
+                        fallback: PixelBackend::Software2d,
+                    },
+                );
+            }
+            Err(PixelPresentError::PresentFailed(reason)) => {
+                self.emit_display_event(
+                    owner_pid,
+                    DisplayEvent::FrameDropped {
+                        surface_id,
+                        generation,
+                        frame_id,
+                        reason: truncate_reason(&reason),
+                    },
+                );
             }
         }
     }
@@ -3377,21 +3704,29 @@ impl<B: WindowHostBackend, K: KernelGuiBridge> NativeWindowManager<B, K> {
         }
     }
 
-    /// Repaint the last submitted color on a Pixel window (e.g. `Event::RedrawRequested`).
+    /// Repaint the last submitted scene or color on a Pixel window (e.g. `Event::RedrawRequested`).
     pub fn on_redraw_requested(&mut self, handle: PixelSurfaceHandle) {
+        self.flush_pending_display_events();
         if let Some(surface_id) = self.resolve_target_surface(handle)
             && let Some(record) = self.surfaces.get(&surface_id)
             && record.is_pixel
             && !record.lost
-            && let (Some(surf_handle), Some(color)) = (record.handle, record.last_color)
+            && let Some(surf_handle) = record.handle
         {
             let owner_pid = record.owner_pid;
             let generation = record.generation;
-            if let Err(PixelPresentError::DeviceLost(reason)) =
+            let res = if let Some(scene) = record.last_scene.clone() {
+                self.backend.present_pixel_scene(surf_handle, &scene)
+            } else if let Some(color) = record.last_color {
                 self.backend.paint_pixel(surf_handle, color)
-            {
+            } else {
+                return;
+            };
+            if let Err(PixelPresentError::DeviceLost(reason)) = res {
                 if let Some(rec) = self.surfaces.get_mut(&surface_id) {
                     rec.lost = true;
+                    rec.last_scene = None;
+                    rec.pending_scenes.clear();
                 }
                 let _ = self.kernel.inject_display(
                     owner_pid,

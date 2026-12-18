@@ -3372,6 +3372,7 @@ const NEVER_SUSPENDS = new Set([
   'proc_id', 'proc_parent', 'proc_signal', 'proc_join', 'proc_fork', 'stack_checkpoint', 'stack_restore',
   'callback_signal', 'thread_id', 'thread_signal', 'thread_exit', 'thread_parallelism', 'futex_wait', 'futex_wake',
   'gettid', 'exit_group', 'futex_requeue', 'uring_enter', 'thread-spawn',
+  'gui_paint', 'gui_resize', 'gui_resize_gen', 'gui_submit',
   'proc_exit2', 'proc_signals_get', 'proc_signals_sizes_get', 'fd_fdflags_get', 'fd_fdflags_set',
   'sigpoll', 'getuid', 'getgid', 'getgroups', 'getpgid', 'getsid', 'setpgid', 'setsid', 'tcgetpgrp', 'tcsetpgrp', 'waitpid2', 'sigaction', 'sigmask', 'sigpending', 'sigsuspend',
   'futex_wake_all', 'reply', 'umask', 'tty_get', 'tty_set', 'posix_spawn', 'waitpid',
@@ -3862,8 +3863,18 @@ function openLinuxPathAt(dirfd, raw, flags, mode) {
 
 const osApi = {
   gui_dispatch() { throw new GuiDispatch(); },
-  gui_paint(id, generation, color) { pixelSurfaces.paint(Number(id), generation, color); },
-  gui_resize(id, width, height) { pixelSurfaces.resize(Number(id), width, height); },
+  gui_paint(id, generation, color) { pixelSurfaces.paint(Number(id), generation >>> 0, color >>> 0); },
+  gui_resize(id, width, height) { pixelSurfaces.resize(Number(id), width >>> 0, height >>> 0); },
+  gui_resize_gen(id, generation, width, height) { pixelSurfaces.resize(Number(id), width >>> 0, height >>> 0, generation >>> 0); },
+  gui_submit(id, generation, frameId, ptr, len) {
+    const n = len >>> 0;
+    if (n > 256 * 1024) return -ERRNO.E2BIG;
+    const p = ptr >>> 0;
+    const mem = bytes();
+    if (p + n > mem.length) return -ERRNO.EFAULT;
+    const snapshot = mem.slice(p, p + n);
+    return pixelSurfaces.submit(Number(id), generation >>> 0, frameId >>> 0, snapshot) | 0;
+  },
   open: (ptr, len, flags, mode) => posixCall(() => openLinuxPathAt(OS_FD_CWD, string(ptr, len), flags, mode)),
   // ---- All 11 Wave 2 L2 `(module "os")` Wasm imports ----
   chdir: (pathPtr, pathLen) => posixCall(() => {

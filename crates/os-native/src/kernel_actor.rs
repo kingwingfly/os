@@ -3907,6 +3907,7 @@ impl KernelActor {
         let gui_sink = Rc::new(crate::gui_host::NativeGuiSinkAdapter::new(
             Rc::clone(&headless_gui),
             Rc::clone(&gui_state.pinned_fds),
+            Rc::clone(&gui_state.in_flight_scenes),
             gui_event_tx,
             Arc::clone(&wake),
         ));
@@ -8859,13 +8860,39 @@ impl KernelActor {
                             surface_id,
                             generation,
                             ..
+                        }
+                        | os_gui_proto::DisplayEvent::FramePresented {
+                            surface_id,
+                            generation,
+                            ..
+                        }
+                        | os_gui_proto::DisplayEvent::FrameDropped {
+                            surface_id,
+                            generation,
+                            ..
                         } => (*surface_id, *generation),
                     };
                     let b = self.gui_reg.binding(id)?;
                     if b.pid != pid || !b.pixel || generation != b.generation {
                         return Err(Errno::EACCES);
                     }
-                    self.gui_reg.enqueue(os_gui_proto::SeatEvent::Display(event))
+                    // Deliver into `/dev/input` BEFORE retiring in-flight reservations so transient
+                    // queue pressure (`EAGAIN`) never silently strands client acknowledgments.
+                    let completion = match &event {
+                        os_gui_proto::DisplayEvent::FramePresented { frame_id, .. }
+                        | os_gui_proto::DisplayEvent::FrameDropped { frame_id, .. } => {
+                            Some(Some(*frame_id))
+                        }
+                        os_gui_proto::DisplayEvent::SurfaceDeviceLost { .. } => Some(None),
+                        os_gui_proto::DisplayEvent::SurfaceReady { .. } => None,
+                    };
+                    self.gui_reg.enqueue(os_gui_proto::SeatEvent::Display(event))?;
+                    match completion {
+                        Some(Some(fid)) => self.gui_state.complete_scene_slot(id, generation, fid),
+                        Some(None) => self.gui_state.clear_scene_slots(id),
+                        None => {}
+                    }
+                    Ok(())
                 })();
                 if res.is_ok() {
                     self.wake.notify();
@@ -8947,23 +8974,89 @@ impl KernelActor {
                     }
                     crate::gui_host::NativePixelOp::Resize {
                         surface_id,
+                        generation,
                         width,
                         height,
                     } => {
                         if let Ok(b) = self.gui_reg.binding(surface_id)
                             && b.pid == pid
                             && b.pixel
+                            && generation.is_none_or(|g| g == b.generation)
                         {
                             self.gui_state.emit_pixel(crate::gui_host::NativePixelCmd::Resize {
                                 surface_id,
                                 owner_pid: pid,
+                                generation: b.generation,
                                 width,
                                 height,
                             });
                             self.wake.notify();
                         }
                     }
+                    crate::gui_host::NativePixelOp::SubmitScene {
+                        surface_id,
+                        generation,
+                        frame_id,
+                        frame,
+                    } => {
+                        if let Ok(b) = self.gui_reg.binding(surface_id)
+                            && b.pid == pid
+                            && b.pixel
+                            && b.generation == generation
+                            && frame.validate().is_ok()
+                            && frame.frame_id == frame_id
+                            && self
+                                .gui_state
+                                .try_reserve_scene_slot(pid, surface_id, generation, frame_id)
+                                .is_ok()
+                        {
+                            self.gui_state
+                                .emit_pixel(crate::gui_host::NativePixelCmd::SubmitScene {
+                                    surface_id,
+                                    owner_pid: pid,
+                                    generation,
+                                    frame_id,
+                                    frame,
+                                });
+                            self.wake.notify();
+                        }
+                    }
                 }
+            }
+            KernelCmd::GuiPixelSubmit {
+                pid,
+                surface_id,
+                generation,
+                frame_id,
+                frame,
+                reply,
+            } => {
+                let res = (|| {
+                    let b = self.gui_reg.binding(surface_id)?;
+                    if b.pid != pid || !b.pixel {
+                        return Err(Errno::EACCES);
+                    }
+                    if b.generation != generation {
+                        return Err(Errno::ESTALE);
+                    }
+                    if frame.frame_id != frame_id {
+                        return Err(Errno::EINVAL);
+                    }
+                    frame.validate().map_err(|e| e.to_errno())?;
+                    self.gui_state
+                        .try_reserve_scene_slot(pid, surface_id, generation, frame_id)?;
+                    self.gui_state
+                        .emit_pixel(crate::gui_host::NativePixelCmd::SubmitScene {
+                            surface_id,
+                            owner_pid: pid,
+                            generation,
+                            frame_id,
+                            frame,
+                        });
+                    self.wake.notify();
+                    Ok(())
+                })();
+                let _ = reply.send(res);
             }
             KernelCmd::GuiLocalGreeterStatus { active_uid, reply } => {
                 let res = self.handle_gui_local_greeter_status(active_uid).await;
@@ -25087,6 +25180,7 @@ mod phase5_native_tests {
             crate::gui_host::NativeGuiSinkAdapter::new(
                 Rc::clone(&headless_gui),
                 Rc::clone(&gui_state.pinned_fds),
+                Rc::clone(&gui_state.in_flight_scenes),
                 gui_event_tx,
                 Arc::clone(&wake),
             ),
@@ -28811,6 +28905,18 @@ mod phase5_native_tests {
                     },
                 })
                 .await;
+            // Stale-generation resize MUST also be dropped!
+            actor
+                .handle_cmd(KernelCmd::GuiPixelOp {
+                    pid: client_pid,
+                    op: crate::gui_host::NativePixelOp::Resize {
+                        surface_id: 200,
+                        generation: Some(999),
+                        width: 100,
+                        height: 100,
+                    },
+                })
+                .await;
             assert!(gui_rx.try_recv().is_err());
             actor
                 .handle_cmd(KernelCmd::GuiPixelOp {
@@ -28827,6 +28933,7 @@ mod phase5_native_tests {
                     pid: client_pid,
                     op: crate::gui_host::NativePixelOp::Resize {
                         surface_id: 200,
+                        generation: Some(1),
                         width: 640,
                         height: 480,
                     },
@@ -28846,10 +28953,104 @@ mod phase5_native_tests {
                 crate::gui_host::NativeGuiEvent::Pixel(crate::gui_host::NativePixelCmd::Resize {
                     surface_id: 200,
                     owner_pid: client_pid,
+                    generation: 1,
                     width: 640,
                     height: 480,
                 })
             );
+
+            // pixel-scene-v1: valid owner+gen admitted up to MAX_PIXEL_SCENE_IN_FLIGHT (2);
+            // 3rd unacknowledged frame returns EAGAIN until FramePresented frees a slot!
+            let make_scene = |fid: u32| {
+                os_gui_proto::PixelSceneBuilder::new(fid, 320, 240, [0.1, 0.2, 0.3, 1.0]).finish()
+            };
+            // Wrong PID -> EACCES; stale generation -> ESTALE
+            let (tx_bad_pid, rx_bad_pid) = tokio::sync::oneshot::channel();
+            actor
+                .handle_cmd(KernelCmd::GuiPixelSubmit {
+                    pid: 99,
+                    surface_id: 200,
+                    generation: 1,
+                    frame_id: 1,
+                    frame: make_scene(1),
+                    reply: tx_bad_pid,
+                })
+                .await;
+            assert_eq!(rx_bad_pid.await.unwrap().unwrap_err(), Errno::EACCES);
+
+            let (tx_stale, rx_stale) = tokio::sync::oneshot::channel();
+            actor
+                .handle_cmd(KernelCmd::GuiPixelSubmit {
+                    pid: client_pid,
+                    surface_id: 200,
+                    generation: 2,
+                    frame_id: 1,
+                    frame: make_scene(1),
+                    reply: tx_stale,
+                })
+                .await;
+            assert_eq!(rx_stale.await.unwrap().unwrap_err(), Errno::ESTALE);
+
+            for fid in 1..=2 {
+                let (tx_s, rx_s) = tokio::sync::oneshot::channel();
+                actor
+                    .handle_cmd(KernelCmd::GuiPixelSubmit {
+                        pid: client_pid,
+                        surface_id: 200,
+                        generation: 1,
+                        frame_id: fid,
+                        frame: make_scene(fid),
+                        reply: tx_s,
+                    })
+                    .await;
+                rx_s.await.unwrap().unwrap();
+                assert!(matches!(
+                    gui_rx.try_recv().unwrap(),
+                    crate::gui_host::NativeGuiEvent::Pixel(
+                        crate::gui_host::NativePixelCmd::SubmitScene { frame_id, .. }
+                    ) if frame_id == fid
+                ));
+            }
+            let (tx_full, rx_full) = tokio::sync::oneshot::channel();
+            actor
+                .handle_cmd(KernelCmd::GuiPixelSubmit {
+                    pid: client_pid,
+                    surface_id: 200,
+                    generation: 1,
+                    frame_id: 3,
+                    frame: make_scene(3),
+                    reply: tx_full,
+                })
+                .await;
+            assert_eq!(rx_full.await.unwrap().unwrap_err(), Errno::EAGAIN);
+
+            // Inject FramePresented for frame 1 -> frees a slot so frame 3 succeeds!
+            let (tx_pres, rx_pres) = tokio::sync::oneshot::channel();
+            actor
+                .handle_cmd(KernelCmd::GuiInjectDisplay {
+                    pid: client_pid,
+                    event: os_gui_proto::DisplayEvent::FramePresented {
+                        surface_id: 200,
+                        generation: 1,
+                        frame_id: 1,
+                    },
+                    reply: tx_pres,
+                })
+                .await;
+            rx_pres.await.unwrap().unwrap();
+            let (tx_ok3, rx_ok3) = tokio::sync::oneshot::channel();
+            actor
+                .handle_cmd(KernelCmd::GuiPixelSubmit {
+                    pid: client_pid,
+                    surface_id: 200,
+                    generation: 1,
+                    frame_id: 3,
+                    frame: make_scene(3),
+                    reply: tx_ok3,
+                })
+                .await;
+            rx_ok3.await.unwrap().unwrap();
+            let _ = gui_rx.try_recv().unwrap();
 
             // Unmap surface 100 -> automatically releases pin2!
             actor

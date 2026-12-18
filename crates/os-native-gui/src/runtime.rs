@@ -17,7 +17,8 @@ use crate::host::{
 use crate::input::{mouse_button_code, now_ms, translate_key_input};
 use crate::pixel::{NativePixelSurface, PixelPresentError};
 use os_gui_proto::{
-    DragMode, InputEvent, PixelBackend, Rect, SurfaceId, WindowChromeSpec, WindowState,
+    DragMode, InputEvent, PixelBackend, PixelSceneFrame, Rect, SurfaceId, WindowChromeSpec,
+    WindowState,
 };
 use os_native::{NativeGuiEvent, NativeOsHost, NativeSystemLifecycleEvent};
 use std::borrow::Cow;
@@ -390,6 +391,20 @@ impl WindowHostBackend for TaoWindowBackend {
             return Ok(());
         };
         pixel.paint(color)
+    }
+
+    fn present_pixel_scene(
+        &mut self,
+        handle: PixelSurfaceHandle,
+        scene: &PixelSceneFrame,
+    ) -> Result<(), PixelPresentError> {
+        let Some(entry) = self.windows.get_mut(&handle) else {
+            return Ok(());
+        };
+        let Some(pixel) = entry.pixel.as_mut() else {
+            return Ok(());
+        };
+        pixel.render_scene(scene)
     }
 
     fn resize_pixel(
