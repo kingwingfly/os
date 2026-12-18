@@ -6,6 +6,7 @@ description = "Native desktop windowing host for os-native (Wayland/X11 tao even
 
 [features]
 bundle-tests = []
+winit-demo = ["dep:winit"]
 
 [lib]
 name = "os_native_gui"
@@ -14,6 +15,11 @@ path = "src/lib.rs"
 [[bin]]
 name = "os-native-gui"
 path = "src/main.rs"
+
+[[bin]]
+name = "os-shader-demo"
+path = "src/bin/shader_demo.rs"
+required-features = ["winit-demo"]
 
 [dependencies]
 os-abi = { path = "../abi" }
@@ -25,10 +31,12 @@ serde_json = { workspace = true }
 os-native = { path = "../os-native" }
 os-preview = { path = "../preview", features = ["pdf", "archive", "diagram", "code"] }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
+raw-window-handle = "0.6"
 tao = "0.38"
 wry = "0.58"
 wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }
 softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+winit = { version = "0.30", optional = true }
 
 [[test]]
 name = "phase2_pixel_bridge"

@@ -3,7 +3,8 @@
 //! `/usr/bin/gui-sample-pixel --simulate-loss` with a deterministic headless `WindowHostBackend`.
 
 use os_gui_proto::{
-    DragMode, InputEvent, KeyInput, PixelBackend, Rect, SurfaceId, WindowChromeSpec, WindowState,
+    DragMode, InputEvent, KeyInput, PixelBackend, PixelSceneFrame, Rect, SurfaceId,
+    WindowChromeSpec, WindowState,
 };
 use os_native::{NativeBootConfig, NativeOsHost};
 use os_native_gui::host::NativeHostKernelBridge;
@@ -22,6 +23,7 @@ struct RecordingPixelBackend {
     created: Vec<(PixelSurfaceHandle, SurfaceId, PixelBackend, u32, u32)>,
     recreated: Vec<(PixelSurfaceHandle, PixelBackend, u32, u32)>,
     paints: Vec<(PixelSurfaceHandle, u32)>,
+    scenes: Vec<(PixelSurfaceHandle, u32)>,
     resizes: Vec<(PixelSurfaceHandle, u32, u32)>,
     destroyed: Vec<PixelSurfaceHandle>,
 }
@@ -74,6 +76,15 @@ impl WindowHostBackend for RecordingPixelBackend {
         color: u32,
     ) -> Result<(), PixelPresentError> {
         self.paints.push((handle, color));
+        Ok(())
+    }
+
+    fn present_pixel_scene(
+        &mut self,
+        handle: PixelSurfaceHandle,
+        scene: &PixelSceneFrame,
+    ) -> Result<(), PixelPresentError> {
+        self.scenes.push((handle, scene.frame_id));
         Ok(())
     }
 
@@ -192,6 +203,7 @@ fn phase2_window_manager_drives_real_gui_sample_pixel_through_loss_and_close() {
         if wm.backend.created.len() == 1
             && wm.backend.recreated.len() == 1
             && wm.backend.paints.len() >= 2
+            && wm.backend.scenes.len() >= 2
         {
             break;
         }
@@ -207,6 +219,11 @@ fn phase2_window_manager_drives_real_gui_sample_pixel_through_loss_and_close() {
         wm.backend.paints
     );
     assert!(wm.backend.paints.iter().all(|(_, c)| *c == 0x297268));
+    assert!(
+        wm.backend.scenes.len() >= 2,
+        "expected pixel-scene-v1 frames for both gen 1 and gen 2, got {:?}",
+        wm.backend.scenes
+    );
 
     // Send a pointer click + Delete key (which makes gui-sample-pixel destroy its own surface)
     // and verify the rootless NativeWindowManager receives Unmap and requests clean exit!

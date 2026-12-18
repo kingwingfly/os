@@ -26,6 +26,8 @@ pub mod portal;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod preview_host;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod renderer;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod runtime;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -58,5 +60,10 @@ pub use portal::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use preview_host::{NativePreviewEngine, PreviewExecution, RenderedPdfFrame};
+#[cfg(not(target_arch = "wasm32"))]
+pub use renderer::{
+    DemoSceneState, ProceduralMesh, SoftwareSceneRenderer, WgpuOffscreenRenderer,
+    WgpuWindowRenderer, WindowSceneRenderer,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use runtime::run_native_gui;

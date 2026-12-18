@@ -614,6 +614,16 @@ impl Kernel {
                 surface_id,
                 generation,
                 ..
+            }
+            | DisplayEvent::FramePresented {
+                surface_id,
+                generation,
+                ..
+            }
+            | DisplayEvent::FrameDropped {
+                surface_id,
+                generation,
+                ..
             } => (*surface_id, *generation),
         };
         let r = self.gui_registry();

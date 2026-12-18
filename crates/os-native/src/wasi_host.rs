@@ -5513,10 +5513,77 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
                     pid,
                     op: crate::gui_host::NativePixelOp::Resize {
                         surface_id: surface_id as u64,
+                        generation: None,
                         width,
                         height,
                     },
                 });
+        },
+    )?;
+    linker.func_wrap(
+        module,
+        "gui_resize_gen",
+        |caller: Caller<'_, ProcessHost>,
+         surface_id: i64,
+         generation: u32,
+         width: u32,
+         height: u32| {
+            let pid = caller.data().pid;
+            caller
+                .data()
+                .kernel
+                .send_fire_and_forget(KernelCmd::GuiPixelOp {
+                    pid,
+                    op: crate::gui_host::NativePixelOp::Resize {
+                        surface_id: surface_id as u64,
+                        generation: Some(generation),
+                        width,
+                        height,
+                    },
+                });
+        },
+    )?;
+    linker.func_wrap(
+        module,
+        "gui_submit",
+        |mut caller: Caller<'_, ProcessHost>,
+         surface_id: i64,
+         generation: u32,
+         frame_id: u32,
+         ptr: u32,
+         len: u32|
+         -> HostRes<i32> {
+            let _ = check_signals_caller(&mut caller, false)?;
+            if (len as usize) > os_gui_proto::MAX_PIXEL_SCENE_BYTES {
+                return Ok(abi_to_neg_wasi(Errno::E2BIG));
+            }
+            let raw = match caller
+                .data()
+                .mem()
+                .and_then(|m| m.read_bytes(&caller, ptr, len))
+            {
+                Ok(b) => b,
+                Err(e) => return Ok(abi_to_neg_wasi(e)),
+            };
+            let frame = match os_gui_proto::PixelSceneFrame::decode_checked(&raw, frame_id) {
+                Ok(f) => f,
+                Err(err) => return Ok(abi_to_neg_wasi(err.to_errno())),
+            };
+            let pid = caller.data().pid;
+            match caller
+                .data()
+                .kernel
+                .call_sync(|reply| KernelCmd::GuiPixelSubmit {
+                    pid,
+                    surface_id: surface_id as u64,
+                    generation,
+                    frame_id,
+                    frame,
+                    reply,
+                }) {
+                Ok(()) => Ok(0),
+                Err(e) => Ok(abi_to_neg_wasi(e)),
+            }
         },
     )?;
 

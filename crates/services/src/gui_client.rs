@@ -1,5 +1,6 @@
 //! Two ordinary AF_UNIX clients. The renderer and the toolkit can be replaced
-//! independently of the compositor. The pixel renderer lives in this process.
+//! independently of the compositor. The pixel renderer lives in this process and drives
+//! both legacy `os.gui_paint` and upgraded `pixel-scene-v1` (`os.gui_submit`) frames.
 use abi::Errno;
 use os_gui_proto::*;
 use os_posix::socket::UnixStream;
@@ -9,12 +10,84 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::wasi::io::{AsRawFd, FromRawFd};
 use std::{cell::RefCell, time::Duration};
 type Result<T> = std::result::Result<T, Errno>;
+
+struct PixelSceneState {
+    generation: u32,
+    width: u32,
+    height: u32,
+    frame_id: u32,
+    in_flight: u32,
+    yaw: f32,
+    pitch: f32,
+    spin: f32,
+    mesh: PixelMeshId,
+    material: PixelMaterialMode,
+    dragging: bool,
+    last_ptr: Option<(i32, i32)>,
+}
+
+impl PixelSceneState {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            generation: 0,
+            width: width.max(1),
+            height: height.max(1),
+            frame_id: 0,
+            in_flight: 0,
+            yaw: 0.52,
+            pitch: 0.36,
+            spin: 0.40,
+            mesh: PixelMeshId::Torus,
+            material: PixelMaterialMode::Lit,
+            dragging: false,
+            last_ptr: None,
+        }
+    }
+
+    fn build_encoded_frame(&mut self) -> Option<(u32, Vec<u8>)> {
+        self.frame_id = self.frame_id.wrapping_add(1).max(1);
+        let fid = self.frame_id;
+        let w = self.width.clamp(1, MAX_PIXEL_SCENE_DIM);
+        let h = self.height.clamp(1, MAX_PIXEL_SCENE_DIM);
+        // Clear color `#297268` preserves pixel (1, 1) == [41, 114, 104, 255] across Software2d/WebGPU.
+        let clear = rgb24_to_rgba_f32(0x297268);
+        let vp = orbit_view_proj(w, h, self.yaw, self.pitch, 3.6);
+        let model = mat4_mul(
+            mat4_rotation_y(self.spin),
+            mat4_rotation_x(self.spin * 0.45 + 0.25),
+        );
+        let mut b = PixelSceneBuilder::new(fid, w, h, clear);
+        b.set_camera(vp, [0.55, 0.85, 0.65])
+            .set_transform(model)
+            .draw_mesh(self.mesh, self.material, self.spin);
+
+        // Bottom accent HUD bar (kept strictly below y = height * 0.82 so top-left (1,1) stays clear).
+        if w >= 80 && h >= 64 {
+            let wf = w as f32;
+            let hf = h as f32;
+            let bar_y = (hf - 22.0).max(hf * 0.82);
+            let bar_h = (hf - bar_y - 6.0).max(4.0);
+            b.draw_rect(12.0, bar_y, (wf - 24.0).max(16.0), bar_h, [0.157, 0.286, 0.251, 0.88]);
+            b.draw_line(
+                12.0,
+                bar_y,
+                (wf - 12.0).max(28.0),
+                bar_y,
+                [0.890, 0.741, 0.447, 0.92],
+            );
+        }
+
+        b.finish().encode().ok().map(|bytes| (fid, bytes))
+    }
+}
+
 struct Client {
     socket: UnixStream,
     id: SurfaceId,
     buf: Vec<u8>,
     simulate_loss: bool,
     received: std::collections::VecDeque<std::fs::File>,
+    scene: PixelSceneState,
 }
 thread_local! {static CLIENT:RefCell<Option<Client>>=const{RefCell::new(None)};}
 #[cfg(target_os = "wasi")]
@@ -22,7 +95,8 @@ thread_local! {static CLIENT:RefCell<Option<Client>>=const{RefCell::new(None)};}
 unsafe extern "C" {
     fn gui_dispatch() -> !;
     fn gui_paint(surface: u64, generation: u32, color: u32);
-    fn gui_resize(surface: u64, width: u32, height: u32);
+    fn gui_resize_gen(surface: u64, generation: u32, width: u32, height: u32);
+    fn gui_submit(surface: u64, generation: u32, frame_id: u32, ptr: *const u8, len: u32) -> i32;
 }
 fn send(socket: &UnixStream, req: &ClientReq) -> Result<()> {
     send_with_file(socket, req, None)
@@ -103,6 +177,34 @@ fn pixel_status(c: &Client, live_announcement: String) -> Result<()> {
         },
     )
 }
+fn submit_pixel_scene(c: &mut Client) {
+    if c.scene.generation == 0 || c.scene.in_flight >= MAX_PIXEL_SCENE_IN_FLIGHT as u32 {
+        return;
+    }
+    let Some((frame_id, bytes)) = c.scene.build_encoded_frame() else {
+        return;
+    };
+    #[cfg(target_os = "wasi")]
+    {
+        // SAFETY: `bytes` is a valid resident byte slice for the duration of this synchronous host call.
+        let rc = unsafe {
+            gui_submit(
+                c.id,
+                c.scene.generation,
+                frame_id,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            )
+        };
+        if rc == 0 {
+            c.scene.in_flight = c.scene.in_flight.saturating_add(1);
+        }
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        let _ = (frame_id, bytes);
+    }
+}
 fn tick<const PIXEL: bool>(c: &mut Client) -> Result<bool> {
     loop {
         match recv(
@@ -156,6 +258,24 @@ fn tick<const PIXEL: bool>(c: &mut Client) -> Result<bool> {
                 send(&c.socket, &ClientReq::Destroy { surface_id: c.id })?;
             }
             Ok(ClientEvent::Key { input, .. }) if PIXEL => {
+                match input.key.as_str() {
+                    "1" | "b" | "B" => {
+                        c.scene.mesh = match c.scene.mesh {
+                            PixelMeshId::Torus => PixelMeshId::Cube,
+                            PixelMeshId::Cube => PixelMeshId::Torus,
+                        };
+                        submit_pixel_scene(c);
+                    }
+                    "2" | "m" | "M" => {
+                        c.scene.material = c.scene.material.next();
+                        submit_pixel_scene(c);
+                    }
+                    " " => {
+                        c.scene.spin += 0.35;
+                        submit_pixel_scene(c);
+                    }
+                    _ => {}
+                }
                 pixel_status(c, format!("Key {}", input.key))?
             }
             Ok(ClientEvent::Pointer {
@@ -163,7 +283,33 @@ fn tick<const PIXEL: bool>(c: &mut Client) -> Result<bool> {
                 x,
                 y,
                 ..
-            }) if PIXEL => pixel_status(c, format!("Pointer at {x}, {y}"))?,
+            }) if PIXEL => {
+                c.scene.dragging = true;
+                c.scene.last_ptr = Some((x, y));
+                pixel_status(c, format!("Pointer at {x}, {y}"))?
+            }
+            Ok(ClientEvent::Pointer {
+                kind: PointerKind::Move,
+                x,
+                y,
+                ..
+            }) if PIXEL => {
+                if c.scene.dragging {
+                    if let Some((px, py)) = c.scene.last_ptr {
+                        c.scene.yaw -= (x - px) as f32 * 0.015;
+                        c.scene.pitch = (c.scene.pitch + (y - py) as f32 * 0.015).clamp(-1.35, 1.35);
+                        submit_pixel_scene(c);
+                    }
+                    c.scene.last_ptr = Some((x, y));
+                }
+            }
+            Ok(ClientEvent::Pointer {
+                kind: PointerKind::Up | PointerKind::Cancel,
+                ..
+            }) if PIXEL => {
+                c.scene.dragging = false;
+                c.scene.last_ptr = None;
+            }
             Ok(ClientEvent::Error {
                 errno: errno @ Errno::EIO,
             }) if PIXEL => pixel_status(c, format!("Renderer: {errno:?}"))?,
@@ -209,22 +355,46 @@ fn tick<const PIXEL: bool>(c: &mut Client) -> Result<bool> {
             }
             Ok(ClientEvent::Notification { .. }) => reply(c, "Notification sent".into())?,
             Ok(ClientEvent::Error { errno }) if !PIXEL => reply(c, format!("{errno:?}"))?,
-            #[cfg(target_os = "wasi")]
             Ok(ClientEvent::Configure {
                 surface_id,
                 width,
                 height,
                 ..
             }) if PIXEL => {
-                // SAFETY: the renderer resolves the surface inside this owner's Worker.
-                unsafe { gui_resize(surface_id, width, height) };
+                c.scene.width = width.max(1);
+                c.scene.height = height.max(1);
+                if c.scene.generation != 0 {
+                    #[cfg(target_os = "wasi")]
+                    // SAFETY: the renderer resolves the generation-pinned surface inside this owner.
+                    unsafe {
+                        gui_resize_gen(surface_id, c.scene.generation, c.scene.width, c.scene.height);
+                    }
+                    #[cfg(not(target_os = "wasi"))]
+                    let _ = surface_id;
+                    submit_pixel_scene(c);
+                }
+            }
+            Ok(ClientEvent::DeviceLost { .. }) if PIXEL => {
+                c.scene.generation = 0;
+                c.scene.in_flight = 0;
+            }
+            Ok(ClientEvent::FramePresented { generation, .. })
+            | Ok(ClientEvent::FrameDropped { generation, .. })
+                if PIXEL =>
+            {
+                if generation == c.scene.generation {
+                    c.scene.in_flight = c.scene.in_flight.saturating_sub(1);
+                }
             }
             Ok(ClientEvent::SurfaceReady { generation, .. }) if PIXEL => {
+                c.scene.generation = generation;
+                c.scene.in_flight = 0;
                 #[cfg(target_os = "wasi")]
-                // SAFETY: scalar inputs address only this process's current canvas.
+                // SAFETY: scalar inputs address only this process's current canvas generation.
                 unsafe {
                     gui_paint(c.id, generation, 0x297268);
                 }
+                submit_pixel_scene(c);
                 send(
                     &c.socket,
                     &ClientReq::SetA11y {
@@ -286,7 +456,7 @@ fn run<const PIXEL: bool>() -> Result<()> {
             &ClientReq::Hello {
                 versions: vec![1],
                 required: if PIXEL {
-                    vec!["pixel-input".into()]
+                    vec!["pixel-input".into(), PIXEL_SCENE_CAPABILITY.into()]
                 } else {
                     vec![]
                 },
@@ -428,6 +598,7 @@ fn run<const PIXEL: bool>() -> Result<()> {
         buf,
         received,
         simulate_loss: args.iter().any(|s| s == "--simulate-loss"),
+        scene: PixelSceneState::new(rect.width, rect.height),
     }));
     #[cfg(target_os = "wasi")]
     // SAFETY: non-returning event-loop handoff after installing thread-local client state.

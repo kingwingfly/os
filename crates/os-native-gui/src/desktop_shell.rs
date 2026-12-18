@@ -1676,6 +1676,21 @@ fn build_desktop_shell_js(ipc_token: &str, dispatch_hook: &str, initial_user: &s
           ctx.fillRect(0, 0, s.canvas.width, s.canvas.height);
           break;
         }}
+        case 'present-pixel-rgba': {{
+          const s = surfaces.get(cmd.surface_id);
+          if (!s?.canvas) break;
+          const w = Math.max(1, cmd.width | 0), h = Math.max(1, cmd.height | 0);
+          if (s.canvas.width !== w || s.canvas.height !== h) {{
+            s.canvas.width = w; s.canvas.height = h;
+          }}
+          const ctx = s.canvas.getContext('2d');
+          if (!ctx) break;
+          const raw = decodeBase64(cmd.pixels_b64 || '');
+          if (raw.length === w * h * 4) {{
+            ctx.putImageData(new ImageData(new Uint8ClampedArray(raw.buffer, raw.byteOffset, raw.byteLength), w, h), 0, 0);
+          }}
+          break;
+        }}
         case 'resize-pixel': {{
           const s = surfaces.get(cmd.surface_id);
           if (!s?.canvas) break;

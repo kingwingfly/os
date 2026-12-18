@@ -8,7 +8,7 @@ import { defaultDistDir } from '../scripts/paths.mjs';
 import { reservedShortcut, documentSource, documentFrame } from '../web/gui/document-frame.js';
 import { HostPresentationAdapter, gestureRect, dragStatistics } from '../web/gui/host-adapter.js';
 import { enqueueSeat } from '../web/gui/seat-queue.js';
-import { PixelSurface } from '../web/gui/pixel-surface.js';
+import { PixelSurface, decodePixelSceneV1 } from '../web/gui/pixel-surface.js';
 import { createMockStorage, loadEsbuild } from './support/browser-mocks.mjs';
 
 const sha = s => createHash('sha384').update(s).digest('hex');
@@ -425,6 +425,198 @@ test('G-08 a lost GPU context receives a fresh software canvas and stale loss is
   } finally { if (gpu) Object.defineProperty(navigator, 'gpu', gpu); else delete navigator.gpu; }
 });
 
+test('pixel-scene-v1 decoder, generation-pinned resize, and Canvas2D submit parity', async () => {
+  const events = [];
+  const draws = [];
+  const renderer = new PixelSurface(e => events.push(e));
+  const canvas = {
+    width: 320,
+    height: 240,
+    getContext() {
+      return {
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        fillRect(x, y, w, h) { draws.push(['rect', x, y, w, h, this.fillStyle]); },
+        beginPath() {},
+        moveTo() {},
+        lineTo() {},
+        closePath() {},
+        fill() { draws.push(['tri', this.fillStyle]); },
+        stroke() { draws.push(['stroke', this.strokeStyle]); },
+      };
+    },
+  };
+  await renderer.bind({ surface_id: 9, generation: 2, canvas, backend: 'software2d' });
+  assert.equal(events.at(-1).op, 'surface_ready');
+
+  // Stale generation resize MUST be ignored; matching generation resize MUST apply!
+  renderer.resize(9, 640, 480, 1);
+  assert.deepEqual([canvas.width, canvas.height], [320, 240]);
+  renderer.resize(9, 640, 480, 2);
+  assert.deepEqual([canvas.width, canvas.height], [640, 480]);
+
+  // Build valid minimal pixel-scene-v1 payload: BeginFrame + DrawMesh(Cube, Lit) + DrawRect + EndFrame
+  const buf = new ArrayBuffer(20 + 32 + 16 + 36 + 4);
+  const bytes = new Uint8Array(buf);
+  const dv = new DataView(buf);
+  bytes.set([0x4f, 0x53, 0x50, 0x53], 0); // "OSPS"
+  dv.setUint16(4, 1, true); // version 1
+  dv.setUint16(6, 0, true); // flags 0
+  dv.setUint32(8, 4, true); // 4 commands
+  dv.setUint32(12, 0, true); // 0 vertices
+  dv.setUint32(16, 0, true); // reserved 0
+  let pos = 20;
+  bytes[pos] = 1; pos += 4; // BeginFrame
+  dv.setUint32(pos, 7, true); dv.setUint32(pos + 4, 640, true); dv.setUint32(pos + 8, 480, true);
+  dv.setFloat32(pos + 12, 41 / 255, true); dv.setFloat32(pos + 16, 114 / 255, true);
+  dv.setFloat32(pos + 20, 104 / 255, true); dv.setFloat32(pos + 24, 1.0, true);
+  pos += 28;
+  bytes[pos] = 4; pos += 4; // DrawMesh
+  dv.setUint32(pos, 1, true); dv.setUint32(pos + 4, 0, true); dv.setFloat32(pos + 8, 0.5, true);
+  pos += 12;
+  bytes[pos] = 6; pos += 4; // DrawRect
+  dv.setFloat32(pos, 12, true); dv.setFloat32(pos + 4, 420, true);
+  dv.setFloat32(pos + 8, 120, true); dv.setFloat32(pos + 12, 24, true);
+  dv.setFloat32(pos + 16, 0.1, true); dv.setFloat32(pos + 20, 0.2, true);
+  dv.setFloat32(pos + 24, 0.3, true); dv.setFloat32(pos + 28, 0.9, true);
+  pos += 32;
+  bytes[pos] = 8; pos += 4; // EndFrame
+  assert.equal(pos, bytes.length);
+
+  assert.ok(decodePixelSceneV1(bytes, 7).frame);
+  // Stale generation submit rejected (-ESTALE = -72)
+  assert.equal(renderer.submit(9, 1, 7, bytes), -72);
+  // Matching generation succeeds & emits frame_presented
+  assert.equal(renderer.submit(9, 2, 7, bytes), 0);
+  assert.deepEqual(events.at(-1), { op: 'frame_presented', surface_id: 9, generation: 2, frame_id: 7 });
+  assert.equal(draws[0][0], 'rect');
+  assert.equal(draws[0][5], 'rgb(41,114,104)');
+  assert.ok(draws.some(d => d[0] === 'tri'));
+
+  // Oversized payload rejected (-E2BIG = -1)
+  assert.equal(renderer.submit(9, 2, 7, new Uint8Array(256 * 1024 + 1)), -1);
+  // NaN float in clear color rejected (-EINVAL = -28)
+  const badNan = bytes.slice();
+  new DataView(badNan.buffer).setFloat32(36, Number.NaN, true);
+  assert.equal(renderer.submit(9, 2, 7, badNan), -28);
+
+  // Aggregate triangle budget exceeded (8 torus draws = 18,432 tris > 16,384 -> -E2BIG = -1)
+  const heavyBuf = new ArrayBuffer(20 + 32 + 8 * 16 + 4);
+  const heavyBytes = new Uint8Array(heavyBuf);
+  const hdv = new DataView(heavyBuf);
+  heavyBytes.set([0x4f, 0x53, 0x50, 0x53], 0);
+  hdv.setUint16(4, 1, true); hdv.setUint16(6, 0, true);
+  hdv.setUint32(8, 10, true); hdv.setUint32(12, 0, true); hdv.setUint32(16, 0, true);
+  let hp = 20;
+  heavyBytes[hp] = 1; hp += 4;
+  hdv.setUint32(hp, 8, true); hdv.setUint32(hp + 4, 320, true); hdv.setUint32(hp + 8, 240, true);
+  hdv.setFloat32(hp + 12, 0, true); hdv.setFloat32(hp + 16, 0, true);
+  hdv.setFloat32(hp + 20, 0, true); hdv.setFloat32(hp + 24, 1, true);
+  hp += 28;
+  for (let k = 0; k < 8; k++) {
+    heavyBytes[hp] = 4; hp += 4;
+    hdv.setUint32(hp, 0, true); hdv.setUint32(hp + 4, 0, true); hdv.setFloat32(hp + 8, 0, true);
+    hp += 12;
+  }
+  heavyBytes[hp] = 8;
+  assert.equal(renderer.submit(9, 2, 8, heavyBytes), -1);
+
+  // Stale generation resize after dispose MUST NOT poison desiredSizes for the replacement canvas!
+  renderer.dispose({ surface_id: 9, generation: 2, retainSize: true });
+  renderer.resize(9, 123, 123, 2);
+  assert.deepEqual(renderer.desiredSizes.get(9), { width: 640, height: 480 });
+  const replCanvas = { width: 100, height: 100, getContext: canvas.getContext };
+  await renderer.bind({ surface_id: 9, generation: 3, canvas: replCanvas, backend: 'software2d' });
+  assert.deepEqual([replCanvas.width, replCanvas.height], [640, 480]);
+});
+
+test('pixel-scene-v1 async WebGPU queue.onSubmittedWorkDone enforces max 2 in-flight frames', async () => {
+  const events = [], gpu = Object.getOwnPropertyDescriptor(navigator, 'gpu');
+  const pendingResolvers = [];
+  const device = {
+    lost: new Promise(() => {}),
+    destroy() {},
+    createCommandEncoder() {
+      return {
+        beginRenderPass() { return { end() {} }; },
+        finish() { return {}; },
+      };
+    },
+    queue: {
+      submit() {},
+      onSubmittedWorkDone() {
+        return new Promise(resolve => { pendingResolvers.push(resolve); });
+      },
+    },
+  };
+  Object.defineProperty(navigator, 'gpu', {
+    configurable: true,
+    value: {
+      requestAdapter: async () => ({ requestDevice: async () => device }),
+      getPreferredCanvasFormat: () => 'bgra8unorm',
+    },
+  });
+  try {
+    const renderer = new PixelSurface(e => events.push(e));
+    const canvas = {
+      width: 320, height: 240,
+      getContext(type) {
+        if (type === 'webgpu') {
+          return {
+            configure() {},
+            getCurrentTexture() { return { createView() { return {}; } }; },
+          };
+        }
+        return null;
+      },
+    };
+    await renderer.bind({ surface_id: 11, generation: 1, canvas, backend: 'web_gpu' });
+    events.length = 0;
+
+    const makeFrame = fid => {
+      const b = new ArrayBuffer(20 + 32 + 4);
+      const u = new Uint8Array(b);
+      const d = new DataView(b);
+      u.set([0x4f, 0x53, 0x50, 0x53], 0);
+      d.setUint16(4, 1, true); d.setUint32(8, 2, true);
+      u[20] = 1; d.setUint32(24, fid, true); d.setUint32(28, 320, true); d.setUint32(32, 240, true);
+      d.setFloat32(48, 1.0, true);
+      u[52] = 8;
+      return u;
+    };
+
+    assert.equal(renderer.submit(11, 1, 1, makeFrame(1)), 0);
+    assert.equal(renderer.submit(11, 1, 2, makeFrame(2)), 0);
+    // 2 frames still pending on GPU -> 3rd submission MUST fail with -EAGAIN (-6) + frame_dropped!
+    assert.equal(renderer.submit(11, 1, 3, makeFrame(3)), -6);
+    assert.deepEqual(events.at(-1), {
+      op: 'frame_dropped', surface_id: 11, generation: 1, frame_id: 3, reason: 'in_flight_limit',
+    });
+    assert.equal(pendingResolvers.length, 2);
+
+    // Completing GPU work #1 frees a slot and reports frame_presented #1!
+    pendingResolvers.shift()();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(events.at(-1), { op: 'frame_presented', surface_id: 11, generation: 1, frame_id: 1 });
+
+    // Frame 3 is now admitted!
+    assert.equal(renderer.submit(11, 1, 3, makeFrame(3)), 0);
+    assert.equal(pendingResolvers.length, 2);
+
+    // Disposing surface fences any late GPU completions so zero stale events leak!
+    const countBeforeDispose = events.length;
+    renderer.dispose({ surface_id: 11, generation: 1 });
+    while (pendingResolvers.length) pendingResolvers.shift()();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(events.length, countBeforeDispose);
+  } finally {
+    if (gpu) Object.defineProperty(navigator, 'gpu', gpu); else delete navigator.gpu;
+  }
+});
+
 test('packaged service modules expose only their own GUI entry points', async () => {
   const distDir = defaultDistDir();
   const guests = (await readdir(join(distDir, 'usr/bin'))).filter(name => name.endsWith('.wasm')).map(name => name.slice(0, -5));
@@ -433,7 +625,7 @@ test('packaged service modules expose only their own GUI entry points', async ()
     const module = await WebAssembly.compile(await readFile(join(distDir, 'usr/bin', name + '.wasm')));
     const imports = WebAssembly.Module.imports(module).filter(i => i.name.startsWith('gui_') || i.module.startsWith('gui')).map(i => i.module + '.' + i.name).sort();
     const exports = WebAssembly.Module.exports(module).filter(e => e.name.startsWith('gui_')).map(e => e.name);
-    assert.deepEqual(imports, name === 'gui-sample-pixel' ? ['os.gui_dispatch','os.gui_paint','os.gui_resize'] : name === 'gui-sample-doc' ? ['os.gui_dispatch'] : [], name);
+    assert.deepEqual(imports, name === 'gui-sample-pixel' ? ['os.gui_dispatch','os.gui_paint','os.gui_resize_gen','os.gui_submit'] : name === 'gui-sample-doc' ? ['os.gui_dispatch'] : [], name);
     assert.deepEqual(exports, name.startsWith('gui-sample-') ? ['gui_client_tick'] : [], name);
   }
   const bundleRaw = await readFile(join(distDir, 'usr/share/gui/terminal/terminal.json'));
