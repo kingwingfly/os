@@ -120,8 +120,10 @@ pub const SIGNING_DOMAIN_KERNEL_V4: &str = "os.kernel.v4";
 pub const SIGNING_DOMAIN_CATALOG_DDI_V4: &str = "os.catalog.ddi.v4";
 /// v4 dual-signature signing context (`ctx = domain.as_bytes()`) for `ColdRootDelegationV4` transcripts.
 pub const SIGNING_DOMAIN_DELEGATION_V4: &str = "os.delegation.v4";
+/// Dual-signature signing context (`ctx = domain.as_bytes()`) for package repository indexes (`os.pkg.index.v1`).
+pub const SIGNING_DOMAIN_PKG_INDEX: &str = "os.pkg.index.v1";
 
-/// Returns `true` for any of the 6 pure-PQC v4 dual-signature domains.
+/// Returns `true` for any pure-PQC dual-signature domain.
 pub fn is_v4_signing_domain(domain: &str) -> bool {
     matches!(
         domain,
@@ -131,6 +133,7 @@ pub fn is_v4_signing_domain(domain: &str) -> bool {
             | SIGNING_DOMAIN_KERNEL_V4
             | SIGNING_DOMAIN_CATALOG_DDI_V4
             | SIGNING_DOMAIN_DELEGATION_V4
+            | SIGNING_DOMAIN_PKG_INDEX
     )
 }
 
@@ -1837,7 +1840,181 @@ impl std::fmt::Display for CatalogScope {
     }
 }
 
-/// Discoverable Disk Image (DDI) kind in the Phase 3 catalog.
+/// Returns `true` when `path` MUST be rejected inside an immutable `DdiKind::App` image.
+///
+/// App DDIs are mounted strictly read-only (`nodev,nosuid`) inside a private launch mount
+/// namespace and NEVER overlay `/usr` or `/etc`. Rejects invalid paths, protected OS identity/trust
+/// paths, whiteout/opaque markers, and any path attempting to supply host `/etc`, `/usr`, `/boot`,
+/// `/dev`, `/proc`, `/sys`, `/run`, or `/var` trees (apps live under `/app`, `/share`, `/bin`,
+/// `/lib`, `/assets`, `/manifest.json`, or `/` root).
+pub fn is_forbidden_app_path(path: &str) -> bool {
+    if !valid_path(path) {
+        return true;
+    }
+    if path == "/" {
+        return false;
+    }
+    if protected(path)
+        || is_protected_ancestor(path)
+        || has_forbidden_whiteout_or_opaque(path, true)
+    {
+        return true;
+    }
+    below(path, "/etc")
+        || below(path, "/usr")
+        || below(path, "/boot")
+        || below(path, "/dev")
+        || below(path, "/proc")
+        || below(path, "/sys")
+        || below(path, "/run")
+        || below(path, "/var")
+        || below(path, "/root")
+        || below(path, "/home")
+}
+
+/// Returns `true` when a symlink at `link_path -> target` inside an immutable `DdiKind::App` image
+/// MUST be rejected (escapes app root, targets a forbidden/host path, or targets a whiteout).
+pub fn is_forbidden_app_symlink(link_path: &str, target: &str) -> bool {
+    if is_forbidden_app_path(link_path)
+        || target.is_empty()
+        || target.len() > 4096
+        || target.contains('\0')
+    {
+        return true;
+    }
+    let mut parts: Vec<&str> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        let dir = parent(link_path);
+        if dir == "/" {
+            Vec::new()
+        } else {
+            dir[1..].split('/').collect()
+        }
+    };
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return true;
+                }
+            }
+            name => {
+                if name.len() > 255 {
+                    return true;
+                }
+                parts.push(name);
+            }
+        }
+    }
+    let resolved = if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    };
+    resolved == "/"
+        || is_forbidden_app_path(&resolved)
+        || has_forbidden_whiteout_or_opaque(&resolved, true)
+}
+
+/// Iteratively audit all symlinks inside an immutable `DdiKind::App` tree against root escapes,
+/// loops (`> 40` hops), forbidden host paths, and whiteout markers.
+pub fn audit_app_tree_symlinks<'a, I>(symlinks: I) -> Result<()>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut map: BTreeMap<&'a str, &'a str> = BTreeMap::new();
+    for (link_path, target) in symlinks {
+        if is_forbidden_app_symlink(link_path, target) {
+            return Err(Error(format!(
+                "forbidden app symlink '{link_path}' -> '{target}'"
+            )));
+        }
+        if map.insert(link_path, target).is_some() {
+            return Err(Error(format!("duplicate app symlink entry '{link_path}'")));
+        }
+    }
+    for &link_path in map.keys() {
+        let mut anc = parent(link_path);
+        while anc != "/" {
+            if map.contains_key(anc) {
+                return Err(Error(format!(
+                    "app symlink '{link_path}' lies beneath symlink ancestor '{anc}'"
+                )));
+            }
+            anc = parent(anc);
+        }
+    }
+    for &link_path in map.keys() {
+        let mut todo: std::collections::VecDeque<String> = link_path[1..]
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let mut parts: Vec<String> = Vec::new();
+        let mut hops: usize = 0;
+        while let Some(seg) = todo.pop_front() {
+            match seg.as_str() {
+                "" | "." => continue,
+                ".." => {
+                    if parts.pop().is_none() {
+                        return Err(Error(format!(
+                            "app symlink '{link_path}' escapes app filesystem root"
+                        )));
+                    }
+                    continue;
+                }
+                name => {
+                    if name.len() > 255 || name.contains('\0') {
+                        return Err(Error(format!(
+                            "app symlink '{link_path}' contains invalid component"
+                        )));
+                    }
+                    parts.push(name.to_string());
+                }
+            }
+            let current = format!("/{}", parts.join("/"));
+            if let Some(&target) = map.get(current.as_str()) {
+                hops += 1;
+                if hops > 40 {
+                    return Err(Error(format!(
+                        "app symlink '{link_path}' exceeds maximum hop depth (loop)"
+                    )));
+                }
+                if target.is_empty() || target.len() > 4096 || target.contains('\0') {
+                    return Err(Error(format!(
+                        "app symlink '{link_path}' expands invalid target"
+                    )));
+                }
+                parts.pop();
+                if target.starts_with('/') {
+                    parts.clear();
+                }
+                for tseg in target.split('/').rev() {
+                    todo.push_front(tseg.to_string());
+                }
+            } else if !todo.is_empty() && is_forbidden_app_path(&current) {
+                return Err(Error(format!(
+                    "app symlink '{link_path}' traverses forbidden intermediate path '{current}'"
+                )));
+            }
+        }
+        let resolved = if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        };
+        if resolved == "/" || is_forbidden_app_path(&resolved) {
+            return Err(Error(format!(
+                "app symlink '{link_path}' physically resolves to forbidden target '{resolved}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Discoverable Disk Image (DDI) kind in the catalog and package system.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum DdiKind {
@@ -1845,6 +2022,7 @@ pub enum DdiKind {
     Boot,
     Sysext,
     Confext,
+    App,
     Home,
 }
 
@@ -1855,6 +2033,7 @@ impl DdiKind {
             Self::Boot => "boot",
             Self::Sysext => "sysext",
             Self::Confext => "confext",
+            Self::App => "app",
             Self::Home => "home",
         }
     }
@@ -1865,6 +2044,7 @@ impl DdiKind {
             "boot" => Ok(Self::Boot),
             "sysext" => Ok(Self::Sysext),
             "confext" => Ok(Self::Confext),
+            "app" => Ok(Self::App),
             "home" => Ok(Self::Home),
             _ => Err(Error(format!("unsupported DDI kind '{raw}'"))),
         }
@@ -2235,6 +2415,57 @@ pub fn verify_local_extension_manifest_v4(
         matches!(expected_kind, DdiKind::Sysext | DdiKind::Confext),
         "local extension verification requires sysext or confext DDI kind",
     )?;
+    verify_local_ddi_manifest_inner(
+        manifest_json,
+        signature_json,
+        expected_kind,
+        expected_slug,
+        expected_root_digest_sha384,
+        trust,
+        delegation_json,
+        publisher_pins,
+        now,
+    )
+}
+
+/// Strictly verify a local dual-signed immutable `DdiKind::App` manifest and detached
+/// `ML-DSA-87 + SLH-DSA-SHA2-256s` signature without any signing code (`default-features = false`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_local_app_manifest_v4(
+    manifest_json: &[u8],
+    signature_json: &[u8],
+    expected_slug: &str,
+    expected_root_digest_sha384: &str,
+    trust: &Trust,
+    delegation_json: Option<&[u8]>,
+    publisher_pins: &[PublisherPin],
+    now: u64,
+) -> Result<(CatalogDdiManifestV4, String, String)> {
+    verify_local_ddi_manifest_inner(
+        manifest_json,
+        signature_json,
+        DdiKind::App,
+        expected_slug,
+        expected_root_digest_sha384,
+        trust,
+        delegation_json,
+        publisher_pins,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_local_ddi_manifest_inner(
+    manifest_json: &[u8],
+    signature_json: &[u8],
+    expected_kind: DdiKind,
+    expected_slug: &str,
+    expected_root_digest_sha384: &str,
+    trust: &Trust,
+    delegation_json: Option<&[u8]>,
+    publisher_pins: &[PublisherPin],
+    now: u64,
+) -> Result<(CatalogDdiManifestV4, String, String)> {
     require(
         valid_catalog_slug(expected_slug),
         "invalid expected extension slug",

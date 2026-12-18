@@ -2887,6 +2887,358 @@ pub fn resolve_mapper_device(
 }
 
 // ============================================================================
+// Shared Cold-Boot `VerifiedBootPlan` (pacstrap, Stage 0/1, os-native)
+// ============================================================================
+
+/// Current schema version for [`VerifiedBootPlan`].
+pub const VERIFIED_BOOT_PLAN_VERSION: u32 = 1;
+/// Canonical ESP path where `pacstrap` records its validated [`VerifiedBootPlan`].
+pub const VERIFIED_BOOT_PLAN_ESP_REL: &str = "loader/verified-boot-plan.json";
+
+/// Validate an `os.usr=` selector supported by Stage 1/2 boot (`"current"`, `"release-v2"`,
+/// `"os-usr"`, or `"release:<token>"`). Unsupported `"sha384:..."`, legacy `"sha256:..."`, and
+/// `"none"` are rejected for cold-boot Amutable plans.
+pub fn is_valid_usr_image_spec(spec: &str) -> bool {
+    if matches!(spec, OS_USR_IMAGE_CURRENT | "release-v2" | "os-usr") {
+        return true;
+    }
+    if let Some(tok) = spec.strip_prefix("release:") {
+        return !tok.is_empty()
+            && tok.len() <= 128
+            && tok.as_bytes()[0].is_ascii_alphanumeric()
+            && !tok.contains("..")
+            && tok
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    }
+    false
+}
+
+/// Shared cold-boot verification plan proving that a target ESP + root volume/subvolume + optional
+/// LUKS2 `crypttab` + verified UKI/kernel + BLS Type #1 entry form a genuinely cold-bootable
+/// Amutable system across both browser Stage 0/1 and native `os-native`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedBootPlan {
+    pub version: u32,
+    pub deployment_id: String,
+    pub bls_entry_id: String,
+    pub qualified_id: String,
+    pub root_target: RootTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_volume_uuid: Option<String>,
+    pub subvol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_root_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esp_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_manifest_sha384: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_usr_sha384: Option<String>,
+    pub kernel_path: String,
+    pub kernel_desc_sha384: String,
+    pub wasm_sha384: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initramfs_sha384: Option<String>,
+    pub effective_cmdline: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cryptroot_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cryptroot_luks_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_ddis: Vec<String>,
+    pub init_path: String,
+}
+
+impl VerifiedBootPlan {
+    /// Validate structural, digest, subvolume, cryptroot, and command-line invariants.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != VERIFIED_BOOT_PLAN_VERSION {
+            return Err(format!(
+                "unsupported VerifiedBootPlan version {} (expected {VERIFIED_BOOT_PLAN_VERSION})",
+                self.version
+            ));
+        }
+        if self.deployment_id.trim().is_empty()
+            || self.deployment_id.len() > 128
+            || self.deployment_id.chars().any(char::is_control)
+        {
+            return Err("invalid VerifiedBootPlan deployment_id".into());
+        }
+        if !valid_bls_entry_id(&self.bls_entry_id) {
+            return Err(format!(
+                "invalid VerifiedBootPlan bls_entry_id '{}'",
+                self.bls_entry_id
+            ));
+        }
+        let (_src, entry_id) = parse_qualified_bls_id(&self.qualified_id)?;
+        if entry_id != self.bls_entry_id {
+            return Err(format!(
+                "VerifiedBootPlan qualified_id '{}' disagrees with bls_entry_id '{}'",
+                self.qualified_id, self.bls_entry_id
+            ));
+        }
+        if !valid_boot_abs_path(&self.kernel_path) {
+            return Err(format!(
+                "invalid VerifiedBootPlan kernel_path '{}'",
+                self.kernel_path
+            ));
+        }
+        if !valid_boot_abs_path(&self.init_path) {
+            return Err(format!(
+                "invalid VerifiedBootPlan init_path '{}'",
+                self.init_path
+            ));
+        }
+        if self.subvol.is_empty()
+            || self.subvol.len() > 128
+            || self.subvol.contains(['/', '\\', '\0', ','])
+            || self.subvol.chars().any(char::is_control)
+        {
+            return Err(format!("invalid VerifiedBootPlan subvol '{}'", self.subvol));
+        }
+        if !is_lower_hex_sha384(&self.kernel_desc_sha384) {
+            return Err("VerifiedBootPlan kernel_desc_sha384 must be 96 lowercase hex chars".into());
+        }
+        if !is_lower_hex_sha384(&self.wasm_sha384) {
+            return Err("VerifiedBootPlan wasm_sha384 must be 96 lowercase hex chars".into());
+        }
+        if let Some(ref sha) = self.initramfs_sha384
+            && !is_lower_hex_sha384(sha)
+        {
+            return Err("VerifiedBootPlan initramfs_sha384 must be 96 lowercase hex chars".into());
+        }
+        if let Some(ref sha) = self.expected_root_digest
+            && !is_lower_hex_sha384(sha)
+        {
+            return Err(
+                "VerifiedBootPlan expected_root_digest must be 96 lowercase hex chars".into(),
+            );
+        }
+        if let Some(ref sha) = self.release_manifest_sha384
+            && !is_lower_hex_sha384(sha)
+        {
+            return Err(
+                "VerifiedBootPlan release_manifest_sha384 must be 96 lowercase hex chars".into(),
+            );
+        }
+        if let Some(ref sha) = self.base_usr_sha384
+            && !is_lower_hex_sha384(sha)
+        {
+            return Err("VerifiedBootPlan base_usr_sha384 must be 96 lowercase hex chars".into());
+        }
+        if !valid_boot_cmdline(&self.effective_cmdline) || self.effective_cmdline.trim().is_empty()
+        {
+            return Err("invalid VerifiedBootPlan effective_cmdline".into());
+        }
+        let parsed_root = parse_root_target_from_cmdline(&self.effective_cmdline)?;
+        if parsed_root != self.root_target {
+            return Err("VerifiedBootPlan effective_cmdline root target disagrees with root_target".into());
+        }
+        if let RootTarget::CowfsLocal {
+            ref volume_uuid,
+            ref subvol,
+            read_only,
+        } = self.root_target
+        {
+            if !read_only {
+                return Err(
+                    "VerifiedBootPlan local root must specify read-only ('ro') Amutable root mount"
+                        .into(),
+                );
+            }
+            if subvol != &self.subvol {
+                return Err(format!(
+                    "VerifiedBootPlan subvol '{}' disagrees with root_target subvol '{subvol}'",
+                    self.subvol
+                ));
+            }
+            if volume_uuid != &self.root_volume_uuid {
+                return Err(
+                    "VerifiedBootPlan root_volume_uuid disagrees with root_target volume_uuid"
+                        .into(),
+                );
+            }
+        }
+        if parse_init_from_cmdline(&self.effective_cmdline) != self.init_path {
+            return Err(
+                "VerifiedBootPlan effective_cmdline init= disagrees with init_path".into(),
+            );
+        }
+        if let Some(usr_spec) = cmdline_param(&self.effective_cmdline, "os.usr") {
+            if !is_valid_usr_image_spec(&usr_spec) {
+                return Err(format!(
+                    "VerifiedBootPlan effective_cmdline has invalid os.usr='{usr_spec}'"
+                ));
+            }
+        }
+        match (&self.cryptroot_name, &self.cryptroot_luks_uuid) {
+            (Some(mapper), Some(luks_uuid)) => {
+                if !valid_mapper_name(mapper) {
+                    return Err(format!("invalid cryptroot_name '{mapper}'"));
+                }
+                if luks_uuid.trim().is_empty()
+                    || luks_uuid.len() > 128
+                    || luks_uuid.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err(format!("invalid cryptroot_luks_uuid '{luks_uuid}'"));
+                }
+                let rd_luks = parse_rd_luks_from_cmdline(&self.effective_cmdline);
+                let expected_dev = format!("UUID={luks_uuid}");
+                let has_binding = rd_luks.iter().any(|(dev, name)| {
+                    name == mapper && (dev == luks_uuid || dev == &expected_dev)
+                });
+                if !has_binding {
+                    return Err(format!(
+                        "VerifiedBootPlan effective_cmdline missing rd.luks.name={luks_uuid}={mapper} for encrypted root"
+                    ));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(
+                    "VerifiedBootPlan cryptroot_name and cryptroot_luks_uuid must either both be set or both be absent"
+                        .into(),
+                );
+            }
+        }
+        if self.staged_ddis.len() > 256 {
+            return Err("VerifiedBootPlan staged_ddis exceeds limit (256)".into());
+        }
+        for ddi in &self.staged_ddis {
+            if ddi.trim().is_empty() || ddi.len() > 256 || ddi.chars().any(char::is_control) {
+                return Err(format!("invalid staged DDI entry '{ddi}'"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Cross-verify this plan against actual on-disk target ESP BLS entry, verified kernel/UKI
+    /// descriptor, target `/etc/fstab`, and optional `/etc/crypttab`.
+    pub fn verify_with_descriptors(
+        &self,
+        entry: &BlsEntry,
+        kernel: &WasmKernelDescriptor,
+        fstab_text: &str,
+        crypttab_text: Option<&str>,
+    ) -> Result<(), String> {
+        self.validate()?;
+        kernel.validate()?;
+        if entry.id != self.bls_entry_id {
+            return Err(format!(
+                "BLS entry id '{}' disagrees with VerifiedBootPlan '{}'",
+                entry.id, self.bls_entry_id
+            ));
+        }
+        let norm_entry_linux = if entry.linux.starts_with('/') {
+            entry.linux.clone()
+        } else {
+            format!("/{}", entry.linux)
+        };
+        if norm_entry_linux != self.kernel_path {
+            return Err(format!(
+                "BLS entry linux '{}' disagrees with VerifiedBootPlan kernel_path '{}'",
+                entry.linux, self.kernel_path
+            ));
+        }
+        if kernel.sha384 != self.wasm_sha384 {
+            return Err(format!(
+                "kernel descriptor sha384 '{}' disagrees with VerifiedBootPlan '{}'",
+                kernel.sha384, self.wasm_sha384
+            ));
+        }
+        if self.initramfs_sha384.is_some() && kernel.initramfs_sha384 != self.initramfs_sha384 {
+            return Err(
+                "kernel descriptor initramfs_sha384 disagrees with VerifiedBootPlan".into(),
+            );
+        }
+        if kernel.initramfs_sha384.is_some()
+            && entry.initrd.is_empty()
+            && kernel.initramfs.is_none()
+        {
+            return Err(
+                "kernel descriptor binds initramfs_sha384 but BLS entry/kernel declares no initrd path"
+                    .into(),
+            );
+        }
+        if kernel.is_uki() {
+            check_uki_requested_root_conflict(entry, kernel, None, false)?;
+            verify_uki_cmdline_authority(kernel, &self.effective_cmdline)?;
+            if let (Some(desc_root), Some(plan_root)) = (
+                kernel.expected_root_sha384.as_deref(),
+                self.expected_root_digest.as_deref(),
+            ) && desc_root != plan_root
+            {
+                return Err(format!(
+                    "root-bound UKI expected_root_sha384 '{desc_root}' disagrees with target root digest '{plan_root}'"
+                ));
+            }
+        }
+        let fstab = parse_fstab(fstab_text);
+        let root_entry = fstab
+            .iter()
+            .find(|e| e.file == "/")
+            .ok_or_else(|| "target /etc/fstab missing '/' root mount entry".to_string())?;
+        if root_entry.vfstype == "cowfs" {
+            let parsed_opts = root_entry.parsed_options();
+            let subvol_ok = parsed_opts
+                .raw_tokens
+                .iter()
+                .any(|t| t == &format!("subvol={}", self.subvol) || t == &format!("subvol=/{}", self.subvol));
+            if !subvol_ok {
+                return Err(format!(
+                    "target /etc/fstab '/' entry options '{}' missing subvol={}",
+                    root_entry.options, self.subvol
+                ));
+            }
+            if let Some(ref vol_uuid) = self.root_volume_uuid {
+                let expected_uuid_spec = format!("UUID={vol_uuid}");
+                if root_entry.spec != expected_uuid_spec && root_entry.spec != "UUID=auto" {
+                    return Err(format!(
+                        "target /etc/fstab '/' spec '{}' disagrees with root_volume_uuid '{}'",
+                        root_entry.spec, vol_uuid
+                    ));
+                }
+            }
+        }
+        let boot_entry = fstab
+            .iter()
+            .find(|e| e.file == BOOT_DIR)
+            .ok_or_else(|| "target /etc/fstab missing '/boot' ESP mount entry".to_string())?;
+        if let Some(ref esp_uuid) = self.esp_uuid {
+            let expected_esp = format!("UUID={esp_uuid}");
+            if boot_entry.spec != expected_esp {
+                return Err(format!(
+                    "target /etc/fstab '/boot' spec '{}' disagrees with VerifiedBootPlan esp_uuid '{}'",
+                    boot_entry.spec, esp_uuid
+                ));
+            }
+        }
+        if let Some(ct_text) = crypttab_text {
+            let entries = parse_crypttab_strict(ct_text)?;
+            if let (Some(mapper), Some(luks_uuid)) = (
+                self.cryptroot_name.as_deref(),
+                self.cryptroot_luks_uuid.as_deref(),
+            ) {
+                let expected_dev = format!("UUID={luks_uuid}");
+                let matched = entries.iter().any(|e| {
+                    e.name == mapper && (e.device == expected_dev || e.device == luks_uuid)
+                });
+                if !matched {
+                    return Err(format!(
+                        "target /etc/crypttab missing LUKS2 mapping '{mapper}' -> '{expected_dev}'"
+                    ));
+                }
+            }
+        } else if self.cryptroot_name.is_some() {
+            return Err("VerifiedBootPlan requires /etc/crypttab for encrypted root".into());
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
 // Unit Tests
 // ============================================================================
 
@@ -4150,5 +4502,96 @@ data /var/lib/data.luks /etc/cryptsetup-keys.d/data.key luks2,allow-discards,tri
         );
         assert_eq!(compare_vpick_version("1.09", "1.10"), Ordering::Less);
         assert_eq!(compare_vpick_version("1.a", "1.0"), Ordering::Less);
+    }
+
+    #[test]
+    fn verified_boot_plan_validation_and_cold_boot_cross_checks() {
+        let wasm_sha = os_sha256::sha384_hex(b"wasm-kernel");
+        let initrd_sha = os_sha256::sha384_hex(b"initrd");
+        let base_usr_sha = os_sha256::sha384_hex(b"base-usr");
+        let kernel = default_kernel_descriptor_with_digests("2.1.0", &wasm_sha, &initrd_sha);
+        let kernel_bytes = serde_json::to_vec(&kernel).unwrap();
+        let kernel_desc_sha = os_sha256::sha384_hex(&kernel_bytes);
+        let vol_uuid = "11111111-2222-4333-8444-555555555555";
+        let luks_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let opts = format!(
+            "root=cowfs:UUID={vol_uuid} ro rootflags=subvol=@ rd.luks.name={luks_uuid}=cryptroot os.usr={OS_USR_IMAGE_CURRENT} init=/usr/bin/init"
+        );
+        let bls = BlsEntry {
+            id: "os-local.conf".into(),
+            source: BlsEntrySource::Local,
+            qualified_id: "local:os-local.conf".into(),
+            title: "OS 2.1.0".into(),
+            version: Some("2.1.0".into()),
+            machine_id: None,
+            sort_key: Some("os".into()),
+            linux: "/vmlinuz-os-wasm".into(),
+            initrd: vec!["/initramfs-os.img".into()],
+            options: vec![opts.clone()],
+            architecture: None,
+        };
+        let eff_cmd =
+            resolve_effective_cmdline_with_kernel(&bls, Some(&kernel), None).unwrap();
+        let plan = VerifiedBootPlan {
+            version: VERIFIED_BOOT_PLAN_VERSION,
+            deployment_id: "pacstrap-1".into(),
+            bls_entry_id: "os-local.conf".into(),
+            qualified_id: "local:os-local.conf".into(),
+            kernel_path: "/vmlinuz-os-wasm".into(),
+            kernel_desc_sha384: kernel_desc_sha,
+            wasm_sha384: wasm_sha,
+            initramfs_sha384: Some(initrd_sha),
+            expected_root_digest: None,
+            effective_cmdline: eff_cmd,
+            root_target: parse_root_target_from_cmdline(&opts).unwrap(),
+            root_volume_uuid: Some(vol_uuid.into()),
+            subvol: "@".into(),
+            esp_uuid: Some("1234-ABCD".into()),
+            cryptroot_name: Some("cryptroot".into()),
+            cryptroot_luks_uuid: Some(luks_uuid.into()),
+            init_path: "/usr/bin/init".into(),
+            release_manifest_sha384: None,
+            base_usr_sha384: Some(base_usr_sha),
+            staged_ddis: vec!["base@2.1.0".into()],
+        };
+        let fstab = format!(
+            "UUID={vol_uuid} / cowfs ro,relatime,subvol=@ 0 1\nUUID=1234-ABCD /boot vfat defaults 0 2\n"
+        );
+        let crypttab = format!("cryptroot UUID={luks_uuid} none luks\n");
+        plan.verify_with_descriptors(&bls, &kernel, &fstab, Some(&crypttab))
+            .unwrap();
+
+        // Unknown JSON field rejected.
+        let mut val = serde_json::to_value(&plan).unwrap();
+        val["unexpected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<VerifiedBootPlan>(val).is_err());
+
+        // Mutable rw root rejected.
+        let mut rw_plan = plan.clone();
+        rw_plan.effective_cmdline = rw_plan.effective_cmdline.replace(" ro ", " rw ");
+        rw_plan.root_target = parse_root_target_from_cmdline(&rw_plan.effective_cmdline).unwrap();
+        assert!(rw_plan.validate().is_err());
+
+        // Missing rd.luks.name binding rejected.
+        let mut bad_luks = plan.clone();
+        bad_luks.effective_cmdline = bad_luks
+            .effective_cmdline
+            .replace(&format!(" rd.luks.name={luks_uuid}=cryptroot"), "");
+        assert!(bad_luks.validate().is_err());
+
+        // Wrong fstab subvol rejected.
+        let bad_fstab = format!(
+            "UUID={vol_uuid} / cowfs ro,relatime,subvol=@wrong 0 1\nUUID=1234-ABCD /boot vfat defaults 0 2\n"
+        );
+        assert!(
+            plan.verify_with_descriptors(&bls, &kernel, &bad_fstab, Some(&crypttab))
+                .is_err()
+        );
+
+        // Missing crypttab when cryptroot_name is set rejected.
+        assert!(
+            plan.verify_with_descriptors(&bls, &kernel, &fstab, None)
+                .is_err()
+        );
     }
 }

@@ -21,6 +21,7 @@ os-sha256 = { path = "../sha256" }
 os-posix = { path = "../posix" }
 os-cli = { path = "../os-cli" }
 os-core = { path = "../core" }
+os-package = { path = "../package" }
 os-text = { path = "../os-text" }
 os-userland = { path = "../userland" }
 os-varlink = { path = "../varlink" }
@@ -36,3 +37,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 cowtree = { package = "os-cowtree", path = "../cowtree", features = ["test-store"] }
+os-image = { path = "../image", features = ["signing"] }
+os-package = { path = "../package", features = ["signing"] }
+slh-dsa = { workspace = true, features = ["zeroize"] }

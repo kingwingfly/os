@@ -62,6 +62,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const DEFAULT_CACHE_DIR: &str = "/var/cache/sysupdate";
 pub const DEFAULT_EXTENSIONS_DIR: &str = "/var/lib/extensions";
 pub const DEFAULT_CONFEXTS_DIR: &str = "/var/lib/confexts";
+pub const DEFAULT_APPS_DIR: &str = "/var/lib/apps";
 pub const DEFAULT_MACHINES_DIR: &str = "/var/lib/machines";
 pub const DEFAULT_ESP_DIR: &str = "/boot";
 pub const DEFAULT_PUBLISHER_PINS_PATH: &str = "/etc/os-trust/publisher-pins.json";
@@ -111,13 +112,13 @@ Commands:
 
 Options:
   --source SPEC          official | org:<slug> | dir:<PATH>
-  --transfer-dir DIR     local/airgapped transfer directory containing feed.json + signed v4 DDIs
+  --transfer-dir DIR     local/airgapped transfer directory containing feed.json + dual-signed DDIs
   --cache-file PATH      override cached feed file (default /var/cache/sysupdate/<feed>.feed.json)
   --offline              read cached metadata without contacting /dev/cloud-ctl
   --metadata-ttl-secs N  maximum offline metadata age in seconds (also OFFLINE_METADATA_TTL_SECS)
   --trust FILE           pinned os.trust JSON for official_public verification
   --pin FILE             pinned publisher-pins JSON for org/private verification
-  --class CLASS          filter by sysext|confext|rootfs|boot
+  --class CLASS          filter by sysext|confext|app|rootfs|boot
   --version VER          select explicit version to install
   --keep N               minimum non-active versions to retain during vacuum (default 2)
   --refresh              trigger /dev/ext-ctl EXT_IOC_REFRESH after staging sysext/confext
@@ -191,6 +192,7 @@ pub struct UpdateOptions {
     pub esp_dir: PathBuf,
     pub extensions_dir: PathBuf,
     pub confexts_dir: PathBuf,
+    pub apps_dir: PathBuf,
     pub machines_dir: PathBuf,
     pub dry_run: bool,
     pub json: JsonMode,
@@ -910,10 +912,11 @@ fn parse_ddi_kind(raw: &str) -> Result<DdiKind, String> {
     match raw.to_ascii_lowercase().as_str() {
         "sysext" => Ok(DdiKind::Sysext),
         "confext" => Ok(DdiKind::Confext),
+        "app" => Ok(DdiKind::App),
         "rootfs" => Ok(DdiKind::Rootfs),
         "boot" | "uki" => Ok(DdiKind::Boot),
         other => Err(format!(
-            "unsupported --class '{other}' (expected sysext|confext|rootfs|boot)"
+            "unsupported --class '{other}' (expected sysext|confext|app|rootfs|boot)"
         )),
     }
 }
@@ -953,6 +956,7 @@ pub fn parse_args(prog: &str, args: &[String]) -> Result<UpdateAction, (String, 
     let mut esp_dir = PathBuf::from(DEFAULT_ESP_DIR);
     let mut extensions_dir = PathBuf::from(DEFAULT_EXTENSIONS_DIR);
     let mut confexts_dir = PathBuf::from(DEFAULT_CONFEXTS_DIR);
+    let mut apps_dir = PathBuf::from(DEFAULT_APPS_DIR);
     let mut machines_dir = PathBuf::from(DEFAULT_MACHINES_DIR);
     let mut dry_run = false;
     let mut json = JsonMode::Off;
@@ -1092,6 +1096,11 @@ pub fn parse_args(prog: &str, args: &[String]) -> Result<UpdateAction, (String, 
                     .map_err(|e| (format!("{prog}: {e}"), 2))?;
                 confexts_dir = PathBuf::from(v);
             }
+            "--apps-dir" => {
+                let v = take_val(args, &mut i, inline, flag)
+                    .map_err(|e| (format!("{prog}: {e}"), 2))?;
+                apps_dir = PathBuf::from(v);
+            }
             "--machines-dir" => {
                 let v = take_val(args, &mut i, inline, flag)
                     .map_err(|e| (format!("{prog}: {e}"), 2))?;
@@ -1165,6 +1174,7 @@ pub fn parse_args(prog: &str, args: &[String]) -> Result<UpdateAction, (String, 
         esp_dir,
         extensions_dir,
         confexts_dir,
+        apps_dir,
         machines_dir,
         dry_run,
         json,
@@ -2393,6 +2403,7 @@ fn slot_base_dir(kind: DdiKind, opts: &UpdateOptions) -> Result<&Path, String> {
     match kind {
         DdiKind::Sysext => Ok(&opts.extensions_dir),
         DdiKind::Confext => Ok(&opts.confexts_dir),
+        DdiKind::App => Ok(&opts.apps_dir),
         DdiKind::Rootfs | DdiKind::Boot => Ok(&opts.machines_dir),
         DdiKind::Home => Err("home DDIs are managed by homectl, not updatectl".to_owned()),
     }
@@ -3779,6 +3790,7 @@ pub fn run_with(
                 match cand.manifest.kind {
                     DdiKind::Sysext => need_refresh_sysext = true,
                     DdiKind::Confext => need_refresh_confext = true,
+                    DdiKind::App => {}
                     DdiKind::Rootfs | DdiKind::Boot => {
                         match stage_bls_entry_and_register_tries(cand, &live_sec, &opts, backend) {
                             Ok((qid, vol_id, updated_pcrlock)) => {
@@ -6319,6 +6331,7 @@ mod tests {
             esp_dir: esp.clone(),
             extensions_dir: root.join("extensions"),
             confexts_dir: root.join("confexts"),
+            apps_dir: root.join("apps"),
             machines_dir: root.join("machines"),
             dry_run: false,
             json: JsonMode::Short,
@@ -6656,6 +6669,7 @@ mod tests {
             esp_dir: esp.clone(),
             extensions_dir: root.join("extensions"),
             confexts_dir: root.join("confexts"),
+            apps_dir: root.join("apps"),
             machines_dir: root.join("machines"),
             dry_run: false,
             json: JsonMode::Short,

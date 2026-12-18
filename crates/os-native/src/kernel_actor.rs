@@ -6856,6 +6856,15 @@ impl KernelActor {
             ("/var/lib", 0o755u16),
             ("/var/lib/extensions", 0o755u16),
             ("/var/lib/confexts", 0o755u16),
+            ("/var/lib/apps", 0o755u16),
+            ("/var/lib/machines", 0o755u16),
+            ("/var/lib/pacman", 0o755u16),
+            ("/var/lib/pacman/local", 0o755u16),
+            ("/var/lib/pacman/sync", 0o755u16),
+            ("/var/lib/pacman/journal", 0o700u16),
+            ("/var/cache", 0o755u16),
+            ("/var/cache/pacman", 0o755u16),
+            ("/var/cache/pacman/pkg", 0o755u16),
             ("/var/lib/os", 0o755u16),
             ("/var/lib/os/services", 0o755u16),
             ("/var/tmp", 0o1777u16),
@@ -12556,6 +12565,13 @@ impl KernelActor {
                 }
                 serde_json::to_value(merged_sec).map_err(|_| abi::Error::new(Errno::EIO))
             }
+            abi::boot_ctl::BOOT_IOC_ADVANCE_REPO_GENERATION => {
+                let merged_sec = self
+                    .boot_ctl
+                    .handle_advance_repo_generation(&self.vfs, &arg, volatile_mode, now)
+                    .await?;
+                serde_json::to_value(merged_sec).map_err(|_| abi::Error::new(Errno::EIO))
+            }
             abi::boot_ctl::BOOT_IOC_FACTORY_RESET => {
                 let resp = self.handle_boot_factory_reset(&arg).await?;
                 serde_json::to_value(resp).map_err(|_| abi::Error::new(Errno::EIO))
@@ -12581,6 +12597,15 @@ impl KernelActor {
             ("/var/lib", 0o755u16),
             ("/var/lib/extensions", 0o755u16),
             ("/var/lib/confexts", 0o755u16),
+            ("/var/lib/apps", 0o755u16),
+            ("/var/lib/machines", 0o755u16),
+            ("/var/lib/pacman", 0o755u16),
+            ("/var/lib/pacman/local", 0o755u16),
+            ("/var/lib/pacman/sync", 0o755u16),
+            ("/var/lib/pacman/journal", 0o700u16),
+            ("/var/cache", 0o755u16),
+            ("/var/cache/pacman", 0o755u16),
+            ("/var/cache/pacman/pkg", 0o755u16),
             ("/var/lib/os", 0o755u16),
             ("/var/lib/os/services", 0o755u16),
             ("/var/tmp", 0o1777u16),

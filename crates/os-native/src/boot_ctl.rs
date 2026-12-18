@@ -1,6 +1,6 @@
 //! Native per-install boot-attempt persistence (`$STATE/boot-state.json`), out-of-`/var`
 //! anti-rollback security floor (`$STATE/security-state.json`), `/dev/boot-ctl`
-//! (`0x5457_0601..=0x5457_0609`) ioctl controller, local LUKS2/`CowFs` cryptographic factory
+//! (`0x5457_0601..=0x5457_060a`) ioctl controller, local LUKS2/`CowFs` cryptographic factory
 //! reset, and Stage 2 PID 1 `systemd-soft-reboot` helpers (Phase 5 #136).
 
 use crate::dev_backend::{atomic_replace, fill_os_random};
@@ -12,13 +12,14 @@ use abi::boot::{
     WasmKernelDescriptor, is_lower_hex_sha384,
 };
 use abi::boot_ctl::{
-    ActiveBootAttempt, BOOT_ATTEMPT_RUNTIME_PATH, BOOT_IOC_BLESS, BOOT_IOC_FACTORY_RESET,
-    BOOT_IOC_GET_SECURITY_STATE, BOOT_IOC_REGISTER_TRIES, BOOT_IOC_SOFT_REBOOT_CHECK,
-    BOOT_IOC_SOFT_REBOOT_EXEC, BOOT_IOC_SOFT_REBOOT_PREPARE, BOOT_IOC_STATUS,
-    BOOT_IOC_SYNC_SECURITY_STATE, BootBlessReq, BootBlessResp, BootCandidate, BootRegisterTriesReq,
-    BootStateError, BootStateStore, BootStatusResp, BootSyncSecurityStateReq,
-    MAX_BOOT_CTL_IOCTL_BYTES, SECURITY_STATE_RUNTIME_PATH, SECURITY_STATE_VERSION,
-    SOFT_REBOOT_COUNT_PATH, SecurityStateRecord, boot_ctl_ioctl_mutates, is_boot_ctl_ioctl,
+    ActiveBootAttempt, BOOT_ATTEMPT_RUNTIME_PATH, BOOT_IOC_ADVANCE_REPO_GENERATION, BOOT_IOC_BLESS,
+    BOOT_IOC_FACTORY_RESET, BOOT_IOC_GET_SECURITY_STATE, BOOT_IOC_REGISTER_TRIES,
+    BOOT_IOC_SOFT_REBOOT_CHECK, BOOT_IOC_SOFT_REBOOT_EXEC, BOOT_IOC_SOFT_REBOOT_PREPARE,
+    BOOT_IOC_STATUS, BOOT_IOC_SYNC_SECURITY_STATE, BootAdvanceRepoGenReq, BootBlessReq,
+    BootBlessResp, BootCandidate, BootRegisterTriesReq, BootStateError, BootStateStore,
+    BootStatusResp, BootSyncSecurityStateReq, MAX_BOOT_CTL_IOCTL_BYTES,
+    SECURITY_STATE_RUNTIME_PATH, SECURITY_STATE_VERSION, SOFT_REBOOT_COUNT_PATH,
+    SecurityStateRecord, boot_ctl_ioctl_mutates, is_boot_ctl_ioctl,
 };
 use abi::fs::{Access, FileType, OpenOptions as VfsOpenOptions, RenameFlags, SetAttr, WriteAt};
 use os_image::{Trust, TrustRotationRecord, parse_trust_rotations};
@@ -304,6 +305,7 @@ pub fn security_state_from_trust(
         revoked_delegations,
         committed_trust_sha384: trust_raw.map(os_image::digest),
         updated_at_sec: now_sec,
+        min_repo_generation: std::collections::BTreeMap::new(),
     }
 }
 
@@ -1092,6 +1094,38 @@ impl NativeBootCtlController {
         Ok((verified_trust, merged))
     }
 
+    /// Handle `BOOT_IOC_ADVANCE_REPO_GENERATION` (`0x5457_060a`): monotonically advance
+    /// out-of-`/var` `min_repo_generation` inside `$STATE/security-state.json`, updating
+    /// `/run/os/security-state.json` and best-effort ESP mirror.
+    pub async fn handle_advance_repo_generation(
+        &mut self,
+        vfs: &Vfs,
+        arg: &Value,
+        volatile_mode: bool,
+        now_sec: u64,
+    ) -> Result<SecurityStateRecord, abi::Error> {
+        let raw = Self::decode_ioctl_arg_bytes(arg)?;
+        let req: BootAdvanceRepoGenReq = serde_json::from_slice(&raw).map_err(|e| {
+            abi::Error::because(
+                Errno::EINVAL,
+                format!("invalid BootAdvanceRepoGenReq: {e}"),
+            )
+        })?;
+        req.validate()
+            .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
+        let mut candidate = self.security_state.clone();
+        candidate
+            .advance_repo_generation(&req.repo_id, req.repo_generation, now_sec)
+            .map_err(|e| abi::Error::because(Errno::EPERM, e))?;
+        let merged = merge_and_save_host_security_state(&self.state_dir, &candidate)?;
+        self.security_state = merged.clone();
+        if let Some(ref esp) = self.esp_fs {
+            try_write_esp_security_state(esp, &merged, volatile_mode).await;
+        }
+        let _ = project_security_state_json(vfs, &merged).await;
+        Ok(merged)
+    }
+
     /// Validate `candidate` and preview the next monotonic `attempt_id` for a staged
     /// `BOOT_IOC_SOFT_REBOOT_PREPARE` plan WITHOUT mutating `$STATE/boot-state.json`,
     /// `active_attempt`, or entry try counters.
@@ -1342,6 +1376,7 @@ const _ALL_BOOT_CTL_IOCTLS: &[u32] = &[
     BOOT_IOC_SOFT_REBOOT_CHECK,
     BOOT_IOC_SOFT_REBOOT_PREPARE,
     BOOT_IOC_SOFT_REBOOT_EXEC,
+    BOOT_IOC_ADVANCE_REPO_GENERATION,
 ];
 
 /// Ensure a valid `BootCandidate` can be built for a soft-reboot target when reusing active policy
@@ -1411,6 +1446,7 @@ mod tests {
             revoked_delegations: BTreeSet::from(["del-old".into()]),
             committed_trust_sha384: Some(os_image::digest(b"trust-v3")),
             updated_at_sec: 500,
+            min_repo_generation: std::collections::BTreeMap::new(),
         };
         let saved1 = merge_and_save_host_security_state(&dir, &sec1).unwrap();
         assert_eq!(saved1.min_release_seq, 5);
@@ -1425,6 +1461,7 @@ mod tests {
             revoked_delegations: BTreeSet::new(),
             committed_trust_sha384: Some(os_image::digest(b"trust-v1")),
             updated_at_sec: 100,
+            min_repo_generation: std::collections::BTreeMap::new(),
         };
         let merged = merge_and_save_host_security_state(&dir, &lower).unwrap();
         assert_eq!(merged.min_release_seq, 5);

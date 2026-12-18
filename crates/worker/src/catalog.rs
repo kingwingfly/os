@@ -224,6 +224,7 @@ pub(crate) enum DdiKind {
     Boot,
     Sysext,
     Confext,
+    App,
     Home,
 }
 
@@ -234,6 +235,7 @@ impl DdiKind {
             Self::Boot => "boot",
             Self::Sysext => "sysext",
             Self::Confext => "confext",
+            Self::App => "app",
             Self::Home => "home",
         }
     }
@@ -244,6 +246,7 @@ impl DdiKind {
             "boot" => Some(Self::Boot),
             "sysext" => Some(Self::Sysext),
             "confext" => Some(Self::Confext),
+            "app" => Some(Self::App),
             "home" => Some(Self::Home),
             _ => None,
         }

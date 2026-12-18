@@ -16,9 +16,11 @@ pub use os_image::{
     ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, CATALOG_DDI_VERSION, CatalogDdiManifestV4, CatalogScope,
     ColdRootDelegationV4, DdiKind, Detached, DualSignatureV4, ENCRYPTION_MODE_ENCRYPTED,
     ENCRYPTION_MODE_PUBLIC_UNENCRYPTED, OFFICIAL_PUBLISHER, SIGNING_DOMAIN_CATALOG_DDI_V4,
-    SIGNING_DOMAIN_DELEGATION_V4, SIGNING_DOMAIN_OCI_ARTIFACT_V4, SIGNATURE_VERSION,
-    SignedColdRootDelegationV4, Trust, audit_extension_tree_symlinks, catalog_ddi_v4_transcript,
-    is_forbidden_extension_entry, verify_catalog_ddi_v4, verify_official_catalog_ddi_v4,
+    SIGNING_DOMAIN_DELEGATION_V4, SIGNING_DOMAIN_OCI_ARTIFACT_V4, SIGNING_DOMAIN_PKG_INDEX,
+    SIGNATURE_VERSION, SignedColdRootDelegationV4, Trust, audit_app_tree_symlinks,
+    audit_extension_tree_symlinks, catalog_ddi_v4_transcript, is_forbidden_app_path,
+    is_forbidden_extension_entry, verify_catalog_ddi_v4, verify_local_app_manifest_v4,
+    verify_official_catalog_ddi_v4,
 };
 use cowtree::{oci_sha256, oci_sha256_from_hex, oci_sha256_to_hex};
 use std::cell::RefCell;

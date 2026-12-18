@@ -146,6 +146,12 @@ fn main() {
     if args[0] == "genfstab" {
         std::process::exit(os_utilities::genfstab::run_genfstab(&args[1..]));
     }
+    if args[0] == "pacstrap" {
+        std::process::exit(os_utilities::pacstrap::run(&args[1..]));
+    }
+    if args[0] == "pacman" {
+        std::process::exit(os_utilities::pacman::run(&args[1..]));
+    }
     if args[0] == "reboot" {
         std::process::exit(os_utilities::service::run_reboot(&args[1..]));
     }

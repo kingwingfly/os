@@ -1,6 +1,7 @@
 pub mod acl;
 pub mod archive;
 pub mod bin;
+pub mod bootstrap;
 pub mod devices;
 pub mod inode;
 pub mod permissions;

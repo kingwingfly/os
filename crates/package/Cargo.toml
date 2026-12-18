@@ -1,0 +1,21 @@
+[package]
+name = "os-package"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = []
+signing = ["os-image/signing"]
+
+[dependencies]
+abi = { package = "os-abi", path = "../abi" }
+os-image = { path = "../image", default-features = false }
+pqc-common = { path = "../pqc-common" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, default-features = true }
+
+[dev-dependencies]
+os-image = { path = "../image", features = ["signing"] }
+slh-dsa = { workspace = true, features = ["zeroize"] }

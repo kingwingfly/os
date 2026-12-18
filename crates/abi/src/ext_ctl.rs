@@ -45,6 +45,12 @@ pub const SYSEXT_SEARCH_DIRS: &[&str] = &[
 /// Intentionally excludes `/etc/confexts` to prevent self-referential recursion.
 pub const CONFEXT_SEARCH_DIRS: &[&str] =
     &["/.extra/confext", "/run/confexts", "/var/lib/confexts"];
+/// Canonical system storage directory for immutable `DdiKind::App` images.
+pub const APPS_SYSTEM_DIR: &str = "/var/lib/apps";
+/// Canonical user-relative storage directory (`~/.local/share/os/apps`) for unprivileged `DdiKind::App` images.
+pub const APPS_USER_REL_DIR: &str = ".local/share/os/apps";
+/// Canonical read-only runtime launcher projection directory for verified system apps.
+pub const APPS_RUNTIME_DIR: &str = "/run/os/apps";
 
 /// Extension overlay class managed by `/dev/ext-ctl`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -101,7 +107,7 @@ impl fmt::Display for ExtensionClass {
     }
 }
 
-/// Discoverable Disk Image (DDI) class for `importctl --class=`.
+/// Discoverable Disk Image (DDI) class for `importctl --class=` and `pacman`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ImageClass {
@@ -109,6 +115,7 @@ pub enum ImageClass {
     Boot,
     Sysext,
     Confext,
+    App,
     Home,
 }
 
@@ -119,6 +126,7 @@ impl ImageClass {
             Self::Boot => "boot",
             Self::Sysext => "sysext",
             Self::Confext => "confext",
+            Self::App => "app",
             Self::Home => "home",
         }
     }
@@ -129,6 +137,7 @@ impl ImageClass {
             "boot" => Some(Self::Boot),
             "sysext" => Some(Self::Sysext),
             "confext" => Some(Self::Confext),
+            "app" => Some(Self::App),
             "home" => Some(Self::Home),
             _ => None,
         }
@@ -1003,6 +1012,7 @@ mod tests {
             ("boot", ImageClass::Boot),
             ("sysext", ImageClass::Sysext),
             ("confext", ImageClass::Confext),
+            ("app", ImageClass::App),
             ("home", ImageClass::Home),
         ] {
             assert_eq!(ImageClass::parse(raw), Some(class));

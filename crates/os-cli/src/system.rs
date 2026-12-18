@@ -450,7 +450,56 @@ impl Manual for Genfstab {
         ("genfstab -U /mnt >> /mnt/etc/fstab", "generate UUID-based fstab entries for /mnt"),
         ("genfstab -U --crypttab /mnt >> /mnt/etc/crypttab", "generate LUKS crypttab entries for active dm-crypt devices under /mnt"),
     ];
-    const SEE: &'static [&'static str] = &["lsblk", "findmnt", "mount", "cryptsetup"];
+    const SEE: &'static [&'static str] = &["pacstrap", "lsblk", "findmnt", "mount", "cryptsetup"];
+}
+
+/// transactionally bootstrap a root-only OS target from dual-PQC-verified DDIs
+#[derive(Parser, Debug)]
+#[command(
+    name = "pacstrap",
+    override_usage = "pacstrap [-K] --source DIR [--trust FILE] [--esp DIR] <TARGET_ROOT> [PACKAGES...]"
+)]
+pub struct Pacstrap {
+    #[arg(
+        value_name = "ARGS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    pub args: Vec<String>,
+}
+impl Manual for Pacstrap {
+    const SECTION: Section = Section::Files;
+    const NEEDS: &'static str = "Root (sudo) and a mounted target root directory (refuses live '/').";
+    const EXAMPLES: &'static [(&'static str, &'static str)] = &[
+        ("sudo pacstrap -K --source /mnt/bundle /mnt base linux", "verify dual-PQC signatures and bootstrap a cold-bootable root-only system at /mnt"),
+    ];
+    const SEE: &'static [&'static str] = &["pacman", "genfstab", "btrfs", "cryptsetup", "bootctl"];
+}
+
+/// immutable DDI-native package manager (never mutates live /usr)
+#[derive(Parser, Debug)]
+#[command(
+    name = "pacman",
+    override_usage = "pacman -Sy | -S <PKG...> | -Syu | -Ss [QUERY] | -U <FILE.raw> | -R <PKG...> | -Q[i|l] [PKG...]"
+)]
+pub struct Pacman {
+    #[arg(
+        value_name = "ARGS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    pub args: Vec<String>,
+}
+impl Manual for Pacman {
+    const SECTION: Section = Section::Files;
+    const NEEDS: &'static str = "Read access for -Q/-Ss; root (sudo) for system DDIs; ordinary user for --user apps.";
+    const EXAMPLES: &'static [(&'static str, &'static str)] = &[
+        ("sudo pacman -Sy", "sync and dual-PQC verify repository indexes with anti-rollback enforcement"),
+        ("sudo pacman -S ripgrep", "resolve deps and transactionally install immutable sysext DDI"),
+        ("pacman -S --user notes", "install a user-scoped immutable App DDI into ~/.local/share/os/apps"),
+        ("sudo pacman -Syu", "perform an atomic coupled A/B OS and extension upgrade"),
+    ];
+    const SEE: &'static [&'static str] = &["pacstrap", "bootctl", "mount"];
 }
 
 /// list block devices, GPT partitions, and dm-crypt mappings

@@ -161,6 +161,8 @@ pub static DEFINITIONS: &[&dyn Definition] = &[
     &Def::<system::Findmnt>::NEW,
     &Def::<system::Bootctl>::NEW,
     &Def::<system::Genfstab>::NEW,
+    &Def::<system::Pacstrap>::NEW,
+    &Def::<system::Pacman>::NEW,
     &Def::<system::Reboot>::NEW,
     &Def::<system::Poweroff>::NEW,
     &Def::<system::Cryptsetup>::NEW,

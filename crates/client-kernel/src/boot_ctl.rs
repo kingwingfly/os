@@ -23,17 +23,17 @@ use abi::boot::{
     parse_root_target_from_cmdline,
 };
 use abi::boot_ctl::{
-    ActiveBootAttempt, BOOT_ATTEMPT_RUNTIME_PATH, BOOT_IOC_BLESS, BOOT_IOC_FACTORY_RESET,
-    BOOT_IOC_GET_SECURITY_STATE, BOOT_IOC_REGISTER_TRIES, BOOT_IOC_SOFT_REBOOT_CHECK,
-    BOOT_IOC_SOFT_REBOOT_EXEC, BOOT_IOC_SOFT_REBOOT_PREPARE, BOOT_IOC_STATUS,
-    BOOT_IOC_SYNC_SECURITY_STATE, BOOT_STATE_ESP_PATH, BootAttemptSelection, BootAttemptStatus,
-    BootBlessReq, BootBlessResp, BootCandidate, BootEntryAttemptRecord, BootFactoryResetReq,
-    BootFactoryResetResp, BootFactoryResetScope, BootRegisterTriesReq, BootSoftRebootCheckReq,
-    BootSoftRebootCheckResp, BootSoftRebootExecResp, BootSoftRebootPrepareReq,
-    BootSoftRebootPrepareResp, BootStateStore, BootStatusResp, BootSyncSecurityStateReq,
-    DEFAULT_BOOT_TRIES, MAX_BOOT_CTL_IOCTL_BYTES, MAX_BOOT_ENTRIES_TRACKED,
-    SECURITY_STATE_ESP_PATH, SECURITY_STATE_RUNTIME_PATH, SECURITY_STATE_VERSION,
-    SOFT_REBOOT_COUNT_PATH, SOFT_REBOOT_NEXTROOT_PATH, SecurityStateRecord,
+    ActiveBootAttempt, BOOT_ATTEMPT_RUNTIME_PATH, BOOT_IOC_ADVANCE_REPO_GENERATION, BOOT_IOC_BLESS,
+    BOOT_IOC_FACTORY_RESET, BOOT_IOC_GET_SECURITY_STATE, BOOT_IOC_REGISTER_TRIES,
+    BOOT_IOC_SOFT_REBOOT_CHECK, BOOT_IOC_SOFT_REBOOT_EXEC, BOOT_IOC_SOFT_REBOOT_PREPARE,
+    BOOT_IOC_STATUS, BOOT_IOC_SYNC_SECURITY_STATE, BOOT_STATE_ESP_PATH, BootAdvanceRepoGenReq,
+    BootAttemptSelection, BootAttemptStatus, BootBlessReq, BootBlessResp, BootCandidate,
+    BootEntryAttemptRecord, BootFactoryResetReq, BootFactoryResetResp, BootFactoryResetScope,
+    BootRegisterTriesReq, BootSoftRebootCheckReq, BootSoftRebootCheckResp, BootSoftRebootExecResp,
+    BootSoftRebootPrepareReq, BootSoftRebootPrepareResp, BootStateStore, BootStatusResp,
+    BootSyncSecurityStateReq, DEFAULT_BOOT_TRIES, MAX_BOOT_CTL_IOCTL_BYTES,
+    MAX_BOOT_ENTRIES_TRACKED, SECURITY_STATE_ESP_PATH, SECURITY_STATE_RUNTIME_PATH,
+    SECURITY_STATE_VERSION, SOFT_REBOOT_COUNT_PATH, SOFT_REBOOT_NEXTROOT_PATH, SecurityStateRecord,
     boot_ctl_ioctl_mutates,
 };
 use abi::contract::{mount_flags, umount_flags};
@@ -286,6 +286,7 @@ pub fn security_state_from_trust(
         revoked_delegations: trust.revoked_delegations.clone(),
         committed_trust_sha384: raw_trust_bytes.map(sha384_hex),
         updated_at_sec: now_sec,
+        min_repo_generation: BTreeMap::new(),
     }
 }
 
@@ -3060,6 +3061,40 @@ impl Kernel {
                 if let Some(t) = advanced_trust {
                     self.install_boot_trust(t);
                 }
+                let sec_bytes =
+                    serde_json::to_vec_pretty(&sec_snap).map_err(|_| Error::from(Errno::EIO))?;
+                let _ = ensure_vfs_dir(vfs, "/run/os", 0o755).await;
+                let _ =
+                    write_vfs_file_ro(vfs, SECURITY_STATE_RUNTIME_PATH, &sec_bytes, 0o444).await;
+                if let Some(esp) = esp_opt {
+                    write_esp_security_state_mirror_best_effort(&esp, esp_ro, &sec_snap).await;
+                }
+                serde_json::to_value(sec_snap).map_err(|_| Error::from(Errno::EIO))
+            }
+
+            BOOT_IOC_ADVANCE_REPO_GENERATION => {
+                let req: BootAdvanceRepoGenReq = serde_json::from_slice(&payload_bytes)
+                    .map_err(|e| {
+                        Error::because(
+                            Errno::EINVAL,
+                            format!("invalid BootAdvanceRepoGenReq: {e}"),
+                        )
+                    })?;
+                req.validate()
+                    .map_err(|e| Error::because(Errno::EINVAL, e))?;
+                let (sec_snap, esp_opt, esp_ro) = {
+                    let mut rt = self.vfs_rt.borrow_mut();
+                    rt.boot_ctl
+                        .security_state
+                        .advance_repo_generation(&req.repo_id, req.repo_generation, now_secs())
+                        .map_err(|e| Error::because(Errno::EPERM, e))?;
+                    rt.boot_ctl.mark_security_state_dirty();
+                    (
+                        rt.boot_ctl.security_state.clone(),
+                        rt.esp_cowfs.clone(),
+                        rt.esp_mount_read_only,
+                    )
+                };
                 let sec_bytes =
                     serde_json::to_vec_pretty(&sec_snap).map_err(|_| Error::from(Errno::EIO))?;
                 let _ = ensure_vfs_dir(vfs, "/run/os", 0o755).await;
