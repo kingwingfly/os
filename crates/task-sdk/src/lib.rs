@@ -25,6 +25,9 @@ pub const LABEL_OUTPUT_REPO: &str = "os.task/output_repo";
 pub const LABEL_TIMEOUT_SECS: &str = "os.task/timeout_secs";
 pub const LABEL_MEMORY_MAX_BYTES: &str = "os.task/memory_max_bytes";
 pub const LABEL_PIDS_MAX: &str = "os.task/pids_max";
+pub const LABEL_CPU_MAX: &str = "os.task/cpu_max";
+pub const LABEL_CPU_WEIGHT: &str = "os.task/cpu_weight";
+pub const LABEL_IO_MAX_JSON: &str = "os.task/io_max_json";
 pub const LABEL_REQUIRED_HOST: &str = "os.task/required_host";
 pub const LABEL_REQUIRED_NODE: &str = "os.task/required_node";
 pub const LABEL_REQUIRED_CAPS: &str = "os.task/required_caps";
@@ -64,6 +67,81 @@ fn valid_input_mount_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+fn valid_cpu_max(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed == "max" {
+        return true;
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() != 2 {
+        return false;
+    }
+    let quota_ok = parts[0] == "max"
+        || (!parts[0].is_empty()
+            && parts[0].bytes().all(|b| b.is_ascii_digit())
+            && parts[0].parse::<u64>().is_ok_and(|v| v > 0));
+    let period_ok = !parts[1].is_empty()
+        && parts[1].bytes().all(|b| b.is_ascii_digit())
+        && parts[1]
+            .parse::<u64>()
+            .is_ok_and(|v| (1_000..=1_000_000).contains(&v));
+    quota_ok && period_ok
+}
+
+fn valid_io_max_line(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains('\0') || trimmed.contains('\n') {
+        return false;
+    }
+    if trimmed == "max" {
+        return true;
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let fields = if parts[0].contains(':') {
+        let Some((maj, min)) = parts[0].split_once(':') else {
+            return false;
+        };
+        if maj.is_empty()
+            || min.is_empty()
+            || min.contains(':')
+            || !maj.bytes().all(|b| b.is_ascii_digit())
+            || !min.bytes().all(|b| b.is_ascii_digit())
+            || maj.parse::<u32>().is_err()
+            || min.parse::<u32>().is_err()
+            || parts.len() < 2
+        {
+            return false;
+        }
+        &parts[1..]
+    } else {
+        parts.as_slice()
+    };
+    if fields == ["max"] {
+        return true;
+    }
+    let mut seen = 0u8;
+    for part in fields {
+        let Some((k, v)) = part.split_once('=') else {
+            return false;
+        };
+        let bit = match k {
+            "rbps" => 1u8,
+            "wbps" => 2u8,
+            "riops" => 4u8,
+            "wiops" => 8u8,
+            _ => return false,
+        };
+        if seen & bit != 0 {
+            return false;
+        }
+        seen |= bit;
+        if v != "max" && (v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) || v.parse::<u64>().is_err()) {
+            return false;
+        }
+    }
+    seen != 0
+}
+
 fn valid_entrypoint(path: &str) -> bool {
     if !path.starts_with('/') || path.len() > 512 || path.contains('\0') {
         return false;
@@ -98,6 +176,15 @@ pub struct TaskSpec {
     pub memory_max_bytes: u64,
     #[serde(default = "default_pids_max")]
     pub pids_max: u32,
+    /// Optional cgroup v2 `cpu.max` limit (`"$MAX $PERIOD"` or `"max $PERIOD"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_max: Option<String>,
+    /// Optional cgroup v2 `cpu.weight` (`1..=10000`, default `100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_weight: Option<u32>,
+    /// Optional cgroup v2 `io.max` policy lines (`"$MAJ:$MIN rbps=... wbps=... riops=... wiops=..."`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub io_max: Vec<String>,
     /// Optional placement constraint on `NodeMetaRecord.host_kind` (`browser` | `os-native` | `container`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_host: Option<String>,
@@ -137,6 +224,19 @@ impl TaskSpec {
         }
         if !(1..=MAX_PIDS_MAX).contains(&self.pids_max) {
             return Err(ClusterError::because(Errno::EINVAL, "invalid pids_max"));
+        }
+        if let Some(ref cpu_max) = self.cpu_max
+            && !valid_cpu_max(cpu_max)
+        {
+            return Err(ClusterError::because(Errno::EINVAL, "invalid cpu_max"));
+        }
+        if let Some(weight) = self.cpu_weight
+            && !(1..=10_000).contains(&weight)
+        {
+            return Err(ClusterError::because(Errno::EINVAL, "invalid cpu_weight"));
+        }
+        if self.io_max.len() > 16 || self.io_max.iter().any(|line| !valid_io_max_line(line)) {
+            return Err(ClusterError::because(Errno::EINVAL, "invalid io_max"));
         }
         if let Some(ref input) = self.input_snapshot_ref
             && (input.is_empty() || input.len() > 512)
@@ -216,6 +316,18 @@ impl TaskSpec {
             self.memory_max_bytes.to_string(),
         );
         labels.insert(LABEL_PIDS_MAX.into(), self.pids_max.to_string());
+        if let Some(ref cpu_max) = self.cpu_max {
+            labels.insert(LABEL_CPU_MAX.into(), cpu_max.clone());
+        }
+        if let Some(weight) = self.cpu_weight {
+            labels.insert(LABEL_CPU_WEIGHT.into(), weight.to_string());
+        }
+        if !self.io_max.is_empty() {
+            labels.insert(
+                LABEL_IO_MAX_JSON.into(),
+                serde_json::to_string(&self.io_max).map_err(|_| Errno::EINVAL)?,
+            );
+        }
         if !self.args.is_empty() {
             labels.insert(
                 LABEL_ARGS_JSON.into(),
@@ -309,6 +421,20 @@ impl TaskSpec {
             .get(LABEL_PIDS_MAX)
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(DEFAULT_PIDS_MAX);
+        let cpu_max = wl.labels.get(LABEL_CPU_MAX).cloned();
+        let cpu_weight = match wl.labels.get(LABEL_CPU_WEIGHT) {
+            Some(raw) => Some(
+                raw.parse::<u32>()
+                    .map_err(|_| ClusterError::because(Errno::EINVAL, "invalid os.task/cpu_weight"))?,
+            ),
+            None => None,
+        };
+        let io_max: Vec<String> = match wl.labels.get(LABEL_IO_MAX_JSON) {
+            Some(raw) => serde_json::from_str(raw).map_err(|_| {
+                ClusterError::because(Errno::EINVAL, "invalid os.task/io_max_json")
+            })?,
+            None => Vec::new(),
+        };
         let required_host = wl.labels.get(LABEL_REQUIRED_HOST).cloned();
         let required_node = wl.labels.get(LABEL_REQUIRED_NODE).cloned();
         let required_caps: Vec<String> = wl
@@ -345,6 +471,9 @@ impl TaskSpec {
             timeout_secs,
             memory_max_bytes,
             pids_max,
+            cpu_max,
+            cpu_weight,
+            io_max,
             required_host,
             required_node,
             required_caps,
@@ -414,6 +543,15 @@ pub struct MapReduceSpec {
     pub memory_max_bytes: u64,
     #[serde(default = "default_pids_max")]
     pub pids_max: u32,
+    /// Optional cgroup v2 `cpu.max` limit (`"$MAX $PERIOD"` or `"max $PERIOD"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_max: Option<String>,
+    /// Optional cgroup v2 `cpu.weight` (`1..=10000`, default `100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_weight: Option<u32>,
+    /// Optional cgroup v2 `io.max` policy lines (`"$MAJ:$MIN rbps=... wbps=... riops=... wiops=..."`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub io_max: Vec<String>,
 }
 
 impl MapReduceSpec {
@@ -455,6 +593,9 @@ impl MapReduceSpec {
             timeout_secs: self.timeout_secs,
             memory_max_bytes: self.memory_max_bytes,
             pids_max: self.pids_max,
+            cpu_max: None,
+            cpu_weight: None,
+            io_max: Vec::new(),
             required_host: shard.required_host.clone(),
             required_node: shard.required_node.clone(),
             required_caps: Vec::new(),
@@ -479,6 +620,9 @@ impl MapReduceSpec {
             timeout_secs: self.timeout_secs,
             memory_max_bytes: self.memory_max_bytes,
             pids_max: self.pids_max,
+            cpu_max: None,
+            cpu_weight: None,
+            io_max: Vec::new(),
             required_host: self.reduce_required_host.clone(),
             required_node: self.reduce_required_node.clone(),
             required_caps: Vec::new(),

@@ -5,6 +5,21 @@ interface io.systemd.Manager
 # Supported service manager unit kinds.
 type UnitKind (service, target, socket, mount, timer)
 
+# Live cgroup v2 resource usage & limit telemetry for a managed unit.
+type UnitResources (
+  cpu_usage_usec: int,
+  cpu_nr_throttled: int,
+  cpu_throttled_usec: int,
+  memory_current: int,
+  memory_max: ?int,
+  memory_peak: int,
+  pids_current: int,
+  pids_max: ?int,
+  io_rbytes: int,
+  io_wbytes: int,
+  frozen: bool
+)
+
 # Runtime status view for a single managed unit.
 type UnitStatus (
   name: string,
@@ -14,7 +29,9 @@ type UnitStatus (
   pid: ?int,
   attempts: int,
   status_text: ?string,
-  last_error: ?string
+  last_error: ?string,
+  cgroup: ?string,
+  resources: ?UnitResources
 )
 
 # High-level description of the active service manager instance.

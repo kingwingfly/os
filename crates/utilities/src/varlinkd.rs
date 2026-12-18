@@ -398,6 +398,21 @@ fn map_unit_status(u: &service::UnitView) -> Value {
         "service" | "target" | "socket" | "mount" | "timer" => u.kind.to_ascii_lowercase(),
         _ => "service".to_owned(),
     };
+    let resources = u.resources.as_ref().map(|r| {
+        json!({
+            "cpu_usage_usec": r.cpu_usage_usec,
+            "cpu_nr_throttled": r.cpu_nr_throttled,
+            "cpu_throttled_usec": r.cpu_throttled_usec,
+            "memory_current": r.memory_current,
+            "memory_max": r.memory_max,
+            "memory_peak": r.memory_peak,
+            "pids_current": r.pids_current,
+            "pids_max": r.pids_max,
+            "io_rbytes": r.io_rbytes,
+            "io_wbytes": r.io_wbytes,
+            "frozen": r.frozen,
+        })
+    });
     json!({
         "name": u.name,
         "kind": kind,
@@ -407,6 +422,8 @@ fn map_unit_status(u: &service::UnitView) -> Value {
         "attempts": u.attempts,
         "status_text": u.status_text,
         "last_error": u.last_error,
+        "cgroup": u.cgroup,
+        "resources": resources,
     })
 }
 
@@ -2404,6 +2421,8 @@ mod tests {
                     attempts: 1,
                     status_text: Some("varlinkd ready".into()),
                     last_error: None,
+                    cgroup: Some("/services/varlinkd.service".into()),
+                    resources: None,
                 },
             );
             units.insert(
@@ -2417,6 +2436,8 @@ mod tests {
                     attempts: 0,
                     status_text: None,
                     last_error: None,
+                    cgroup: None,
+                    resources: None,
                 },
             );
 

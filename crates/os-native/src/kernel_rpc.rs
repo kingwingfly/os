@@ -319,11 +319,19 @@ pub enum KernelCmd {
         kfd: u32,
         reply: oneshot::Sender<Result<bool, Errno>>,
     },
+    PaceKfdIo {
+        pid: u32,
+        kfd: u32,
+        is_write: bool,
+        bytes: u64,
+        reply: oneshot::Sender<Result<u64, Errno>>,
+    },
     ReadKfd {
         pid: u32,
         kfd: u32,
         offset: Option<u64>,
         len: usize,
+        already_paced: bool,
         reply: oneshot::Sender<Result<Vec<u8>, Errno>>,
     },
     WriteKfd {
@@ -331,6 +339,7 @@ pub enum KernelCmd {
         kfd: u32,
         offset: Option<u64>,
         data: Vec<u8>,
+        already_paced: bool,
         reply: oneshot::Sender<Result<usize, Errno>>,
     },
     SeekKfd {
@@ -704,7 +713,9 @@ pub enum KernelCmd {
         calls: Vec<Call>,
         /// Mapping from guest fd -> kernel fd / sock / pty for `Call::Ioctl`, `Close`, `Fchmod`, etc.
         guest_fds: BTreeMap<u32, GuestFdKind>,
-        reply: oneshot::Sender<Vec<abi::Return>>,
+        /// Returns `(results, deferred_io_sleep_ms)` so any local `io.max` pacing delay runs on
+        /// the guest OS thread rather than stalling the single-threaded `KernelActor`.
+        reply: oneshot::Sender<(Vec<abi::Return>, u64)>,
     },
     GetCreds {
         pid: u32,
@@ -748,6 +759,11 @@ pub enum KernelCmd {
     ReportStopped {
         pid: u32,
         signal: u8,
+    },
+    AckFreeze {
+        pid: u32,
+        freeze_gen: u64,
+        parked: bool,
     },
     Waitpid {
         pid: u32,

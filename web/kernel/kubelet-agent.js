@@ -325,6 +325,37 @@ export function parseTaskSpec(wl) {
   );
   const pids_max = parseExactInt(labels['os.task/pids_max'], 16, 1, SDK_MAX_PIDS_MAX);
   if (timeout_secs === null || memory_max_bytes === null || pids_max === null) return null;
+  let cpu_max;
+  if (labels['os.task/cpu_max'] !== undefined) {
+    const raw = String(labels['os.task/cpu_max']).trim();
+    if (!raw || raw.length > 64) return null;
+    cpu_max = raw;
+  } else if (typeof wl.cpu_max === 'string' && wl.cpu_max.trim()) {
+    cpu_max = wl.cpu_max.trim();
+  }
+  let cpu_weight;
+  if (labels['os.task/cpu_weight'] !== undefined) {
+    const parsed = parseExactInt(labels['os.task/cpu_weight'], null, 1, 10_000);
+    if (parsed === null) return null;
+    cpu_weight = parsed;
+  } else if (wl.cpu_weight !== undefined && wl.cpu_weight !== null) {
+    const parsed = parseExactInt(String(wl.cpu_weight), null, 1, 10_000);
+    if (parsed === null) return null;
+    cpu_weight = parsed;
+  }
+  let io_max;
+  if (labels['os.task/io_max_json'] !== undefined) {
+    try {
+      const parsed = JSON.parse(labels['os.task/io_max_json']);
+      if (!Array.isArray(parsed) || !parsed.every(s => typeof s === 'string' && s.trim().length > 0)) return null;
+      io_max = parsed;
+    } catch {
+      return null;
+    }
+  } else if (Array.isArray(wl.io_max)) {
+    if (!wl.io_max.every(s => typeof s === 'string' && s.trim().length > 0)) return null;
+    io_max = wl.io_max;
+  }
   const isPlainObj = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
   let allow_public_output;
   if (labels['os.task/allow_public_output'] !== undefined) {
@@ -393,6 +424,9 @@ export function parseTaskSpec(wl) {
     timeout_secs,
     memory_max_bytes,
     pids_max,
+    ...(cpu_max !== undefined ? { cpu_max } : {}),
+    ...(cpu_weight !== undefined ? { cpu_weight } : {}),
+    ...(io_max !== undefined ? { io_max } : {}),
     required_host: labels['os.task/required_host'] || null,
     required_node: labels['os.task/required_node'] || null,
     required_caps: labels['os.task/required_caps']
@@ -1278,6 +1312,9 @@ export class KubeletAgent {
         instance_id: en.instance_id,
         memory_max_bytes: spec.memory_max_bytes,
         pids_max: spec.pids_max,
+        ...(spec.cpu_max !== undefined ? { cpu_max: spec.cpu_max } : {}),
+        ...(spec.cpu_weight !== undefined ? { cpu_weight: spec.cpu_weight } : {}),
+        ...(spec.io_max !== undefined ? { io_max: spec.io_max } : {}),
         ...(trustJson ? { trust_json: trustJson } : {}),
         allow_unsigned_dev: allowUnsignedDev,
         allow_public_output: allowPublicOutput,

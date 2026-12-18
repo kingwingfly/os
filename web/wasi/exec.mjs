@@ -1,6 +1,9 @@
 import { enqueueSeat } from '../gui/seat-queue.js';
 import { asset, releaseId } from '../release.js';
-import { Signals, CONTROL_WORDS, bit, valid, ignoredByDefault, stoppedByDefault } from './signals.mjs';
+import {
+  Signals, CONTROL_WORDS, bit, valid, ignoredByDefault, stoppedByDefault,
+  WORD_EXEC_FLAGS, WORD_SCHED_GEN, WORD_WAKE_SEQ, EXEC_THROTTLED, EXEC_FREEZE_REQ, EXEC_KILLED,
+} from './signals.mjs';
 // exec(2), as the page does it: programs of /usr/bin, built for wasm32-wasip1, each run as a
 // process of its own (web/wasi/process.js, a Worker), with their arguments, environment, standard
 // input and the terminal. The binary is compiled once, and each process instantiates it anew.
@@ -439,6 +442,26 @@ const devices = new PtyDevices({
 });
 // Retain an exiting host's completion while its shared descriptors are closing.
 const completing = new Map();
+export function applyCgroupEffects(effects) {
+  if (!effects || typeof effects !== 'object') return;
+  for (const ft of effects.freeze_transitions ?? []) {
+    const proc = hosted.get(ft.pid);
+    proc?.setFreeze?.(!!ft.frozen, Number(ft.freeze_gen ?? 0));
+  }
+  for (const sig of effects.signals ?? []) {
+    const proc = hosted.get(sig.pid);
+    if (!proc) continue;
+    if (sig.killed || sig.signal === SIG.KILL) proc.kill(sig.signal ?? SIG.KILL);
+    else proc.signal(sig.signal);
+  }
+  if (effects.scheduler_dirty) {
+    for (const proc of hosted.values()) {
+      proc?.notifySched?.();
+    }
+  }
+}
+globalThis.onKernelCgroupEffects = applyCgroupEffects;
+
 export const deliverSignal = async ({ pid }) => {
   if (pid && !hosted.has(pid)) {
     await drainPendingSockCleanup();
@@ -475,6 +498,11 @@ export function reconcile() {
       const row = found.get(pid);
       if (!row || row.state === 'zombie') continue;
       if (process.membershipVersion === versions.get(pid)) process.membership(row);
+      // Sync authoritative cgroup freeze state so children spawned into an already-frozen
+      // cgroup receive EXEC_FREEZE_REQ before executing their first instruction.
+      if (row.frozen !== undefined) {
+        process.setFreeze?.(!!row.frozen, Number(row.freeze_gen ?? 0));
+      }
       // STOP/CONT come from the ordered, acknowledged queue too. Reapplying a
       // stale state snapshot here can stop a process again after `fg` resumes it.
       for (const event of row?.pending_signals ?? []) {
@@ -1164,7 +1192,14 @@ export async function exec(stages, options = {}) {
     const kill = signal => {
       if (status != null || killing != null) return;
       process.ending = true;
-      if (!control || signal === SIG.KILL) return end(killedBy(signal), true);
+      if (!control || signal === SIG.KILL) {
+        if (control && control.length > WORD_WAKE_SEQ) {
+          Atomics.or(control, WORD_EXEC_FLAGS, EXEC_KILLED);
+          Atomics.add(control, WORD_WAKE_SEQ, 1);
+          Atomics.notify(control, WORD_WAKE_SEQ);
+        }
+        return end(killedBy(signal), true);
+      }
       Atomics.store(control, 0, KILLED | signal);
       Atomics.notify(control, 0);
       wakeSignalWaiters(process);
@@ -1269,6 +1304,22 @@ export async function exec(stages, options = {}) {
         else if (type === 'getpid') reply = await kernelCall('getpid', { pid: args.pid });
         else if (type === 'getcreds') reply = await kernelCall('getcreds_proc', { pid });
         else if (type === 'resource') { await kernelCall('reserve_memory', { pid, bytes: args.memory }); reply = {}; }
+        else if (type === 'cgroup_slice') {
+          if (args.user_usec || args.system_usec || args.reserved_slice_usec) {
+            await kernelCall('account_cpu_execution', {
+              pid,
+              user_usec: args.user_usec ?? 0,
+              system_usec: args.system_usec ?? 0,
+              reserved_slice_usec: args.reserved_slice_usec ?? 0,
+            }).catch(() => {});
+          }
+          const slice = await kernelCall('request_cpu_slice', {
+            pid,
+            quantum_usec: args.quantum_usec ?? 4000,
+          }).catch(() => ({ granted: true, slice_usec: 4000 }));
+          process.setThrottle?.(!slice?.granted);
+          reply = slice ?? { granted: true, slice_usec: 4000 };
+        }
         // kill(2) from a process is the process's, by its own credentials.
         else if (type === 'kill') {
           reply = (await kernelCall('kill', { pid: args.pid, signal: args.signal, from: pid })) ?? {};
@@ -1574,6 +1625,13 @@ export async function exec(stages, options = {}) {
       else if (data.truncated) { truncated = true; truncatedBy.add(argv[0]); }
       else if (data.described) files?.descriptions.set(data.described.slot, data.described);
       else if (data.closed) { if (files?.descriptions.get(data.closed.slot)?.gen === data.closed.gen) files.descriptions.delete(data.closed.slot); }
+      else if (data.cgroupFreezeAck) {
+        void kernelCall('ack_freeze', {
+          pid,
+          freeze_gen: Number(data.cgroupFreezeAck.gen ?? 0),
+          parked: !!data.cgroupFreezeAck.parked,
+        }).catch(() => {});
+      }
       else if (data.host) void answer(data.host);
       else if (data.fork) void fork(data.fork);
       else if ('exit' in data) end({ code: data.exit, signal: data.signal ?? undefined });
@@ -1602,7 +1660,27 @@ export async function exec(stages, options = {}) {
         }, GRACE);
       }
     };
-    Object.assign(process, { kill, signal });
+    const setFreeze = (frozen, freezeGen = 0) => {
+      if (!control || control.length <= WORD_WAKE_SEQ) return;
+      Atomics.store(control, WORD_SCHED_GEN, freezeGen | 0);
+      if (frozen) Atomics.or(control, WORD_EXEC_FLAGS, EXEC_FREEZE_REQ);
+      else Atomics.and(control, WORD_EXEC_FLAGS, ~EXEC_FREEZE_REQ);
+      Atomics.add(control, WORD_WAKE_SEQ, 1);
+      Atomics.notify(control, WORD_WAKE_SEQ);
+    };
+    const setThrottle = throttled => {
+      if (!control || control.length <= WORD_WAKE_SEQ) return;
+      if (throttled) Atomics.or(control, WORD_EXEC_FLAGS, EXEC_THROTTLED);
+      else Atomics.and(control, WORD_EXEC_FLAGS, ~EXEC_THROTTLED);
+      Atomics.add(control, WORD_WAKE_SEQ, 1);
+      Atomics.notify(control, WORD_WAKE_SEQ);
+    };
+    const notifySched = () => {
+      if (!control || control.length <= WORD_WAKE_SEQ) return;
+      Atomics.add(control, WORD_WAKE_SEQ, 1);
+      Atomics.notify(control, WORD_WAKE_SEQ);
+    };
+    Object.assign(process, { kill, signal, setFreeze, setThrottle, notifySched });
     hosted.set(pid, process);
     pendingMemberships.delete(pid);
     // Signals can arrive while an image is loading, before it has a Worker.

@@ -244,6 +244,32 @@ pub fn parse_args(args: &[String]) -> Result<ServiceAction, (String, i32)> {
     }))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitResourcesView {
+    #[serde(default)]
+    pub cpu_usage_usec: u64,
+    #[serde(default)]
+    pub cpu_nr_throttled: u64,
+    #[serde(default)]
+    pub cpu_throttled_usec: u64,
+    #[serde(default)]
+    pub memory_current: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_max: Option<u64>,
+    #[serde(default)]
+    pub memory_peak: u64,
+    #[serde(default)]
+    pub pids_current: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids_max: Option<u64>,
+    #[serde(default)]
+    pub io_rbytes: u64,
+    #[serde(default)]
+    pub io_wbytes: u64,
+    #[serde(default)]
+    pub frozen: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitView {
     pub name: String,
@@ -258,6 +284,10 @@ pub struct UnitView {
     pub status_text: Option<String>,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<UnitResourcesView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -811,6 +841,8 @@ mod tests {
                     attempts: 0,
                     status_text: None,
                     last_error: None,
+                    cgroup: None,
+                    resources: None,
                 }],
             },
         );

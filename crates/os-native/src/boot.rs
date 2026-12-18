@@ -384,6 +384,7 @@ impl NativeOsHost {
             kfd: open.kfd,
             offset: Some(0),
             len: 64 * 1024,
+            already_paced: false,
             reply,
         });
         let close = self.kernel.call_sync(|reply| KernelCmd::CloseKfd {

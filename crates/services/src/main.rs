@@ -347,6 +347,12 @@ fn run() -> Result<i32, String> {
                                 };
                                 controls.push((key, value.to_string()));
                             }
+                            if let Some(ref cpu_max) = limits.cpu_max {
+                                controls.push(("cpu.max", cpu_max.clone()));
+                            }
+                            if let Some(cpu_weight) = limits.cpu_weight {
+                                controls.push(("cpu.weight", cpu_weight.to_string()));
+                            }
                             if limits.read_bps.is_some() || limits.write_bps.is_some() {
                                 let rate = |n: Option<u64>| {
                                     n.map_or_else(|| "max".to_string(), |n| n.to_string())
@@ -359,6 +365,9 @@ fn run() -> Result<i32, String> {
                                         rate(limits.write_bps)
                                     ),
                                 ));
+                            }
+                            for io_line in &limits.io_max {
+                                controls.push(("io.max", io_line.clone()));
                             }
                             for (key, value) in controls {
                                 if !stat["resource.enforced"]

@@ -57,7 +57,10 @@ pub use fs::anon_inodes::{
     AnonInodeFile, AnonInodeOps, EpollEntry, EpollFd, EventFd, PidFd, QueuedSignal,
     SIGNALFD_SIGINFO_SIZE, SignalFd, TimerFd,
 };
-pub use fs::cgroupfs::{CgroupBridge, CgroupDirInfo, CgroupFs, InMemoryCgroupBridge};
+pub use fs::cgroupfs::{
+    CgroupBridge, CgroupCpuStat, CgroupDirInfo, CgroupFs, CgroupIoDeviceStat, CgroupMemoryEvents,
+    CgroupPidsEvents, InMemoryCgroupBridge,
+};
 pub use fs::debugfs::{DebugFs, DebugFsOps, new_debugfs};
 pub use fs::kernfs::{Kernfs, KernfsNode, KernfsOps};
 pub use fs::libfs::PseudoFs;
@@ -85,7 +88,7 @@ pub use namespace::{MountNamespace, escape_mountinfo, format_mountinfo, format_m
 pub use std::io::SeekFrom;
 pub use vfs::{
     DefaultFilesystemFactory, FilesystemFactory, MAX_SHEBANG_DEPTH, MountedFs, ProcessCtx,
-    ResolvedExec, Vfs,
+    ResolvedExec, Vfs, VfsIoHook,
 };
 pub use walk::{StartAnchor, WalkFlags, WalkResult};
 

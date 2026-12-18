@@ -193,6 +193,12 @@ pub struct Limits {
     pub memory: Option<u64>,
     pub read_bps: Option<u64>,
     pub write_bps: Option<u64>,
+    #[serde(default)]
+    pub cpu_max: Option<String>,
+    #[serde(default)]
+    pub cpu_weight: Option<u32>,
+    #[serde(default)]
+    pub io_max: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]

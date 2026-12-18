@@ -315,6 +315,70 @@ pub type ProcListHook = Rc<dyn Fn() -> Vec<u32>>;
 pub type UptimeHook = Rc<dyn Fn() -> u64>;
 pub type CmdlineHook = Rc<dyn Fn() -> String>;
 
+/// Pluggable local cgroup v2 `io.max` pacing and `io.stat` accounting hook invoked once at the
+/// VFS read/write boundary, strictly attributed to the submitting task `pid` (never double-charged
+/// across stacked `OverlayFs`/`dm-crypt`/partition/`CowFs` layers).
+pub trait VfsIoHook {
+    fn pace_io<'a>(
+        &'a self,
+        pid: u32,
+        dev_key: &'a str,
+        is_write: bool,
+        bytes: u64,
+        nonblock: bool,
+    ) -> BoxFuture<'a, ()>;
+
+    fn record_io(&self, pid: u32, dev_key: &str, is_write: bool, bytes: u64);
+}
+
+fn io_device_key_for_file(file: &FileRef) -> Option<String> {
+    if file.is_pseudo() || file.file_type() == Some(FileType::CharDevice) {
+        return None;
+    }
+    let pin = file.mount_pin()?;
+    match pin.fstype() {
+        FsType::Proc
+        | FsType::SysFs
+        | FsType::Cgroup2
+        | FsType::SecurityFs
+        | FsType::DebugFs
+        | FsType::Mqueue
+        | FsType::DevTmpFs
+        | FsType::PipeFs
+        | FsType::SockFs
+        | FsType::NsFs
+        | FsType::AnonInodeFs => return None,
+        _ => {}
+    }
+    let fs_id = pin.fs().id();
+    let raw = fs_id.0.as_str();
+    if let Some(rest) = raw.strip_prefix("vd") {
+        if let Some((disk_s, part_s)) = rest.split_once('p') {
+            if let (Ok(disk), Ok(part)) = (disk_s.parse::<u32>(), part_s.parse::<u32>()) {
+                return Some(format!("254:{}", disk.saturating_mul(129).saturating_add(part)));
+            }
+        } else if let Ok(disk) = rest.parse::<u32>() {
+            return Some(format!("254:{}", disk.saturating_mul(129)));
+        }
+    }
+    if let Some(rest) = raw.strip_prefix("dm-")
+        && let Ok(minor) = rest.parse::<u32>()
+    {
+        return Some(format!("253:{minor}"));
+    }
+    if pin.fstype() == FsType::Cowfs {
+        let base = raw.split(['#', '@']).next().unwrap_or(raw);
+        if matches!(base, "cowfs:root" | "root" | "vd0" | "rootfs") {
+            return Some("254:0".to_string());
+        }
+        return Some(format!(
+            "254:{}",
+            crate::mount::minor_for_fs_id(&crate::FsId(base.to_string()))
+        ));
+    }
+    Some(format!("0:{}", crate::mount::minor_for_fs_id(fs_id)))
+}
+
 pub struct ProcessCtx {
     pub pid: u32,
     pub ppid: u32,
@@ -340,6 +404,7 @@ struct VfsInner {
     proc_list: RefCell<Option<ProcListHook>>,
     uptime_clock: RefCell<Option<UptimeHook>>,
     cmdline: RefCell<Option<CmdlineHook>>,
+    io_hook: RefCell<Option<Rc<dyn VfsIoHook>>>,
     volatile_overlay_allowed: Cell<bool>,
 }
 
@@ -597,6 +662,7 @@ impl Vfs {
                 proc_list: RefCell::new(None),
                 uptime_clock: RefCell::new(None),
                 cmdline: RefCell::new(None),
+                io_hook: RefCell::new(None),
                 volatile_overlay_allowed: Cell::new(false),
             }),
         })
@@ -606,6 +672,19 @@ impl Vfs {
     /// Defaults to `false` (fail-closed `EROFS` on non-volatile boots per Phase 4 / `R2-B5`).
     pub fn set_volatile_overlay_allowed(&self, allowed: bool) {
         self.inner.volatile_overlay_allowed.set(allowed);
+    }
+
+    /// Install a local cgroup v2 `io.max` pacing and `io.stat` accounting hook on VFS reads/writes.
+    pub fn set_io_hook(&self, hook: Rc<dyn VfsIoHook>) {
+        *self.inner.io_hook.borrow_mut() = Some(hook);
+    }
+
+    /// Return `(dev_key, nonblock)` for a process's open file descriptor when it targets a
+    /// paceable non-pseudo filesystem/device, or `None` for pseudo/virtual/char files.
+    pub fn io_device_for_fd(&self, pid: u32, fd: Fd) -> Result<Option<(String, bool)>> {
+        let (_, _, _, fds) = self.snapshot_proc(pid)?;
+        let file = fds.borrow().get(fd)?;
+        Ok(io_device_key_for_file(&file).map(|dev| (dev, file.is_nonblock())))
     }
 
     /// Returns `true` when writable volatile `overlay` mounts (`upperdir=`) are permitted.
@@ -4235,6 +4314,9 @@ impl Vfs {
                         &options,
                         &self.inner.releases,
                     );
+                    if (oflags & 0o4000) != 0 {
+                        file_ref.set_nonblock(true);
+                    }
                     if let Err(err) = self
                         .sync_dir_if_needed(&cred, &parent_pin, &parent.handle)
                         .await
@@ -4340,6 +4422,9 @@ impl Vfs {
                                 &options,
                                 &self.inner.releases,
                             );
+                            if (oflags & 0o4000) != 0 {
+                                file_ref.set_nonblock(true);
+                            }
                             return Ok((file_ref, out_entry));
                         }
                         _ => {}
@@ -4398,6 +4483,9 @@ impl Vfs {
                         &options,
                         &self.inner.releases,
                     );
+                    if (oflags & 0o4000) != 0 {
+                        file_ref.set_nonblock(true);
+                    }
                     drop(write_guard);
                     if is_trunc && pin.effective_flags().synchronous {
                         if let Err(err) = pin
@@ -5737,7 +5825,28 @@ impl Vfs {
         self.with_caller(pid, async move {
             let (cred, _, _, fds) = self.snapshot_proc(pid)?;
             let file = fds.borrow().get(fd)?;
-            file.read_as(&cred, buf).await
+            let io_ctx = if !buf.is_empty() {
+                io_device_key_for_file(&file).and_then(|dev| {
+                    self.inner
+                        .io_hook
+                        .borrow()
+                        .clone()
+                        .map(|hook| (hook, dev, file.is_nonblock()))
+                })
+            } else {
+                None
+            };
+            if let Some((ref hook, ref dev, nonblock)) = io_ctx {
+                hook.pace_io(pid, dev, false, buf.len() as u64, nonblock)
+                    .await?;
+            }
+            let n = file.read_as(&cred, buf).await?;
+            if n > 0
+                && let Some((ref hook, ref dev, _)) = io_ctx
+            {
+                hook.record_io(pid, dev, false, n as u64);
+            }
+            Ok(n)
         })
         .await
     }
@@ -5746,7 +5855,65 @@ impl Vfs {
         self.with_caller(pid, async move {
             let (cred, _, _, fds) = self.snapshot_proc(pid)?;
             let file = fds.borrow().get(fd)?;
-            file.write_as(&cred, buf).await
+            let io_ctx = if !buf.is_empty() {
+                io_device_key_for_file(&file).and_then(|dev| {
+                    self.inner
+                        .io_hook
+                        .borrow()
+                        .clone()
+                        .map(|hook| (hook, dev, file.is_nonblock()))
+                })
+            } else {
+                None
+            };
+            if let Some((ref hook, ref dev, nonblock)) = io_ctx {
+                hook.pace_io(pid, dev, true, buf.len() as u64, nonblock)
+                    .await?;
+            }
+            let n = file.write_as(&cred, buf).await?;
+            if n > 0
+                && let Some((ref hook, ref dev, _)) = io_ctx
+            {
+                hook.record_io(pid, dev, true, n as u64);
+            }
+            Ok(n)
+        })
+        .await
+    }
+
+    /// Read directly from a resolved [`FileRef`] at `offset` while enforcing the installed
+    /// [`VfsIoHook`] (`io.max` pacing + `io.stat` accounting), used by path-based `Call::Pread`.
+    pub async fn read_file_at_paced(
+        &self,
+        pid: u32,
+        file: &FileRef,
+        buf: &mut [u8],
+        offset: u64,
+    ) -> Result<usize> {
+        self.with_caller(pid, async move {
+            let (cred, _, _, _) = self.snapshot_proc(pid)?;
+            let io_ctx = if !buf.is_empty() {
+                io_device_key_for_file(file).and_then(|dev| {
+                    self.inner
+                        .io_hook
+                        .borrow()
+                        .clone()
+                        .map(|hook| (hook, dev, file.is_nonblock()))
+                })
+            } else {
+                None
+            };
+            if let Some((ref hook, ref dev, nonblock)) = io_ctx {
+                hook.pace_io(pid, dev, false, buf.len() as u64, nonblock)
+                    .await?;
+            }
+            let n = file.read_at_as(&cred, buf, offset).await?;
+            if n > 0
+                && let Some((ref hook, ref dev, _)) = io_ctx
+            {
+                hook.record_io(pid, dev, false, n as u64);
+            }
+            Ok(n)
         })
         .await
     }
@@ -5755,7 +5922,28 @@ impl Vfs {
         self.with_caller(pid, async move {
             let (cred, _, _, fds) = self.snapshot_proc(pid)?;
             let file = fds.borrow().get(fd)?;
-            file.read_at_as(&cred, buf, offset).await
+            let io_ctx = if !buf.is_empty() {
+                io_device_key_for_file(&file).and_then(|dev| {
+                    self.inner
+                        .io_hook
+                        .borrow()
+                        .clone()
+                        .map(|hook| (hook, dev, file.is_nonblock()))
+                })
+            } else {
+                None
+            };
+            if let Some((ref hook, ref dev, nonblock)) = io_ctx {
+                hook.pace_io(pid, dev, false, buf.len() as u64, nonblock)
+                    .await?;
+            }
+            let n = file.read_at_as(&cred, buf, offset).await?;
+            if n > 0
+                && let Some((ref hook, ref dev, _)) = io_ctx
+            {
+                hook.record_io(pid, dev, false, n as u64);
+            }
+            Ok(n)
         })
         .await
     }
@@ -5764,7 +5952,28 @@ impl Vfs {
         self.with_caller(pid, async move {
             let (cred, _, _, fds) = self.snapshot_proc(pid)?;
             let file = fds.borrow().get(fd)?;
-            file.write_at_as(&cred, buf, offset).await
+            let io_ctx = if !buf.is_empty() {
+                io_device_key_for_file(&file).and_then(|dev| {
+                    self.inner
+                        .io_hook
+                        .borrow()
+                        .clone()
+                        .map(|hook| (hook, dev, file.is_nonblock()))
+                })
+            } else {
+                None
+            };
+            if let Some((ref hook, ref dev, nonblock)) = io_ctx {
+                hook.pace_io(pid, dev, true, buf.len() as u64, nonblock)
+                    .await?;
+            }
+            let n = file.write_at_as(&cred, buf, offset).await?;
+            if n > 0
+                && let Some((ref hook, ref dev, _)) = io_ctx
+            {
+                hook.record_io(pid, dev, true, n as u64);
+            }
+            Ok(n)
         })
         .await
     }

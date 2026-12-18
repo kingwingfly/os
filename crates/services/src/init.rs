@@ -24,8 +24,8 @@ mod notify;
 mod helpers {
     use abi::Errno;
     use os_services::control::{
-        ControlRequest, ControlResponse, MAX_CONTROL_FRAME_BYTES, PeerCred, UnitStatusView,
-        authorize_control, decode_request_frame, encode_response_frame,
+        ControlRequest, ControlResponse, MAX_CONTROL_FRAME_BYTES, PeerCred, UnitResourceTelemetry,
+        UnitStatusView, authorize_control, decode_request_frame, encode_response_frame,
     };
     use os_services::graph::{CLOUD_DEVICE_INSTANCES, GraphError, UnitGraph};
     use os_services::manager::{ManagerAction, ServiceManager, UnitState};
@@ -89,6 +89,8 @@ mod helpers {
                 attempts: 0,
                 status_text: None,
                 last_error: Some(self.message.clone()),
+                cgroup: None,
+                resources: None,
             }
         }
     }
@@ -2196,6 +2198,9 @@ mod helpers {
         if let Some(ref cpu_max) = limits.cpu_max {
             controls.push(("cpu.max", cpu_max.clone()));
         }
+        if let Some(cpu_weight) = limits.cpu_weight {
+            controls.push(("cpu.weight", cpu_weight.to_string()));
+        }
         if let Some(memory_max) = limits.memory_max {
             controls.push(("memory.max", memory_max.to_string()));
         }
@@ -2212,6 +2217,9 @@ mod helpers {
                     rate(limits.io_write_bps)
                 ),
             ));
+        }
+        for rule in &limits.io_max {
+            controls.push(("io.max", rule.clone()));
         }
         controls
     }
@@ -2237,6 +2245,12 @@ mod helpers {
         {
             return Err(format!("cgroup create {parent}: {err}"));
         }
+        // Best-effort enable controllers on the service slice parent so nested limits apply.
+        let _ = ops.set(
+            &parent,
+            "cgroup.subtree_control",
+            "+cpu +io +memory +pids +devices",
+        );
         let created_fresh = match ops.create(&cg_path, !is_system) {
             Ok(()) => true,
             Err(err) if err.errno == Errno::EEXIST => false,
@@ -2254,6 +2268,97 @@ mod helpers {
             }
         }
         Ok(cg_path)
+    }
+
+    fn parse_kv_u64(text: &str, key: &str) -> u64 {
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            if it.next() == Some(key)
+                && let Some(val) = it.next()
+                && let Ok(n) = val.parse::<u64>()
+            {
+                return n;
+            }
+        }
+        0
+    }
+
+    fn parse_opt_limit(text: &str) -> Option<u64> {
+        let s = text.trim();
+        if s.is_empty() || s == "max" {
+            None
+        } else {
+            s.parse::<u64>().ok()
+        }
+    }
+
+    /// Read live cgroup v2 resource telemetry for `cgroup_path` beneath `cgroup_root`
+    /// (`/sys/fs/cgroup`). Returns `None` if the cgroup directory does not exist.
+    pub fn read_unit_resource_telemetry(
+        cgroup_root: &Path,
+        cgroup_path: &str,
+    ) -> Option<UnitResourceTelemetry> {
+        let rel = cgroup_path.trim_start_matches('/');
+        let dir = if rel.is_empty() {
+            cgroup_root.to_path_buf()
+        } else {
+            cgroup_root.join(rel)
+        };
+        if !dir.is_dir() {
+            return None;
+        }
+        let read_str = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let cpu_stat = read_str("cpu.stat");
+        let mem_cur = read_str("memory.current").trim().parse::<u64>().unwrap_or(0);
+        let mem_max = parse_opt_limit(&read_str("memory.max"));
+        let mem_peak = read_str("memory.peak").trim().parse::<u64>().unwrap_or(0);
+        let pids_cur = read_str("pids.current").trim().parse::<u64>().unwrap_or(0);
+        let pids_max = parse_opt_limit(&read_str("pids.max"));
+        let events = read_str("cgroup.events");
+        let frozen = parse_kv_u64(&events, "frozen") != 0;
+        let io_stat = read_str("io.stat");
+        let mut io_rbytes = 0u64;
+        let mut io_wbytes = 0u64;
+        for line in io_stat.lines() {
+            for tok in line.split_whitespace().skip(1) {
+                if let Some(v) = tok.strip_prefix("rbytes=") {
+                    io_rbytes = io_rbytes.saturating_add(v.parse::<u64>().unwrap_or(0));
+                } else if let Some(v) = tok.strip_prefix("wbytes=") {
+                    io_wbytes = io_wbytes.saturating_add(v.parse::<u64>().unwrap_or(0));
+                }
+            }
+        }
+        Some(UnitResourceTelemetry {
+            cpu_usage_usec: parse_kv_u64(&cpu_stat, "usage_usec"),
+            cpu_nr_throttled: parse_kv_u64(&cpu_stat, "nr_throttled"),
+            cpu_throttled_usec: parse_kv_u64(&cpu_stat, "throttled_usec"),
+            memory_current: mem_cur,
+            memory_max: mem_max,
+            memory_peak: mem_peak,
+            pids_current: pids_cur,
+            pids_max,
+            io_rbytes,
+            io_wbytes,
+            frozen,
+        })
+    }
+
+    pub fn enrich_control_response_cgroups(resp: &mut ControlResponse, cgroup_root: &Path) {
+        match resp {
+            ControlResponse::Unit { unit } => {
+                if let Some(ref cg) = unit.cgroup {
+                    unit.resources = read_unit_resource_telemetry(cgroup_root, cg);
+                }
+            }
+            ControlResponse::Units { units } => {
+                for unit in units {
+                    if let Some(ref cg) = unit.cgroup {
+                        unit.resources = read_unit_resource_telemetry(cgroup_root, cg);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn is_embedded_esp_fallback(
@@ -3045,7 +3150,7 @@ mod runtime {
         SYSTEM_ENABLED_DIR, SYSTEM_ENABLED_PATH, UserRuntimeDirOps,
         admit_control, apply_enabled_overrides_map, bless_boot_good_with, build_graph,
         build_system_graph, check_fstab_target_no_symlinks, collect_shutdown_unmount_targets,
-        dispatch_control,
+        dispatch_control, enrich_control_response_cgroups,
         ensure_user_mode_runtime_dir, execute_soft_reboot_cutover_with, exportd_identity,
         format_shutdown_record, host_lstat_is_symlink, load_and_apply_fstab_with_policy,
         load_units_from_dir, lookup_passwd_uid_gid, prepare_user_runtime_dir,
@@ -3430,27 +3535,33 @@ mod runtime {
                         }
                     }
 
-                    // Finding #19: Enforce declared cgroup v2 resource limits; fail spawn closed
+                    // Place every managed service into its dedicated cgroup v2 subtree.
+                    // Finding #19: Enforce declared cgroup v2 resource limits fail-closed
                     // instead of silently dropping limits if cgroup setup fails.
-                    let cgroup_path = if let Some(ref limits) = spec.grant.limits
-                        && !limits.is_empty()
-                    {
+                    let cgroup_path = {
                         let mut ops = OsRuntimeOps;
+                        let declared_limits = spec
+                            .grant
+                            .limits
+                            .as_ref()
+                            .filter(|limits| !limits.is_empty());
+                        let effective_limits = declared_limits.cloned().unwrap_or_default();
                         match setup_service_cgroup(
                             &mut ops,
                             scope.is_system,
                             manager.manager_uid(),
                             &unit,
-                            limits,
+                            &effective_limits,
                         ) {
                             Ok(path) => Some(path),
                             Err(err) => {
-                                let _ = manager.on_spawn_failed(&unit, &err, now_ms);
-                                continue;
+                                if declared_limits.is_some() {
+                                    let _ = manager.on_spawn_failed(&unit, &err, now_ms);
+                                    continue;
+                                }
+                                None
                             }
                         }
-                    } else {
-                        None
                     };
 
                     // Phase 5 (#136): Unseal and mount PQC-sealed `LoadCredentialEncrypted=`
@@ -3601,6 +3712,7 @@ mod runtime {
                             }
                             let pid = child.id();
                             if manager.on_spawned(&unit, pid, now_ms).is_ok() {
+                                manager.set_unit_cgroup(&unit, cgroup_path.clone());
                                 if let Some(prev) = live.insert(
                                     unit,
                                     LiveUnit {
@@ -3942,6 +4054,7 @@ mod runtime {
                         remove_entry = entry.child.is_none();
                     }
                     if remove_entry && let Some(removed) = live.remove(&unit_name) {
+                        manager.set_unit_cgroup(&unit_name, None);
                         if removed.cred_mount.is_some() {
                             let _ = os_services::creds::teardown_unit_credentials(&unit_name);
                         }
@@ -3965,6 +4078,7 @@ mod runtime {
                             remove_entry = entry.stop_child.is_none();
                         }
                         if remove_entry && let Some(removed) = live.remove(&unit_name) {
+                            manager.set_unit_cgroup(&unit_name, None);
                             if removed.cred_mount.is_some() {
                                 let _ = os_services::creds::teardown_unit_credentials(&unit_name);
                             }
@@ -4128,14 +4242,16 @@ mod runtime {
                 |stream, buf| stream.recv(buf, MSG_DONTWAIT),
                 |stream, buf| stream.send(buf, MSG_DONTWAIT | MSG_NOSIGNAL),
                 |peer, req| {
-                    dispatch_control(
+                    let (mut resp, actions) = dispatch_control(
                         &mut manager,
                         &failed,
                         enabled_path.as_deref(),
                         peer,
                         req,
                         now_ms(),
-                    )
+                    );
+                    enrich_control_response_cgroups(&mut resp, Path::new("/sys/fs/cgroup"));
+                    (resp, actions)
                 },
             );
             let client_outcome = if pending_actions.is_empty() {
@@ -5035,10 +5151,12 @@ tmpfs /tmp tmpfs rw 0 0
 
         let limits = ResourceLimits {
             cpu_max: Some("max 100000".into()),
+            cpu_weight: Some(200),
             memory_max: Some(64 * 1024 * 1024),
             pids_max: Some(16),
             io_read_bps: Some(1_048_576),
             io_write_bps: None,
+            io_max: vec!["254:0 riops=500".into()],
         };
         let mut ops = MockCgroupOps {
             calls: Vec::new(),
@@ -5051,11 +5169,14 @@ tmpfs /tmp tmpfs rw 0 0
             ops.calls,
             vec![
                 "create:/services:proc=false".to_string(),
+                "set:/services:cgroup.subtree_control=+cpu +io +memory +pids +devices".to_string(),
                 format!("create:{expected_worker_cg}:proc=false"),
                 format!("set:{expected_worker_cg}:cpu.max=max 100000"),
+                format!("set:{expected_worker_cg}:cpu.weight=200"),
                 format!("set:{expected_worker_cg}:memory.max=67108864"),
                 format!("set:{expected_worker_cg}:pids.max=16"),
                 format!("set:{expected_worker_cg}:io.max=rbps=1048576 wbps=max"),
+                format!("set:{expected_worker_cg}:io.max=254:0 riops=500"),
             ]
         );
 

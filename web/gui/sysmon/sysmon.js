@@ -447,6 +447,69 @@
       }
       renderMetaRows(secMeta, rows);
     }
+
+    renderCgroupsOverview(ov.cgroups);
+  }
+
+  function formatCpuMs(usec) {
+    const ms = Number(usec || 0) / 1000;
+    if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
+    return `${ms.toFixed(1)} ms`;
+  }
+
+  function renderCgroupsOverview(cg) {
+    const countBadge = root.querySelector('[data-cgroups-count]');
+    const summaryDl = root.querySelector('[data-cgroups-summary]');
+    const list = root.querySelector('[data-cgroups-list]');
+    if (!summaryDl || !list) return;
+    if (!cg || !cg.available) {
+      if (countBadge) countBadge.textContent = 'Unavailable';
+      renderMetaRows(summaryDl, [{ label: 'Status', value: '/sys/fs/cgroup not mounted' }]);
+      list.replaceChildren();
+      return;
+    }
+    const total = Number(cg.total_groups ?? 0);
+    const frozen = Number(cg.frozen_groups ?? 0);
+    if (countBadge) {
+      countBadge.textContent = frozen > 0 ? `${total} groups · ${frozen} frozen` : `${total} groups`;
+      countBadge.className = frozen > 0 ? 'badge badge-warn' : 'badge';
+    }
+    const memStr = cg.root_memory_max != null
+      ? `${formatBytes(cg.root_memory_current)} / ${formatBytes(cg.root_memory_max)}`
+      : formatBytes(cg.root_memory_current);
+    const pidsStr = cg.root_pids_max != null
+      ? `${cg.root_pids_current} / ${cg.root_pids_max}`
+      : String(cg.root_pids_current ?? 0);
+    renderMetaRows(summaryDl, [
+      { label: 'Root Memory', value: memStr },
+      { label: 'Root PIDs', value: pidsStr },
+      { label: 'Root CPU Usage', value: formatCpuMs(cg.root_cpu_usage_usec) },
+      { label: 'Root I/O (R / W)', value: `${formatBytes(cg.root_io_rbytes)} / ${formatBytes(cg.root_io_wbytes)}` },
+    ]);
+    list.replaceChildren();
+    const nodes = Array.isArray(cg.nodes) ? cg.nodes : [];
+    for (const node of nodes) {
+      const row = el('div', 'item-row');
+      row.dataset.cgroupPath = node.path || '/';
+      const left = el('div', 'item-main');
+      const head = el('div', 'item-title');
+      head.append(el('code', null, node.path || '/'));
+      if (node.frozen) head.append(el('span', 'badge badge-warn', 'Frozen'));
+      if (node.memory_oom_kills > 0) head.append(el('span', 'badge badge-danger', `OOM×${node.memory_oom_kills}`));
+      if (node.cpu_nr_throttled > 0) head.append(el('span', 'badge badge-warn', `Throttled×${node.cpu_nr_throttled}`));
+      left.append(head);
+      const memPart = node.memory_max != null
+        ? `Mem ${formatBytes(node.memory_current)}/${formatBytes(node.memory_max)} (peak ${formatBytes(node.memory_peak)})`
+        : `Mem ${formatBytes(node.memory_current)} (peak ${formatBytes(node.memory_peak)})`;
+      const pidsPart = node.pids_max != null
+        ? `PIDs ${node.pids_current}/${node.pids_max}`
+        : `PIDs ${node.pids_current}`;
+      const cpuPart = `CPU ${formatCpuMs(node.cpu_usage_usec)} (w=${node.cpu_weight}, max=${node.cpu_max})`;
+      const ioPart = `I/O R:${formatBytes(node.io_rbytes)} W:${formatBytes(node.io_wbytes)}`;
+      left.append(el('div', 'item-sub', `${memPart} · ${pidsPart} · ${cpuPart} · ${ioPart}`));
+      row.append(left);
+      list.append(row);
+    }
   }
 
   function renderSoftRebootCallout() {
@@ -592,6 +655,21 @@
 
       if (unit.status_text) {
         main.append(el('div', 'unit-sub', unit.status_text));
+      }
+      if (unit.resources) {
+        const r = unit.resources;
+        const memTxt = r.memory_max != null
+          ? `${formatBytes(r.memory_current)}/${formatBytes(r.memory_max)}`
+          : formatBytes(r.memory_current);
+        const pidTxt = r.pids_max != null ? `${r.pids_current}/${r.pids_max}` : String(r.pids_current ?? 0);
+        const chips = el('div', 'chip-row');
+        chips.dataset.unitResources = '';
+        chips.append(el('span', 'chip', `MEM ${memTxt}`));
+        chips.append(el('span', 'chip', `CPU ${formatCpuMs(r.cpu_usage_usec)}`));
+        chips.append(el('span', 'chip', `PIDs ${pidTxt}`));
+        if (r.frozen) chips.append(el('span', 'badge badge-warn', 'Frozen'));
+        if (unit.cgroup) chips.append(el('code', 'chip', unit.cgroup));
+        main.append(chips);
       }
       if (unit.last_error) {
         main.append(el('div', 'unit-err', unit.last_error));

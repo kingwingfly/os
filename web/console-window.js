@@ -308,6 +308,9 @@ if (IS_WORKER) {
         case 'cgroup_remove': return JSON.parse(await kernel.cgroup_remove(args.path));
         case 'cgroup_stat': return JSON.parse(await kernel.cgroup_stat(args.path));
         case 'cgroup_list': return JSON.parse(await kernel.cgroup_list(args.path ?? '/'));
+        case 'ack_freeze': await kernel.ack_freeze(args.pid, BigInt(args.freeze_gen ?? 0), !!args.parked); return null;
+        case 'request_cpu_slice': return JSON.parse(kernel.request_cpu_slice(args.pid, BigInt(args.quantum_usec ?? 4000)));
+        case 'account_cpu_execution': kernel.account_cpu_execution(args.pid, BigInt(args.user_usec ?? 0), BigInt(args.system_usec ?? 0), BigInt(args.reserved_slice_usec ?? 0)); return null;
         case 'login_lifecycle': return JSON.parse(await kernel.login_session_action(JSON.stringify({ op: 'inspect' }), host));
         case 'workspace_credentials': return JSON.parse(kernel.workspace_credentials());
         case 'session_begin': return await kernel.session_begin(args.sessionId, args.uid, args.gid ?? args.uid, new Uint32Array(args.groups ?? []));
@@ -587,6 +590,16 @@ if (IS_WORKER) {
       kernel.set_trust(bootArgs.trustText);
     }
     self.kernel = kernel;
+    if (typeof kernel.set_cgroup_effect_handler === 'function') {
+      kernel.set_cgroup_effect_handler(payload => {
+        try {
+          const effects = JSON.parse(payload);
+          if (typeof globalThis.onKernelCgroupEffects === 'function') {
+            globalThis.onKernelCgroupEffects(effects);
+          }
+        } catch { /* ignore */ }
+      });
+    }
     self.wasm_bindgen = wasmBindgenCached;
     self.kernelRequest = dispatchStandaloneKernel;
     pid1Job = null;

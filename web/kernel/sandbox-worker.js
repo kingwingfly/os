@@ -199,8 +199,15 @@ async function runSandbox(msg, post) {
 
   const ctrl = new Int32Array(sab, 0, 16);
   const data = new Uint8Array(sab, 64);
+  let lastCpuSliceMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  let reservedSliceUsec = 0;
+  let inCpuGate = false;
 
-  function callHost(reqObj, binBytes = null) {
+  function nowMonoMs() {
+    return typeof performance !== 'undefined' ? performance.now() : Date.now();
+  }
+
+  function callHostRaw(reqObj, binBytes = null) {
     checkMemoryBound();
     const reqJson = encoder.encode(JSON.stringify(reqObj));
     const binLen = binBytes ? binBytes.byteLength : 0;
@@ -231,6 +238,43 @@ async function runSandbox(msg, post) {
       : new Uint8Array(0);
     Atomics.store(ctrl, 0, 0);
     return { errno, json, bytes: outBytes };
+  }
+
+  function paceSandboxCpu() {
+    if (inCpuGate) return;
+    const elapsedMs = nowMonoMs() - lastCpuSliceMs;
+    if (elapsedMs < 4) return;
+    inCpuGate = true;
+    try {
+      let userUsec = Math.min(100_000, Math.max(0, Math.round(elapsedMs * 1000)));
+      let reserved = reservedSliceUsec;
+      reservedSliceUsec = 0;
+      for (;;) {
+        const res = callHostRaw({
+          op: 'cgroup_slice',
+          user_usec: userUsec,
+          system_usec: 0,
+          reserved_slice_usec: reserved,
+          quantum_usec: 4000,
+        });
+        userUsec = 0;
+        reserved = 0;
+        if (res.errno !== WASI_ESUCCESS || res.json?.granted !== false) {
+          reservedSliceUsec = Number(res.json?.slice_usec ?? 4000);
+          lastCpuSliceMs = nowMonoMs();
+          break;
+        }
+        const waitMs = Math.max(1, Math.min(50, Math.ceil(Number(res.json?.wait_usec ?? 4000) / 1000)));
+        Atomics.wait(sleepFutex, 0, 0, waitMs);
+      }
+    } finally {
+      inCpuGate = false;
+    }
+  }
+
+  function callHost(reqObj, binBytes = null) {
+    paceSandboxCpu();
+    return callHostRaw(reqObj, binBytes);
   }
 
   const encodedArgs = argv.map(s => encoder.encode(String(s) + '\0'));
@@ -863,7 +907,7 @@ async function runSandbox(msg, post) {
       throw { __wasiExit: true, code: code >>> 0 };
     },
     proc_raise() { return WASI_ENOSYS; },
-    sched_yield() { return WASI_ESUCCESS; },
+    sched_yield() { paceSandboxCpu(); return WASI_ESUCCESS; },
     sock_accept() { return WASI_ENOSYS; },
     sock_recv() { return WASI_ENOSYS; },
     sock_send() { return WASI_ENOSYS; },
@@ -878,6 +922,7 @@ async function runSandbox(msg, post) {
     const instance = await WebAssembly.instantiate(mod, {
       wasi_snapshot_preview1: wasi,
       wasix_32v1: { proc_id: () => 1 },
+      os_runtime: { execution_checkpoint: paceSandboxCpu },
     });
     memory = instance.exports.memory;
     if (!memory) {

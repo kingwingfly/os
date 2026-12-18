@@ -55,6 +55,7 @@ use abi::{
     Placement, ProcState, SIGCONT, SIGHUP, SIGKILL, SIGTERM, SharingMode, Target,
 };
 use futures_util::lock::Mutex;
+use kernel::cgroup_accounting::CgroupEffectBatch;
 use kernel::init::Init;
 use kernel::local_cgroups::normalize_cgroup_path;
 use kernel::login::Session as LoginSession;
@@ -1569,6 +1570,7 @@ pub(crate) struct State {
     pub(crate) pending_detach: bool,
     pub(crate) host_epoch: u64,
     pub(crate) pending_revocations: Vec<String>,
+    pub(crate) pending_cgroup_effects: CgroupEffectBatch,
     pub(crate) volume_tokens: BTreeSet<String>,
     /// Tokens minted strictly by `mint_for_service` with `strip_volume_pin_for_cloud_control`
     /// applied to an un-attenuated session effective scope (`R4-H23`).
@@ -2133,6 +2135,7 @@ pub struct Kernel {
     tun_pending: tun_bridge::TunReservations,
     optional_cloud_mounts: RefCell<Vec<(std::rc::Weak<vfs::MountBacking>, vfs::Handle)>>,
     exports: Rc<export_bridge::ExportBridge>,
+    cgroup_effect_handler: RefCell<Option<js_sys::Function>>,
 }
 
 impl Drop for Kernel {
@@ -2206,6 +2209,7 @@ impl Kernel {
             pending_detach: false,
             host_epoch: 0,
             pending_revocations: Vec::new(),
+            pending_cgroup_effects: Default::default(),
             volume_tokens: Default::default(),
             stripped_control_tokens: Default::default(),
             explicit_proc_scope_ceilings: BTreeMap::new(),
@@ -2238,6 +2242,7 @@ impl Kernel {
             tun_pending: Default::default(),
             optional_cloud_mounts: Default::default(),
             exports: Default::default(),
+            cgroup_effect_handler: RefCell::new(None),
         })
     }
 
@@ -3718,7 +3723,19 @@ impl Kernel {
                 let _ = state.table.ack_signals(host, pid, seqs);
             }
             if let Some(p) = state.table.proc(pid) {
-                rows.push(p.to_abi_proc());
+                let mut row = serde_json::to_value(p.to_abi_proc())
+                    .map_err(|error| JsValue::from_str(&error.to_string()))?;
+                let (eff_frozen, freeze_gen) = state
+                    .table
+                    .cgroups()
+                    .get(&p.cgroup)
+                    .map(|g| (g.effective_freeze_requested(), g.freeze_gen))
+                    .unwrap_or((false, 0));
+                if let Some(obj) = row.as_object_mut() {
+                    obj.insert("frozen".into(), json!(eff_frozen));
+                    obj.insert("freeze_gen".into(), json!(freeze_gen));
+                }
+                rows.push(row);
             }
         }
         to_json(&rows)
@@ -3828,11 +3845,99 @@ impl Kernel {
     }
 
     /// Local linear-memory reservation (`resources-v1`, ZERO network RPCs).
+    /// Always dispatches OOM/watch `CgroupEffectBatch` actions even when admission returns an error.
     pub fn reserve_memory(&self, pid: u32, bytes: u64, host: &str) -> Result<(), JsValue> {
+        let (res, batch) = self
+            .state
+            .borrow_mut()
+            .table
+            .reserve_memory_with_effects(host, pid, bytes, true, now_secs());
+        if !batch.is_empty() {
+            self.dispatch_cgroup_effects_sync(&batch);
+            if !batch.revoked_tokens.is_empty() {
+                let mut rev_only = CgroupEffectBatch::default();
+                rev_only.revoked_tokens = batch.revoked_tokens;
+                self.state
+                    .borrow_mut()
+                    .pending_cgroup_effects
+                    .merge(rev_only);
+            }
+        }
+        res.map_err(fail)
+    }
+
+    /// Install an optional JS host callback invoked whenever `CgroupEffectBatch` produces
+    /// host-visible signals, freeze/thaw transitions, scheduler invalidations, or OOM kills.
+    pub fn set_cgroup_effect_handler(&self, cb: Option<js_sys::Function>) {
+        *self.cgroup_effect_handler.borrow_mut() = cb;
+    }
+
+    /// Record a guest Worker acknowledging quiescence (`parked = true`) or resume (`parked = false`)
+    /// for `cgroup.freeze`, updating `cgroup.events frozen` once all live subtree tasks park.
+    pub async fn ack_freeze(
+        &self,
+        pid: u32,
+        freeze_gen: u64,
+        parked: bool,
+    ) -> Result<(), JsValue> {
+        let batch = {
+            let mut state = self.state.borrow_mut();
+            state
+                .table
+                .ack_freeze(pid, freeze_gen, parked)
+                .map_err(fail)?
+        };
+        self.apply_cgroup_effects(batch).await;
+        Ok(())
+    }
+
+    /// Request a bounded CPU execution slice for `pid` from the hierarchical `CgroupScheduler`.
+    pub fn request_cpu_slice(&self, pid: u32, quantum_usec: u64) -> Result<String, JsValue> {
+        let now_usec = now_ms().saturating_mul(1_000);
+        let decision = self
+            .state
+            .borrow_mut()
+            .table
+            .request_cpu_slice(pid, now_usec, quantum_usec)
+            .map_err(fail)?;
+        match decision {
+            kernel::scheduler::SliceDecision::Granted {
+                slice_usec,
+                period_gen,
+            } => Ok(json!({
+                "granted": true,
+                "slice_usec": slice_usec,
+                "period_gen": period_gen,
+            })
+            .to_string()),
+            kernel::scheduler::SliceDecision::Throttled {
+                wake_at_usec,
+                throttled_cgroup,
+                quota_throttled,
+            } => Ok(json!({
+                "granted": false,
+                "wake_at_usec": wake_at_usec,
+                "wait_usec": wake_at_usec.saturating_sub(now_usec),
+                "throttled_cgroup": throttled_cgroup.0,
+                "quota_throttled": quota_throttled,
+            })
+            .to_string()),
+        }
+    }
+
+    /// Account executed `(user_usec, system_usec)` for `pid` hierarchically into `cpu.stat`.
+    pub fn account_cpu_execution(
+        &self,
+        pid: u32,
+        user_usec: u64,
+        system_usec: u64,
+        reserved_slice_usec: u64,
+    ) -> Result<(), JsValue> {
+        let now_usec = now_ms().saturating_mul(1_000);
         self.state
             .borrow_mut()
             .table
-            .reserve_memory(host, pid, bytes)
+            .account_cpu_execution(pid, user_usec, system_usec, reserved_slice_usec, now_usec)
             .map_err(fail)
     }
 
@@ -3954,54 +4059,34 @@ impl Kernel {
     }
 
     pub async fn cgroup_set(&self, path: &str, key: &str, value: &str) -> Result<String, JsValue> {
-        let (deliveries, revoked, norm) = {
+        let batch = {
             let mut state = self.state.borrow_mut();
             let cred = state.account.identity();
-            let (d, r) = state
+            state
                 .table
-                .cgroup_set_with_revocations(&cred, path, key, value, now_secs())
-                .map_err(fail)?;
-            let norm = normalize_cgroup_path(path).unwrap_or_else(|_| path.to_string());
-            (d, r, norm)
+                .cgroup_set_effects(&cred, path, key, value, now_secs())
+                .map_err(fail)?
         };
-        for d in deliveries {
-            if d.killed {
-                {
-                    let mut state = self.state.borrow_mut();
-                    let was_managed = state
-                        .login_session
-                        .managed
-                        .as_ref()
-                        .is_some_and(|m| m.pid == d.pid);
-                    if was_managed {
-                        state.login_session.managed = None;
-                        if let Some(startup) = state.login_session.startup.as_mut() {
-                            startup.observed_exit();
-                        }
-                    }
-                }
-                self.cloud_exited(d.pid, None).await;
-            }
-        }
-        revoke_remote_tokens_state(&self.state, revoked).await;
-        if key == "io.max" {
-            self.sync_remote_io_quota_subtree(&norm).await;
-        }
+        self.apply_cgroup_effects(batch).await;
         Ok("null".into())
     }
 
     pub async fn cgroup_attach(&self, pid: u32, path: &str) -> Result<String, JsValue> {
-        let (norm, remote_tok) = {
+        let (batch, norm, remote_tok) = {
             let mut state = self.state.borrow_mut();
             let cred = state.account.identity();
-            state.table.cgroup_attach(&cred, pid, path).map_err(fail)?;
+            let batch = state
+                .table
+                .cgroup_attach_effects(&cred, pid, path)
+                .map_err(fail)?;
             let norm = normalize_cgroup_path(path).unwrap_or_else(|_| path.to_string());
             let tok = state
                 .table
                 .proc(pid)
                 .and_then(|p| p.cred.remote.as_ref().map(|r| r.token.clone()));
-            (norm, tok)
+            (batch, norm, tok)
         };
+        self.apply_cgroup_effects(batch).await;
         if let Some(token) = remote_tok {
             self.sync_remote_io_quota_for_token(&token, &norm).await;
         }
@@ -4009,9 +4094,12 @@ impl Kernel {
     }
 
     pub async fn cgroup_remove(&self, path: &str) -> Result<String, JsValue> {
-        let mut state = self.state.borrow_mut();
-        let cred = state.account.identity();
-        state.table.cgroup_remove(&cred, path).map_err(fail)?;
+        let batch = {
+            let mut state = self.state.borrow_mut();
+            let cred = state.account.identity();
+            state.table.cgroup_remove_effects(&cred, path).map_err(fail)?
+        };
+        self.apply_cgroup_effects(batch).await;
         Ok("null".into())
     }
 
@@ -4873,20 +4961,7 @@ impl Kernel {
                 Ok(Value::Null)
             }
             Call::CgroupRemove { path } => {
-                let mut state = self.state.borrow_mut();
-                let cred = state
-                    .table
-                    .proc(pid)
-                    .filter(|p| p.state != ProcState::Zombie && p.owner_host == host)
-                    .ok_or(Errno::ESRCH)?
-                    .cred
-                    .identity
-                    .clone();
-                state.table.cgroup_remove(&cred, &path)?;
-                Ok(Value::Null)
-            }
-            Call::CgroupSet { path, key, value } => {
-                let (deliveries, revoked, norm) = {
+                let batch = {
                     let mut state = self.state.borrow_mut();
                     let cred = state
                         .table
@@ -4896,32 +4971,34 @@ impl Kernel {
                         .cred
                         .identity
                         .clone();
-                    let (d, r) = state.table.cgroup_set_with_revocations(
-                        &cred,
-                        &path,
-                        &key,
-                        &value,
-                        now_secs(),
-                    )?;
-                    let norm = normalize_cgroup_path(&path).unwrap_or(path);
-                    (d, r, norm)
+                    state.table.cgroup_remove_effects(&cred, &path)?
                 };
-                for d in deliveries {
-                    if d.killed {
-                        self.cloud_exited(d.pid, None).await;
-                    }
-                }
-                revoke_remote_tokens_state(&self.state, revoked).await;
-                if key == "io.max" {
-                    self.sync_remote_io_quota_subtree(&norm).await;
-                }
+                self.apply_cgroup_effects(batch).await;
+                Ok(Value::Null)
+            }
+            Call::CgroupSet { path, key, value } => {
+                let batch = {
+                    let mut state = self.state.borrow_mut();
+                    let cred = state
+                        .table
+                        .proc(pid)
+                        .filter(|p| p.state != ProcState::Zombie && p.owner_host == host)
+                        .ok_or(Errno::ESRCH)?
+                        .cred
+                        .identity
+                        .clone();
+                    state
+                        .table
+                        .cgroup_set_effects(&cred, &path, &key, &value, now_secs())?
+                };
+                self.apply_cgroup_effects(batch).await;
                 Ok(Value::Null)
             }
             Call::CgroupAttach {
                 pid: target_pid,
                 path,
             } => {
-                let (norm, remote_tok) = {
+                let (batch, norm, remote_tok) = {
                     let mut state = self.state.borrow_mut();
                     let cred = state
                         .table
@@ -4931,14 +5008,15 @@ impl Kernel {
                         .cred
                         .identity
                         .clone();
-                    state.table.cgroup_attach(&cred, target_pid, &path)?;
+                    let batch = state.table.cgroup_attach_effects(&cred, target_pid, &path)?;
                     let norm = normalize_cgroup_path(&path).unwrap_or(path);
                     let tok = state
                         .table
                         .proc(target_pid)
                         .and_then(|p| p.cred.remote.as_ref().map(|r| r.token.clone()));
-                    (norm, tok)
+                    (batch, norm, tok)
                 };
+                self.apply_cgroup_effects(batch).await;
                 if let Some(token) = remote_tok {
                     self.sync_remote_io_quota_for_token(&token, &norm).await;
                 }
@@ -4953,7 +5031,101 @@ impl Kernel {
         }
     }
 
-    /// Compute the strictest (minimum finite `rbps`/`wbps`) `io.max` policy across ALL live
+    /// Apply every host-visible effect produced by a cgroup mutation (`cgroup.kill`,
+    /// `cgroup.freeze`, `io.max`, `memory.max` OOM, `cgroup.procs` migration, or `rmdir`)
+    /// strictly AFTER dropping `self.state` borrows so ZERO signals, freeze transitions,
+    /// remote token revocations, or remote IO quota syncs are ever silently dropped.
+    pub(crate) fn dispatch_cgroup_effects_sync(&self, batch: &CgroupEffectBatch) {
+        if batch.is_empty() {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(cb) = self.cgroup_effect_handler.borrow().clone()
+            && (!batch.signals.is_empty()
+                || !batch.freeze_transitions.is_empty()
+                || batch.scheduler_dirty
+                || !batch.oom_kills.is_empty())
+        {
+            let payload = json!({
+                "signals": batch
+                    .signals
+                    .iter()
+                    .map(|s| json!({ "pid": s.pid, "signal": s.signal, "killed": s.killed }))
+                    .collect::<Vec<_>>(),
+                "freeze_transitions": batch
+                    .freeze_transitions
+                    .iter()
+                    .map(|f| json!({
+                        "pid": f.pid,
+                        "cgroup": f.cgroup,
+                        "frozen": f.frozen,
+                        "freeze_gen": f.freeze_gen,
+                    }))
+                    .collect::<Vec<_>>(),
+                "scheduler_dirty": batch.scheduler_dirty,
+                "oom_kills": batch
+                    .oom_kills
+                    .iter()
+                    .map(|o| json!({
+                        "cgroup_path": o.cgroup_path,
+                        "victim_pid": o.victim_pid,
+                        "usage_bytes": o.usage_bytes,
+                        "limit_bytes": o.limit_bytes,
+                    }))
+                    .collect::<Vec<_>>(),
+            })
+            .to_string();
+            let _ = cb.call1(&JsValue::NULL, &JsValue::from_str(&payload));
+        }
+    }
+
+    pub(crate) async fn apply_cgroup_effects(&self, batch: CgroupEffectBatch) {
+        if batch.is_empty() {
+            return;
+        }
+        self.dispatch_cgroup_effects_sync(&batch);
+
+        for d in &batch.signals {
+            if d.killed {
+                {
+                    let mut state = self.state.borrow_mut();
+                    let was_managed = state
+                        .login_session
+                        .managed
+                        .as_ref()
+                        .is_some_and(|m| m.pid == d.pid);
+                    if was_managed {
+                        state.login_session.managed = None;
+                        if let Some(startup) = state.login_session.startup.as_mut() {
+                            startup.observed_exit();
+                        }
+                    }
+                }
+                self.cloud_exited(d.pid, None).await;
+            }
+        }
+        if !batch.revoked_tokens.is_empty() {
+            revoke_remote_tokens_state(&self.state, batch.revoked_tokens).await;
+        }
+        let mut synced_paths = BTreeSet::new();
+        for io in &batch.io_policy_changes {
+            if synced_paths.insert(io.path.clone()) {
+                self.sync_remote_io_quota_subtree(&io.path).await;
+            }
+        }
+    }
+
+    pub(crate) async fn drain_pending_cgroup_effects(&self) {
+        let batch = {
+            let mut state = self.state.borrow_mut();
+            std::mem::take(&mut state.pending_cgroup_effects)
+        };
+        if !batch.is_empty() {
+            self.apply_cgroup_effects(batch).await;
+        }
+    }
+
+    /// Compute the strictest (minimum finite `rbps`/`wbps`/`riops`/`wiops`) `io.max` policy across ALL live
     /// processes holding `token` (F3-04: prevents moving one holder to `/user` from clearing a
     /// shared token's active limit).
     fn effective_token_io_quota(
@@ -4965,6 +5137,8 @@ impl Kernel {
         let mut found_any = false;
         let mut min_read: Option<u64> = None;
         let mut min_write: Option<u64> = None;
+        let mut min_read_iops: Option<u64> = None;
+        let mut min_write_iops: Option<u64> = None;
         let mut best_cg: Option<String> = None;
         let mut best_restricted = false;
 
@@ -4986,7 +5160,16 @@ impl Kernel {
             if let Some(w) = lim.write {
                 min_write = Some(min_write.map_or(w, |cur| cur.min(w)));
             }
-            let is_restricted = lim.read.is_some() || lim.write.is_some();
+            if let Some(ri) = lim.riops {
+                min_read_iops = Some(min_read_iops.map_or(ri, |cur| cur.min(ri)));
+            }
+            if let Some(wi) = lim.wiops {
+                min_write_iops = Some(min_write_iops.map_or(wi, |cur| cur.min(wi)));
+            }
+            let is_restricted = lim.read.is_some()
+                || lim.write.is_some()
+                || lim.riops.is_some()
+                || lim.wiops.is_some();
             let replace = match &best_cg {
                 None => true,
                 Some(prev) => {
@@ -5008,6 +5191,8 @@ impl Kernel {
             kernel::resource::IoLimit {
                 read: min_read,
                 write: min_write,
+                riops: min_read_iops,
+                wiops: min_write_iops,
             },
         )
     }
@@ -5839,6 +6024,7 @@ mod tests {
             pending_detach: false,
             host_epoch: 0,
             pending_revocations: Vec::new(),
+            pending_cgroup_effects: Default::default(),
             volume_tokens: Default::default(),
             stripped_control_tokens: Default::default(),
             explicit_proc_scope_ceilings: std::collections::BTreeMap::new(),

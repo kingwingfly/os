@@ -20,7 +20,10 @@
 
 use crate::dev_backend::{build_native_dev_backend_with_vblk, try_new_uuid_v4, try_random_hex};
 use crate::export_host::NativeExportBridge;
-use crate::kernel_actor::{KernelActor, NativeBootProfile, now_timespec};
+use crate::kernel_actor::{
+    KernelActor, NativeBootProfile, NativeCgroupBridge, NativeIoPaceControl, NativeVfsIoHook,
+    now_timespec,
+};
 use crate::kernel_rpc::{
     GuestFdEntry, GuestFdKind, KernelClient, KernelCmd, LoadedImage, SpawnProcessReq, WakeBus,
 };
@@ -31,7 +34,7 @@ use crate::overlay::{
 use crate::pipes::PipeHandle;
 use crate::proc_runner::{EpochTickerGuard, WasmRuntime, spawn_process_thread_with_exit};
 use crate::pty::PtyTable;
-use crate::signals::SignalControl;
+use crate::signals::{NativeCgroupRuntime, SignalControl};
 use abi::Errno;
 use abi::contract::{Durability, InstanceIdentity, WriterModel, mount_flags};
 use abi::fs::{OpenOptions, SetAttr, WriteAt};
@@ -64,6 +67,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Semaphore, mpsc};
+use vfs::cgroupfs::{CgroupBridge, CgroupFs};
 use vfs::devfs::{DefaultDeviceBackend, DevPtsFs, DevTmpFs};
 use vfs::gui_headless::HeadlessHostAdapter;
 use vfs::guidev::GuiDeviceRegistry;
@@ -262,6 +266,9 @@ pub struct OciBundleRunSpec {
     pub umask: u16,
     pub memory_max_bytes: u64,
     pub pids_max: u32,
+    pub cpu_max: Option<String>,
+    pub cpu_weight: Option<u32>,
+    pub io_max: Vec<String>,
     pub stdin_path: Option<PathBuf>,
     pub stdout_path: Option<PathBuf>,
     pub stderr_path: Option<PathBuf>,
@@ -2647,7 +2654,7 @@ async fn boot_oci_actor(
             import_host_fd_into_fs(root_fd.0, &*root_fs, &r_handle, 0, &mut budget).await?;
         }
 
-        for dir in ["/dev", "/proc", "/tmp"] {
+        for dir in ["/dev", "/proc", "/tmp", "/sys/fs/cgroup"] {
             ensure_dir_chain_on_cowfs(&root_fs, dir).await?;
         }
         if !spec.cwd.is_empty() && spec.cwd != "/" {
@@ -2670,25 +2677,62 @@ async fn boot_oci_actor(
         };
         {
             let mut tbl = proc_table.borrow_mut();
-            if spec.memory_max_bytes > 0 {
-                tbl.cgroup_set(
-                    &root_ident,
-                    "/",
-                    "memory.max",
-                    &spec.memory_max_bytes.to_string(),
-                    boot_ts.sec,
-                )
-                .map_err(|e| e.errno)?;
-            }
-            if spec.pids_max > 0 {
-                tbl.cgroup_set(
-                    &root_ident,
-                    "/",
-                    "pids.max",
-                    &spec.pids_max.to_string(),
-                    boot_ts.sec,
-                )
-                .map_err(|e| e.errno)?;
+            let seg: String = spec
+                .container_id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .take(64)
+                .collect();
+            let ctr_cg = format!(
+                "/cluster/{}",
+                if seg.is_empty() { "container" } else { &seg }
+            );
+            let _ = tbl.cgroup_create(&root_ident, None, &ctr_cg, None, None);
+            for target_cg in ["/", ctr_cg.as_str()] {
+                if spec.memory_max_bytes > 0 {
+                    tbl.cgroup_set(
+                        &root_ident,
+                        target_cg,
+                        "memory.max",
+                        &spec.memory_max_bytes.to_string(),
+                        boot_ts.sec,
+                    )
+                    .map_err(|e| e.errno)?;
+                }
+                if spec.pids_max > 0 {
+                    tbl.cgroup_set(
+                        &root_ident,
+                        target_cg,
+                        "pids.max",
+                        &spec.pids_max.to_string(),
+                        boot_ts.sec,
+                    )
+                    .map_err(|e| e.errno)?;
+                }
+                if let Some(cpu_max) = spec.cpu_max.as_deref() {
+                    tbl.cgroup_set(&root_ident, target_cg, "cpu.max", cpu_max, boot_ts.sec)
+                        .map_err(|e| e.errno)?;
+                }
+                if let Some(cpu_weight) = spec.cpu_weight {
+                    tbl.cgroup_set(
+                        &root_ident,
+                        target_cg,
+                        "cpu.weight",
+                        &cpu_weight.to_string(),
+                        boot_ts.sec,
+                    )
+                    .map_err(|e| e.errno)?;
+                }
+                for io_line in &spec.io_max {
+                    tbl.cgroup_set(&root_ident, target_cg, "io.max", io_line, boot_ts.sec)
+                        .map_err(|e| e.errno)?;
+                }
             }
             tbl.boot_init(OCI_HOST_LABEL, boot_ts.sec)
                 .map_err(|e| e.errno)?;
@@ -3269,12 +3313,59 @@ async fn boot_oci_actor(
             },
         )?;
 
+        let cgroup_rt = NativeCgroupRuntime::new();
+        let io_pace = Rc::new(NativeIoPaceControl::default());
+        let pid1_sig = SignalControl::new();
+        pid1_sig.bind_cgroup_runtime(Arc::clone(&cgroup_rt));
+        let sig_ctrls = Rc::new(RefCell::new(HashMap::from([(1, Arc::clone(&pid1_sig))])));
+        cgroup_rt.sync_from_table(&proc_table.borrow());
+
+        vfs.set_io_hook(Rc::new(NativeVfsIoHook {
+            proc_table: Rc::clone(&proc_table),
+            cgroup_rt: Arc::clone(&cgroup_rt),
+            pace: Rc::clone(&io_pace),
+        }));
+        let cg_bridge: Rc<dyn CgroupBridge> = Rc::new(NativeCgroupBridge {
+            proc_table: Rc::clone(&proc_table),
+            sig_ctrls: Rc::clone(&sig_ctrls),
+            cgroup_rt: Arc::clone(&cgroup_rt),
+            wake: Arc::clone(&wake),
+        });
+        let cg_fs = Rc::new(CgroupFs::new(
+            FsId("cgroup2".to_string()),
+            boot_ts,
+            cg_bridge,
+        ));
+        let cg_backing = Rc::new(
+            MountBacking::new(cg_fs as Rc<dyn Filesystem>, FsType::Cgroup2)
+                .with_ceilings(true, true),
+        );
+        let _ = vfs
+            .mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                cg_backing,
+                None,
+                "cgroup2",
+                "/sys/fs/cgroup",
+                MountFlags {
+                    rdonly: true,
+                    nosuid: true,
+                    nodev: true,
+                    noexec: true,
+                    ..MountFlags::default()
+                },
+                mount_flags::MS_RDONLY
+                    | mount_flags::MS_NOSUID
+                    | mount_flags::MS_NODEV
+                    | mount_flags::MS_NOEXEC,
+                None,
+            )
+            .await;
+
         let cowfs_mounts = Rc::new(RefCell::new(cowfs_list));
         let root_cowfs = Rc::new(RefCell::new(Some(Rc::clone(&root_fs))));
         let root_volume_uuid = Rc::new(RefCell::new(Some(root_vol.0.clone())));
-        let pid1_sig = SignalControl::new();
-        let mut sig_ctrls = HashMap::new();
-        sig_ctrls.insert(1, Arc::clone(&pid1_sig));
 
         let actor = KernelActor {
             instance_id: container_instance_id,
@@ -3331,6 +3422,8 @@ async fn boot_oci_actor(
             verified_gui_images: HashMap::new(),
             gui_unit_images: HashMap::new(),
             sig_ctrls,
+            cgroup_rt,
+            io_pace,
             rights_side_table: HashMap::new(),
             next_rights_handle: 1,
             wake,

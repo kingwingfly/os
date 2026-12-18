@@ -46,12 +46,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use zeroize::{Zeroize, Zeroizing};
+use vfs::cgroupfs::{
+    CgroupBridge, CgroupCpuStat, CgroupDirInfo, CgroupFs, CgroupIoDeviceStat, CgroupMemoryEvents,
+    CgroupPidsEvents,
+};
 use vfs::devfs::DevTmpFs;
 use vfs::memfs::MemFs;
 use vfs::procfs::{EmptyProcProvider, ProcFs, ProcMetaSnapshot};
 use vfs::{
     BoxFuture, Cred, DefaultFilesystemFactory, FileType, Filesystem, FsId, FsType, MountBacking,
-    MountFlags, SeekFrom, StartAnchor, Vfs,
+    MountFlags, SeekFrom, StartAnchor, Vfs, VfsIoHook,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -1421,6 +1425,12 @@ struct SandboxBootConfig {
     #[serde(default = "default_pids_max")]
     pids_max: u32,
     #[serde(default)]
+    cpu_max: Option<String>,
+    #[serde(default)]
+    cpu_weight: Option<u32>,
+    #[serde(default)]
+    io_max: Vec<String>,
+    #[serde(default)]
     trust_json: Option<String>,
     #[serde(default)]
     allow_unsigned_dev: bool,
@@ -1841,11 +1851,172 @@ struct SandboxGuestFd {
     is_dir: bool,
 }
 
+struct SandboxVfsIoHook {
+    proc_table: Rc<RefCell<LocalProcessTable>>,
+}
+
+impl VfsIoHook for SandboxVfsIoHook {
+    fn pace_io<'a>(
+        &'a self,
+        pid: u32,
+        dev_key: &'a str,
+        is_write: bool,
+        bytes: u64,
+        nonblock: bool,
+    ) -> BoxFuture<'a, ()> {
+        if bytes == 0 {
+            return Box::pin(async { Ok(()) });
+        }
+        let dir = if is_write {
+            kernel::cgroup_accounting::IoDirection::Write
+        } else {
+            kernel::cgroup_accounting::IoDirection::Read
+        };
+        let now_ms = crate::now_ms();
+        let decision = {
+            let mut tbl = self.proc_table.borrow_mut();
+            tbl.pace_local_io(pid, dev_key, dir, bytes, 1, now_ms, nonblock)
+        };
+        Box::pin(async move {
+            match decision {
+                Ok(dec) => {
+                    if dec.sleep_ms > 0 {
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            let _ = crate::helper::sleep_ms(
+                                dec.sleep_ms.min(u32::MAX as u64) as u32,
+                            )
+                            .await;
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                dec.sleep_ms.min(50),
+                            ));
+                        }
+                    }
+                    Ok(())
+                }
+                Err(e) if e.errno == Errno::EAGAIN => Err(Errno::EAGAIN),
+                Err(_) => Ok(()),
+            }
+        })
+    }
+
+    fn record_io(&self, pid: u32, dev_key: &str, is_write: bool, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let dir = if is_write {
+            kernel::cgroup_accounting::IoDirection::Write
+        } else {
+            kernel::cgroup_accounting::IoDirection::Read
+        };
+        if let Ok(mut tbl) = self.proc_table.try_borrow_mut() {
+            let _ = tbl.record_local_io(pid, dev_key, dir, bytes);
+        }
+    }
+}
+
+struct SandboxCgroupBridge {
+    proc_table: Rc<RefCell<LocalProcessTable>>,
+}
+
+impl CgroupBridge for SandboxCgroupBridge {
+    fn stat_cgroup(&self, path: &str) -> vfs::Result<CgroupDirInfo> {
+        let tbl = self.proc_table.borrow();
+        let snap = tbl.cgroup_snapshot(path).map_err(|e| e.errno)?;
+        Ok(CgroupDirInfo {
+            path: snap.path,
+            owner_uid: snap.owner_uid,
+            controllers: snap.controllers,
+            pids_current: snap.pids_current,
+            pids_max: snap.pids_max,
+            pids_events: CgroupPidsEvents {
+                max: snap.pids_events.max,
+            },
+            memory_current: snap.memory_current,
+            memory_max: snap.memory_max,
+            memory_peak: snap.memory_peak,
+            memory_events: CgroupMemoryEvents {
+                max: snap.memory_events.max,
+                oom: snap.memory_events.oom,
+                oom_kill: snap.memory_events.oom_kill,
+            },
+            io_max: snap.io_max,
+            io_stat: snap
+                .io_stat
+                .devices
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        k,
+                        CgroupIoDeviceStat {
+                            rbytes: v.rbytes,
+                            wbytes: v.wbytes,
+                            rios: v.rios,
+                            wios: v.wios,
+                        },
+                    )
+                })
+                .collect(),
+            cpu_max: snap.cpu_max,
+            cpu_weight: snap.cpu_weight,
+            cpu_stat: CgroupCpuStat {
+                usage_usec: snap.cpu_stat.usage_usec,
+                user_usec: snap.cpu_stat.user_usec,
+                system_usec: snap.cpu_stat.system_usec,
+                nr_periods: snap.cpu_stat.nr_periods,
+                nr_throttled: snap.cpu_stat.nr_throttled,
+                throttled_usec: snap.cpu_stat.throttled_usec,
+            },
+            requested_freeze: snap.requested_freeze,
+            frozen: snap.frozen,
+            devices_allow: snap.devices_allow,
+            devices_deny: snap.devices_deny,
+            direct_pids: snap.direct_pids,
+            subtree_populated: snap.subtree_populated,
+        })
+    }
+
+    fn subtree_control(&self, path: &str) -> vfs::Result<String> {
+        Ok(self
+            .proc_table
+            .borrow()
+            .cgroup_snapshot(path)
+            .map_err(|e| e.errno)?
+            .subtree_control)
+    }
+
+    fn list_children(&self, path: &str) -> vfs::Result<Vec<String>> {
+        self.proc_table
+            .borrow()
+            .cgroup_children(path)
+            .map_err(|e| e.errno)
+    }
+
+    fn create_cgroup(&self, _cred: &Cred, _path: &str) -> vfs::Result<()> {
+        Err(Errno::EROFS)
+    }
+
+    fn remove_cgroup(&self, _cred: &Cred, _path: &str) -> vfs::Result<()> {
+        Err(Errno::EROFS)
+    }
+
+    fn set_control(&self, _cred: &Cred, _path: &str, _key: &str, _value: &str) -> vfs::Result<()> {
+        Err(Errno::EROFS)
+    }
+
+    fn attach_pid(&self, _cred: &Cred, _pid: u32, _path: &str) -> vfs::Result<()> {
+        Err(Errno::EROFS)
+    }
+}
+
 /// Isolated per-attempt browser/Node WASM sandbox kernel (`#[wasm_bindgen]`).
 #[wasm_bindgen]
 pub struct SandboxKernel {
     vfs: Vfs,
-    _proc_table: Rc<RefCell<LocalProcessTable>>,
+    proc_table: Rc<RefCell<LocalProcessTable>>,
     store: Rc<SandboxCowStore>,
     root_fs: Rc<CowFs<SandboxCowStore, SandboxCowStore>>,
     output_fs: Rc<CowFs<SandboxCowStore, SandboxCowStore>>,
@@ -2016,25 +2187,62 @@ impl SandboxKernel {
         };
         {
             let mut tbl = proc_table.borrow_mut();
-            if cfg.memory_max_bytes > 0 {
-                tbl.cgroup_set(
-                    &root_ident,
-                    "/",
-                    "memory.max",
-                    &cfg.memory_max_bytes.to_string(),
-                    boot_ts.sec,
-                )
-                .map_err(|e| map_errno(e.errno))?;
-            }
-            if cfg.pids_max > 0 {
-                tbl.cgroup_set(
-                    &root_ident,
-                    "/",
-                    "pids.max",
-                    &cfg.pids_max.to_string(),
-                    boot_ts.sec,
-                )
-                .map_err(|e| map_errno(e.errno))?;
+            let seg: String = cfg
+                .workload_id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .take(64)
+                .collect();
+            let workload_cg = format!(
+                "/cluster/{}",
+                if seg.is_empty() { "workload" } else { &seg }
+            );
+            let _ = tbl.cgroup_create(&root_ident, None, &workload_cg, None, None);
+            for target_cg in ["/", workload_cg.as_str()] {
+                if cfg.memory_max_bytes > 0 {
+                    tbl.cgroup_set(
+                        &root_ident,
+                        target_cg,
+                        "memory.max",
+                        &cfg.memory_max_bytes.to_string(),
+                        boot_ts.sec,
+                    )
+                    .map_err(|e| map_errno(e.errno))?;
+                }
+                if cfg.pids_max > 0 {
+                    tbl.cgroup_set(
+                        &root_ident,
+                        target_cg,
+                        "pids.max",
+                        &cfg.pids_max.to_string(),
+                        boot_ts.sec,
+                    )
+                    .map_err(|e| map_errno(e.errno))?;
+                }
+                if let Some(cpu_max) = cfg.cpu_max.as_deref() {
+                    tbl.cgroup_set(&root_ident, target_cg, "cpu.max", cpu_max, boot_ts.sec)
+                        .map_err(|e| map_errno(e.errno))?;
+                }
+                if let Some(cpu_weight) = cfg.cpu_weight {
+                    tbl.cgroup_set(
+                        &root_ident,
+                        target_cg,
+                        "cpu.weight",
+                        &cpu_weight.to_string(),
+                        boot_ts.sec,
+                    )
+                    .map_err(|e| map_errno(e.errno))?;
+                }
+                for io_line in &cfg.io_max {
+                    tbl.cgroup_set(&root_ident, target_cg, "io.max", io_line, boot_ts.sec)
+                        .map_err(|e| map_errno(e.errno))?;
+                }
             }
             tbl.boot_init(SANDBOX_HOST_LABEL, boot_ts.sec)
                 .map_err(|e| map_errno(e.errno))?;
@@ -2131,11 +2339,54 @@ impl SandboxKernel {
                     .map(|tbl| tbl.uptime_secs(crate::now_secs()))
                     .unwrap_or(0)
             }));
+            vfs.set_io_hook(Rc::new(SandboxVfsIoHook {
+                proc_table: Rc::clone(&proc_table),
+            }));
         }
 
         let sys_ns = vfs.system_namespace();
         let mut root_cred = Cred::root();
         root_cred.umask = 0;
+
+        // Mount read-only `/sys/fs/cgroup` so sandbox workloads can inspect their effective
+        // `cpu.max`, `cpu.stat`, `memory.max`, `io.max`, `io.stat`, and `pids.max` limits.
+        let _ = vfs.mkdirat(1, StartAnchor::Root, "/sys", 0o755).await;
+        let _ = vfs.mkdirat(1, StartAnchor::Root, "/sys/fs", 0o755).await;
+        let _ = vfs
+            .mkdirat(1, StartAnchor::Root, "/sys/fs/cgroup", 0o755)
+            .await;
+        let cg_fs = Rc::new(CgroupFs::new(
+            FsId("cgroup2:sandbox".to_string()),
+            boot_ts,
+            Rc::new(SandboxCgroupBridge {
+                proc_table: Rc::clone(&proc_table),
+            }),
+        ));
+        let _ = vfs
+            .mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                Rc::new(
+                    MountBacking::new(cg_fs as Rc<dyn Filesystem>, FsType::Cgroup2)
+                        .with_ceilings(true, true),
+                ),
+                None,
+                "cgroup2",
+                "/sys/fs/cgroup",
+                MountFlags {
+                    rdonly: true,
+                    nosuid: true,
+                    nodev: true,
+                    noexec: true,
+                    ..MountFlags::default()
+                },
+                mount_flags::MS_RDONLY
+                    | mount_flags::MS_NOSUID
+                    | mount_flags::MS_NODEV
+                    | mount_flags::MS_NOEXEC,
+                None,
+            )
+            .await;
 
         // `/proc`
         let proc_fs = Rc::new(ProcFs::new(
@@ -2473,7 +2724,7 @@ impl SandboxKernel {
 
         Ok(SandboxKernel {
             vfs,
-            _proc_table: proc_table,
+            proc_table,
             store,
             root_fs,
             output_fs,
@@ -2513,6 +2764,54 @@ impl SandboxKernel {
 
     pub fn stderr_bytes(&self) -> Uint8Array {
         Uint8Array::from(self.stderr_buf.borrow().as_slice())
+    }
+
+    /// Request a bounded CPU execution slice for sandbox PID 1 from its `cpu.max`/`cpu.weight`
+    /// hierarchical cgroup scheduler.
+    pub fn request_cpu_slice(&self, quantum_usec: u64) -> Result<String, JsValue> {
+        let now_usec = crate::now_ms().saturating_mul(1_000);
+        let decision = self
+            .proc_table
+            .borrow_mut()
+            .request_cpu_slice(1, now_usec, quantum_usec.clamp(1_000, 50_000))
+            .map_err(|e| map_errno(e.errno))?;
+        match decision {
+            kernel::scheduler::SliceDecision::Granted {
+                slice_usec,
+                period_gen,
+            } => Ok(json!({
+                "granted": true,
+                "slice_usec": slice_usec,
+                "period_gen": period_gen,
+            })
+            .to_string()),
+            kernel::scheduler::SliceDecision::Throttled {
+                wake_at_usec,
+                throttled_cgroup,
+                quota_throttled,
+            } => Ok(json!({
+                "granted": false,
+                "wake_at_usec": wake_at_usec,
+                "wait_usec": wake_at_usec.saturating_sub(now_usec),
+                "throttled_cgroup": throttled_cgroup.0,
+                "quota_throttled": quota_throttled,
+            })
+            .to_string()),
+        }
+    }
+
+    /// Account executed CPU microseconds for sandbox PID 1 and reconcile unused slice budget.
+    pub fn account_cpu_execution(
+        &self,
+        user_usec: u64,
+        system_usec: u64,
+        reserved_slice_usec: u64,
+    ) -> Result<(), JsValue> {
+        let now_usec = crate::now_ms().saturating_mul(1_000);
+        self.proc_table
+            .borrow_mut()
+            .account_cpu_execution(1, user_usec, system_usec, reserved_slice_usec, now_usec)
+            .map_err(|e| map_errno(e.errno))
     }
 
     /// Execute one WASI filesystem/device/proc syscall against this isolated sandbox's `Vfs`.
@@ -2911,6 +3210,54 @@ impl SandboxKernel {
                 match self.vfs.ftruncate(1, kfd, size).await {
                     Ok(_) => reply_obj(0, json!({}), None),
                     Err(e) => reply_obj(wasi_errno(e), json!({}), None),
+                }
+            }
+            "cgroup_slice" => {
+                let user_usec = req["user_usec"].as_u64().unwrap_or(0);
+                let system_usec = req["system_usec"].as_u64().unwrap_or(0);
+                let reserved_slice_usec = req["reserved_slice_usec"].as_u64().unwrap_or(0);
+                let quantum_usec = req["quantum_usec"].as_u64().unwrap_or(4_000).clamp(1_000, 50_000);
+                let now_usec = crate::now_ms().saturating_mul(1_000);
+                if user_usec > 0 || system_usec > 0 || reserved_slice_usec > 0 {
+                    let _ = self.proc_table.borrow_mut().account_cpu_execution(
+                        1,
+                        user_usec,
+                        system_usec,
+                        reserved_slice_usec,
+                        now_usec,
+                    );
+                }
+                match self
+                    .proc_table
+                    .borrow_mut()
+                    .request_cpu_slice(1, now_usec, quantum_usec)
+                {
+                    Ok(kernel::scheduler::SliceDecision::Granted {
+                        slice_usec,
+                        period_gen,
+                    }) => reply_obj(
+                        0,
+                        json!({
+                            "granted": true,
+                            "slice_usec": slice_usec,
+                            "period_gen": period_gen,
+                        }),
+                        None,
+                    ),
+                    Ok(kernel::scheduler::SliceDecision::Throttled {
+                        wake_at_usec,
+                        quota_throttled,
+                        ..
+                    }) => reply_obj(
+                        0,
+                        json!({
+                            "granted": false,
+                            "wait_usec": wake_at_usec.saturating_sub(now_usec),
+                            "quota_throttled": quota_throttled,
+                        }),
+                        None,
+                    ),
+                    Err(e) => reply_obj(wasi_errno(e.errno), json!({}), None),
                 }
             }
             _ => reply_obj(wasi_errno(Errno::ENOSYS), json!({}), None),
@@ -3374,6 +3721,9 @@ mod store_tests {
             instance_id: "inst-1".into(),
             memory_max_bytes: default_mem_max(),
             pids_max: default_pids_max(),
+            cpu_max: None,
+            cpu_weight: None,
+            io_max: vec![],
             trust_json,
             allow_unsigned_dev,
             allow_public_output: false,

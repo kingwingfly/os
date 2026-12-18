@@ -24,25 +24,25 @@ use wasmtime::{Caller, Linker};
 
 type HostRes<T> = Result<T, wasmtime::Error>;
 
-/// Signal / stop / kill check directly usable from any `Caller<'_, ProcessHost>` host function.
+/// Signal / freeze / stop / kill check directly usable from any `Caller<'_, ProcessHost>` host function.
 fn check_signals_caller(
     caller: &mut Caller<'_, ProcessHost>,
     interruptible: bool,
 ) -> Result<bool, wasmtime::Error> {
-    if let Some(sig) = caller.data().signals.ctrl.killed_signal() {
-        return Err(wasmtime::Error::new(GuestControlFlow::Exit {
-            code: 128 + i32::from(sig),
-            signal: Some(sig),
-        }));
-    }
+    // Honor SIGKILL + deadlock-free `cgroup.freeze` (orthogonal to SIGSTOP/SIGCONT; transparent
+    // restart after thaw, never returning spurious EINTR to blocking pipe/PTY/socket/waitpid loops).
+    let _ = crate::proc_runner::enforce_cgroup_execution_gate(caller.data_mut(), true, false)?;
     if caller.data().signals.ctrl.is_stopped() {
+        let pid = caller.data().pid;
+        if let Some(rt) = caller.data().signals.ctrl.cgroup_runtime().cloned() {
+            rt.set_task_active(pid, false);
+        }
         let cause = caller
             .data()
             .signals
             .ctrl
             .stop_cause
             .load(std::sync::atomic::Ordering::SeqCst) as u8;
-        let pid = caller.data().pid;
         caller
             .data()
             .kernel
@@ -144,6 +144,46 @@ fn check_signals_caller(
     Ok(interruptible && interrupted)
 }
 
+fn pace_kfd_io_on_guest_thread(
+    caller: &mut Caller<'_, ProcessHost>,
+    pid: u32,
+    kfd: u32,
+    is_write: bool,
+    bytes: u64,
+) -> HostRes<Result<(), Errno>> {
+    if bytes == 0 {
+        return Ok(Ok(()));
+    }
+    let sleep_ms = match caller.data().kernel.call_sync(|reply| KernelCmd::PaceKfdIo {
+        pid,
+        kfd,
+        is_write,
+        bytes,
+        reply,
+    }) {
+        Ok(ms) => ms,
+        Err(e) => return Ok(Err(e)),
+    };
+    if sleep_ms == 0 {
+        return Ok(Ok(()));
+    }
+    if let Some(rt) = caller.data().signals.ctrl.cgroup_runtime().cloned() {
+        rt.set_task_active(pid, false);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_millis(sleep_ms);
+    loop {
+        if check_signals_caller(caller, true)? {
+            return Ok(Err(Errno::EINTR));
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(Ok(()));
+        }
+        let rem = (deadline - now).min(Duration::from_millis(25));
+        caller.data().signals.ctrl.wait_timeout(rem);
+    }
+}
+
 fn resolve_anchor(
     caller: &Caller<'_, ProcessHost>,
     fd: u32,
@@ -234,6 +274,7 @@ const MAX_IO_BYTES: usize = 16 * 1024 * 1024;
 fn should_interrupt_blocking(ctrl: &crate::signals::SignalControl) -> Result<(), Errno> {
     if ctrl.killed_signal().is_some()
         || ctrl.is_stopped()
+        || ctrl.is_freeze_requested()
         || (ctrl.pending.load(std::sync::atomic::Ordering::SeqCst)
             & !ctrl.mask.load(std::sync::atomic::Ordering::SeqCst))
             != 0
@@ -521,6 +562,9 @@ fn do_waitpid(
         }) {
             Ok(w) if !w.nothing || nohang => return Ok(Ok(w)),
             Ok(_) => {
+                if let Some(rt) = caller.data().signals.ctrl.cgroup_runtime().cloned() {
+                    rt.set_task_active(pid, false);
+                }
                 caller
                     .data()
                     .kernel
@@ -592,6 +636,7 @@ fn do_fd_read(
                     kfd,
                     offset: None,
                     len: want,
+                    already_paced: false,
                     reply,
                 }) {
                     Ok(bytes) => {
@@ -638,11 +683,21 @@ fn do_fd_read(
                     break;
                 }
                 let req_len = (len as usize).min(rem);
+                match pace_kfd_io_on_guest_thread(caller, pid, kfd, false, req_len as u64)? {
+                    Ok(()) => {}
+                    Err(e) => {
+                        if total_read > 0 {
+                            break;
+                        }
+                        return Ok(abi_to_wasi(e));
+                    }
+                }
                 match caller.data().kernel.call_sync(|reply| KernelCmd::ReadKfd {
                     pid,
                     kfd,
                     offset: None,
                     len: req_len,
+                    already_paced: true,
                     reply,
                 }) {
                     Ok(bytes) => {
@@ -914,6 +969,7 @@ fn do_fd_write(
                     kfd,
                     offset: None,
                     data: payload.clone(),
+                    already_paced: false,
                     reply,
                 }) {
                     Ok(n) => break n,
@@ -933,11 +989,15 @@ fn do_fd_write(
                 return Ok(WASI_EBADF);
             }
             let pid = caller.data().pid;
+            if let Err(e) = pace_kfd_io_on_guest_thread(caller, pid, kfd, true, payload.len() as u64)? {
+                return Ok(abi_to_wasi(e));
+            }
             match caller.data().kernel.call_sync(|reply| KernelCmd::WriteKfd {
                 pid,
                 kfd,
                 offset: None,
                 data: payload,
+                already_paced: true,
                 reply,
             }) {
                 Ok(n) => n,
@@ -1119,6 +1179,14 @@ fn register_os_runtime(linker: &mut Linker<ProcessHost>) -> wasmtime::Result<()>
             }
             caller.data_mut().limiter.grow_reserved = 0;
             result
+        },
+    )?;
+    linker.func_wrap(
+        "os_runtime",
+        "execution_checkpoint",
+        |mut caller: Caller<'_, ProcessHost>| -> HostRes<()> {
+            let _ = crate::proc_runner::enforce_cgroup_execution_gate(caller.data_mut(), false, true)?;
+            Ok(())
         },
     )?;
     Ok(())
@@ -1756,11 +1824,27 @@ fn register_wasi_preview1(linker: &mut Linker<ProcessHost>, module: &str) -> was
                     break;
                 }
                 let req_len = (len as usize).min(rem);
+                match pace_kfd_io_on_guest_thread(
+                    &mut caller,
+                    pid,
+                    kfd,
+                    false,
+                    req_len as u64,
+                )? {
+                    Ok(()) => {}
+                    Err(e) => {
+                        if total > 0 {
+                            break;
+                        }
+                        return Ok(abi_to_wasi(e));
+                    }
+                }
                 match caller.data().kernel.call_sync(|reply| KernelCmd::ReadKfd {
                     pid,
                     kfd,
                     offset: Some(at),
                     len: req_len,
+                    already_paced: true,
                     reply,
                 }) {
                     Ok(bytes) => {
@@ -1888,11 +1972,27 @@ fn register_wasi_preview1(linker: &mut Linker<ProcessHost>, module: &str) -> was
                     Ok(b) => b,
                     Err(e) => return Ok(abi_to_wasi(e)),
                 };
+                match pace_kfd_io_on_guest_thread(
+                    &mut caller,
+                    pid,
+                    kfd,
+                    true,
+                    bytes.len() as u64,
+                )? {
+                    Ok(()) => {}
+                    Err(e) => {
+                        if total > 0 {
+                            break;
+                        }
+                        return Ok(abi_to_wasi(e));
+                    }
+                }
                 match caller.data().kernel.call_sync(|reply| KernelCmd::WriteKfd {
                     pid,
                     kfd,
                     offset: Some(at),
                     data: bytes,
+                    already_paced: true,
                     reply,
                 }) {
                     Ok(n) => {
@@ -5451,13 +5551,31 @@ fn register_os_module(linker: &mut Linker<ProcessHost>, module: &str) -> wasmtim
             let pid = caller.data().pid;
             let umask = caller.data().umask;
             let guest_fds = caller.data().guest_fd_map();
-            let mut results = caller.data().kernel.call_sync(|reply| KernelCmd::SysBatch {
-                pid,
-                umask,
-                calls,
-                guest_fds,
-                reply,
-            });
+            let (mut results, io_sleep_ms) = {
+                let _crit = caller.data().signals.ctrl.enter_host_critical();
+                caller.data().kernel.call_sync(|reply| KernelCmd::SysBatch {
+                    pid,
+                    umask,
+                    calls,
+                    guest_fds,
+                    reply,
+                })
+            };
+            if io_sleep_ms > 0 {
+                if let Some(rt) = caller.data().signals.ctrl.cgroup_runtime().cloned() {
+                    rt.set_task_active(pid, false);
+                }
+                let deadline = Instant::now() + Duration::from_millis(io_sleep_ms);
+                loop {
+                    let _ = check_signals_caller(&mut caller, false)?;
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let rem = (deadline - now).min(Duration::from_millis(25));
+                    caller.data().signals.ctrl.wait_timeout(rem);
+                }
+            }
             let mut closed_refs = std::collections::HashSet::new();
             for (idx, (_, close_ref)) in call_fd_meta.iter().enumerate() {
                 if let Some(fdref) = close_ref

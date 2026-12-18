@@ -30,8 +30,9 @@ use os_services::sysmon::{
     parse_home_inspect, parse_home_list, parse_manager_description, parse_repart_inspect,
     parse_repart_list, parse_security_state, parse_soft_reboot_check, parse_sysupdate_check,
     parse_sysupdate_list, parse_tpm2_status, parse_unit_action_status, parse_units_list,
-    parse_varlink_get_info, parse_varlink_interface_description, subsystem_error_from_io,
-    subsystem_error_from_varlink, valid_unit_name, valid_username, valid_volume_name,
+    parse_varlink_get_info, parse_varlink_interface_description, scan_cgroup_hierarchy,
+    subsystem_error_from_io, subsystem_error_from_varlink, valid_unit_name, valid_username,
+    valid_volume_name,
 };
 use os_varlink::{
     ALL_SYSTEMD_INTERFACES, MAX_VARLINK_FRAME_BYTES, VarlinkCall, VarlinkResponse,
@@ -918,6 +919,7 @@ impl SysmonApp {
             repart_list,
             home_list,
             interface_probes,
+            cgroups: scan_cgroup_hierarchy(Path::new("/sys/fs/cgroup")),
         });
         self.last_refresh = Some(Instant::now());
     }

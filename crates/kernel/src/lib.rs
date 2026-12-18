@@ -6,6 +6,7 @@
 //! It keeps nothing itself: a store (`Fs`) holds the names, inodes and accounts. The Worker's
 //! is SQLite in its Durable Object; tests use `MemStore`.
 pub mod accounts;
+pub mod cgroup_accounting;
 pub mod homed;
 pub mod init;
 pub mod lifecycle;
@@ -15,7 +16,9 @@ mod namei;
 pub mod proc_table;
 pub mod registry;
 pub mod resource;
+pub mod scheduler;
 pub mod startup;
+pub mod watch;
 mod xattr;
 
 use abi::{
