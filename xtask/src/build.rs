@@ -1,11 +1,19 @@
-use crate::{Result, package};
+//! Unified OS build orchestrator (`cargo xtask build`).
+//!
+//! Owns all Rust/WASM/WASI compilation, `wasm-bindgen`, `wasm-opt`, WASM custom-section
+//! stripping, reproducible `dash` shell builds (`shell::build_dash`), Cloudflare Worker builds
+//! (`worker::build_worker`), destination ownership checks, and SHA-384 build provenance.
+//! Invokes lean JS-only `scripts/bundle-web.mjs` solely for `esbuild`, `binaryen` `.rv1`
+//! transforms, and GUI JSON/HTML assembly.
+
+use crate::{Result, package, paths, shell, worker};
 use os_image::digest;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha384};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -14,6 +22,31 @@ fn sha384_hex(bytes: &[u8]) -> String {
 }
 
 const RECORD: &str = "build-provenance.json";
+const MAX_RAW_WASM_BYTES: u64 = 25 * 1024 * 1024;
+
+const SERVICE_BINS: &[&str] = &[
+    "supervise",
+    "init",
+    "early_init",
+    "mountd",
+    "exportd",
+    "kubelet",
+    "netd",
+    "compositor",
+    "desktop-shell",
+    "greeter",
+    "gui-sample-doc",
+    "gui-sample-pixel",
+    "osh",
+    "terminal",
+    "files",
+    "mounts",
+    "settings",
+    "editor",
+    "preview",
+    "present-app",
+    "sysmon",
+];
 
 const SYSTEM_BINS: &[&str] = &[
     "coreutils",
@@ -41,6 +74,22 @@ const SYSTEM_BINS: &[&str] = &[
     "sysmon",
 ];
 
+const PREVIEW_GROUPS: &[(&str, &str, &[&str])] = &[
+    ("pdf", "release", &["preview_pdf"]),
+    ("archive", "release", &["preview_archive"]),
+    ("diagram", "size", &["preview_diagram"]),
+    (
+        "code",
+        "release",
+        &[
+            "preview_code_web",
+            "preview_code_systems",
+            "preview_code_apps",
+            "preview_code_scripts",
+        ],
+    ),
+];
+
 const PREVIEW_BINS: &[&str] = &[
     "preview_pdf",
     "preview_archive",
@@ -65,7 +114,37 @@ const EXTRA_NATIVE_ARTIFACTS: &[&str] = &[
     "usr/bin/early_init.wasm",
 ];
 
+const REQUIRED_PINNED_BUNDLES: &[&str] = &[
+    "offline-sw.js",
+    "offline-installer.js",
+    "client-kernel.js",
+    "console-window.js",
+    "greeter.js",
+    "shell-session.js",
+];
+
 const COMPILER_ENV_KEYS: &[&str] = &["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CC", "CFLAGS", "AR"];
+
+const WASM_OPT_BROWSER_FEATURES: &[&str] = &[
+    "--enable-bulk-memory",
+    "--enable-sign-ext",
+    "--enable-mutable-globals",
+    "--enable-nontrapping-float-to-int",
+    "--enable-reference-types",
+    "--enable-multivalue",
+    "--enable-simd",
+];
+
+#[derive(Clone, Debug, Default)]
+pub struct BuildOptions {
+    pub out_dir: Option<PathBuf>,
+    pub content: Option<PathBuf>,
+    pub web_only: bool,
+    pub worker: bool,
+    pub worker_only: bool,
+    pub no_wrangler_config: bool,
+    pub jobs: Option<usize>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -115,6 +194,194 @@ fn required_native_artifact_paths() -> Vec<String> {
     }
     out.sort();
     out
+}
+
+fn read_wasm_leb_u32(bytes: &[u8], pos: &mut usize) -> Result<u32> {
+    let mut value: u32 = 0;
+    let mut shift: u32 = 0;
+    loop {
+        if *pos >= bytes.len() || shift > 28 {
+            return Err("invalid WebAssembly LEB128 u32".into());
+        }
+        let byte = bytes[*pos];
+        *pos += 1;
+        value |= u32::from(byte & 0x7f) << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+    }
+}
+
+/// Spec-compliant custom-section stripper removing `name`, `producers`, `sourceMappingURL`,
+/// and DWARF `.debug_*` custom sections without modifying code or data sections.
+pub fn strip_wasm_custom_sections(bytes: &[u8]) -> Result<Vec<u8>> {
+    if bytes.len() < 8 || &bytes[0..4] != b"\0asm" {
+        return Err("expected a valid WebAssembly binary header".into());
+    }
+    let mut kept: Vec<&[u8]> = vec![&bytes[0..8]];
+    let mut pos = 8usize;
+    let mut removed = 0usize;
+    while pos < bytes.len() {
+        let sec_start = pos;
+        let id = bytes[pos];
+        pos += 1;
+        let len = read_wasm_leb_u32(bytes, &mut pos)? as usize;
+        let body_start = pos;
+        let sec_end = body_start
+            .checked_add(len)
+            .ok_or("WebAssembly section length overflow")?;
+        if sec_end > bytes.len() {
+            return Err("truncated WebAssembly section".into());
+        }
+        let mut drop = false;
+        if id == 0 {
+            let mut name_pos = body_start;
+            let name_len = read_wasm_leb_u32(bytes, &mut name_pos)? as usize;
+            if let Some(name_end) = name_pos.checked_add(name_len)
+                && name_end <= sec_end
+                && let Ok(name) = std::str::from_utf8(&bytes[name_pos..name_end])
+                && (matches!(name, "name" | "producers" | "sourceMappingURL")
+                    || name.starts_with(".debug_"))
+            {
+                drop = true;
+            }
+        }
+        if drop {
+            removed += sec_end - sec_start;
+        } else {
+            kept.push(&bytes[sec_start..sec_end]);
+        }
+        pos = sec_end;
+    }
+    if removed == 0 {
+        return Ok(bytes.to_vec());
+    }
+    let mut out = Vec::with_capacity(bytes.len() - removed);
+    for slice in kept {
+        out.extend_from_slice(slice);
+    }
+    Ok(out)
+}
+
+fn strip_wasm_file(path: &Path) -> Result<()> {
+    let raw = fs::read(path)?;
+    let stripped = strip_wasm_custom_sections(&raw)?;
+    if stripped.len() != raw.len() {
+        fs::write(path, stripped)?;
+    }
+    Ok(())
+}
+
+fn resolve_wasm_opt(root: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let mut candidates = vec![root.join("node_modules/.bin/wasm-opt")];
+    if let Ok(git_text) = fs::read_to_string(root.join(".git"))
+        && let Some(rest) = git_text.trim().strip_prefix("gitdir:")
+    {
+        let git_dir = root.join(rest.trim());
+        if let Some(common_parent) = git_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            candidates.push(common_parent.join("node_modules/.bin/wasm-opt"));
+        }
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            candidates.push(dir.join("wasm-opt"));
+        }
+    }
+    for candidate in candidates {
+        if !candidate.is_file() {
+            continue;
+        }
+        let via_node = fs::read(&candidate)
+            .ok()
+            .and_then(|b| String::from_utf8(b.into_iter().take(64).collect()).ok())
+            .is_some_and(|head| head.starts_with("#!") && head.contains("node"));
+        if via_node {
+            return Some((PathBuf::from("node"), vec![candidate]));
+        }
+        return Some((candidate, Vec::new()));
+    }
+    None
+}
+
+fn run_wasm_opt(root: &Path, wasm_path: &Path, label: &str) -> Result<bool> {
+    let Some((cmd_bin, prefix)) = resolve_wasm_opt(root) else {
+        return Ok(false);
+    };
+    let mut cmd = Command::new(&cmd_bin);
+    for arg in prefix {
+        cmd.arg(arg);
+    }
+    cmd.arg("-Oz")
+        .args(WASM_OPT_BROWSER_FEATURES)
+        .args(["--strip-debug", "--strip-producers", "-o"])
+        .arg(wasm_path)
+        .arg(wasm_path);
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to run wasm-opt on {label}: {e}"))?;
+    if !status.success() {
+        return Err(format!("wasm-opt failed on {label} ({status})").into());
+    }
+    Ok(true)
+}
+
+fn run_cargo_build(
+    root: &Path,
+    args: &[&str],
+    jobs: Option<usize>,
+    shared_target_dir: Option<&Path>,
+) -> Result<()> {
+    let mut cmd = Command::new(paths::cargo_bin());
+    cmd.current_dir(root).arg("build").args(args);
+    if let Some(j) = jobs {
+        cmd.arg("--jobs").arg(j.to_string());
+    }
+    if let Some(target_dir) = shared_target_dir {
+        cmd.env("CARGO_TARGET_DIR", target_dir);
+    }
+    let status = cmd.status()?;
+    if !status.success() {
+        return Err(format!("cargo build {} failed with {status}", args.join(" ")).into());
+    }
+    Ok(())
+}
+
+fn run_wasm_bindgen(root: &Path, args: &[&str]) -> Result<()> {
+    let status = Command::new("wasm-bindgen")
+        .current_dir(root)
+        .args(args)
+        .status()
+        .map_err(|e| format!("failed to run wasm-bindgen: {e}"))?;
+    if !status.success() {
+        return Err(format!("wasm-bindgen {} failed with {status}", args.join(" ")).into());
+    }
+    Ok(())
+}
+
+fn ensure_node_modules(root: &Path) -> Result<()> {
+    let has_esbuild = root.join("node_modules/esbuild/package.json").is_file();
+    let has_binaryen = root.join("node_modules/binaryen/package.json").is_file();
+    if has_esbuild && has_binaryen {
+        return Ok(());
+    }
+    let npm_cache = paths::npm_cache_dir()?;
+    fs::create_dir_all(&npm_cache)?;
+    println!("Installing locked npm build dependencies (`npm ci --no-audit --no-fund`)...");
+    let status = Command::new("npm")
+        .current_dir(root)
+        .args(["ci", "--no-audit", "--no-fund"])
+        .env("npm_config_cache", &npm_cache)
+        .status()
+        .map_err(|e| format!("failed to run npm ci: {e}"))?;
+    if !status.success() {
+        return Err(format!("npm ci failed with {status}").into());
+    }
+    Ok(())
 }
 
 // Hash exact output bytes. Retained releases are separate build products; the record
@@ -169,11 +436,11 @@ fn parse_record(path: &Path) -> Result<(Vec<u8>, Record)> {
     }
     let bytes = fs::read(path)?;
     let record: Record = serde_json::from_slice(&bytes)?;
-    if record.format != "os.build"
-        || !matches!(record.version, 1 | 2)
-        || record.inputs.is_empty()
-    {
+    if record.format != "os.build" || !matches!(record.version, 1 | 2) || record.inputs.is_empty() {
         return Err("invalid build provenance".into());
+    }
+    if record.version >= 2 && (record.files_sha384.is_none() || record.native.is_none()) {
+        return Err("version 2 build provenance must include files_sha384 and native inventory".into());
     }
     Ok((bytes, record))
 }
@@ -244,10 +511,6 @@ fn clean_owned_files(
     owned: &BTreeMap<String, String>,
     keep: &BTreeSet<String>,
 ) -> Result<()> {
-    let prov = out.join(RECORD);
-    if prov.exists() {
-        fs::remove_file(&prov)?;
-    }
     for rel in owned.keys() {
         if keep.contains(rel) {
             continue;
@@ -258,7 +521,48 @@ fn clean_owned_files(
         }
     }
     prune_empty_dirs(out, out)?;
+    let prov = out.join(RECORD);
+    if prov.exists() {
+        fs::remove_file(&prov)?;
+    }
     Ok(())
+}
+
+/// Safely clean only owned build files from `out` (used by `cargo xtask dev --clean`),
+/// refusing unowned/non-empty directories and preserving `boot/`.
+pub fn clean_owned_dist(out: &Path) -> Result<()> {
+    if let Some(prior) = validate_output_dir(out)? {
+        clean_owned_files(out, &prior.files, &BTreeSet::new())?;
+    }
+    Ok(())
+}
+
+fn collect_build_inputs(
+    web_only: Option<bool>,
+    content: Option<&Path>,
+) -> Result<BTreeMap<String, String>> {
+    let mut inputs = package::provenance()?;
+    if let Some(flag) = web_only {
+        inputs.insert("build.web-only".into(), flag.to_string());
+    }
+    for name in COMPILER_ENV_KEYS {
+        if let Ok(value) = env::var(name) {
+            inputs.insert(format!("env.{name}"), value);
+        }
+    }
+    if let Some(path) = content {
+        let bytes = fs::read(path)?;
+        let config: serde_json::Value = serde_json::from_slice(&bytes)?;
+        inputs.insert("content.config.sha384".into(), sha384_hex(&bytes));
+        if let Some(assets) = config["assets"].as_str() {
+            let tree = path.parent().ok_or("missing content parent")?.join(assets);
+            inputs.insert(
+                "content.assets.sha384".into(),
+                sha384_hex(&serde_json::to_vec(&files_sha384(&tree, false)?)?),
+            );
+        }
+    }
+    Ok(inputs)
 }
 
 fn rust_producer_inputs(all_inputs: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
@@ -329,12 +633,16 @@ fn is_lower_hex96(s: &str) -> bool {
     s.len() == 96 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn verify_pqc_verify_pins(out: &Path, artifacts: &BTreeMap<String, String>) -> Result<()> {
+fn verify_pqc_verify_pins(
+    out: &Path,
+    artifacts: &BTreeMap<String, String>,
+    require_all_production_bundles: bool,
+) -> Result<()> {
     let Some(wasm_sha) = artifacts.get("pqc_verify_bg.wasm") else {
-        return Ok(());
+        return Err("native inventory missing pqc_verify_bg.wasm".into());
     };
     let Some(js_sha) = artifacts.get("pqc-verify.js") else {
-        return Ok(());
+        return Err("native inventory missing pqc-verify.js".into());
     };
     if !is_lower_hex96(wasm_sha) || !is_lower_hex96(js_sha) {
         return Err("invalid 96-hex SHA-384 digest for pqc-verify artifacts".into());
@@ -356,16 +664,15 @@ fn verify_pqc_verify_pins(out: &Path, artifacts: &BTreeMap<String, String>) -> R
         }
         Ok(())
     };
-    for bundle in [
-        "offline-sw.js",
-        "offline-installer.js",
-        "client-kernel.js",
-        "console-window.js",
-        "greeter.js",
-        "shell-session.js",
-    ] {
+    for bundle in REQUIRED_PINNED_BUNDLES {
         let path = out.join(bundle);
         if !path.exists() {
+            if require_all_production_bundles {
+                return Err(format!(
+                    "production build missing required pinned bundle `{bundle}`; rebuild"
+                )
+                .into());
+            }
             continue;
         }
         let text = fs::read_to_string(&path)?;
@@ -382,7 +689,7 @@ fn verify_pqc_verify_pins(out: &Path, artifacts: &BTreeMap<String, String>) -> R
             )
             .into());
         }
-        if bundle == "offline-sw.js" && !text.contains("const __OS_BUNDLED_PQC_VERIFY_GLUE=") {
+        if *bundle == "offline-sw.js" && !text.contains("const __OS_BUNDLED_PQC_VERIFY_GLUE=") {
             return Err(
                 "offline-sw.js must bind PQC glue via lexical script-scope `const __OS_BUNDLED_PQC_VERIFY_GLUE=`; rebuild"
                     .into(),
@@ -422,6 +729,8 @@ fn verify_pqc_verify_pins(out: &Path, artifacts: &BTreeMap<String, String>) -> R
             )
             .into());
         }
+    } else if require_all_production_bundles {
+        return Err("production build missing required bridge.js; rebuild".into());
     }
     Ok(())
 }
@@ -431,6 +740,7 @@ fn verify_native_inventory(
     native: &NativeInventory,
     expected_producer: Option<&BTreeMap<String, String>>,
     disk_files_sha384: &BTreeMap<String, String>,
+    require_all_production_bundles: bool,
 ) -> Result<()> {
     if let Some(expected) = expected_producer
         && native.producer_inputs != *expected
@@ -487,7 +797,7 @@ fn verify_native_inventory(
         }
     }
     verify_usr_manifest_transformed(out, &native.transformed_pairs)?;
-    verify_pqc_verify_pins(out, &native.artifacts)?;
+    verify_pqc_verify_pins(out, &native.artifacts, require_all_production_bundles)?;
     Ok(())
 }
 
@@ -495,6 +805,7 @@ fn build_native_inventory(
     out: &Path,
     producer_inputs: BTreeMap<String, String>,
     disk_files_sha384: &BTreeMap<String, String>,
+    require_all_production_bundles: bool,
 ) -> Result<NativeInventory> {
     let mut artifacts = BTreeMap::new();
     for rel in required_native_artifact_paths() {
@@ -528,59 +839,354 @@ fn build_native_inventory(
         artifacts,
         transformed_pairs,
     };
-    verify_native_inventory(out, &inv, None, disk_files_sha384)?;
+    verify_native_inventory(
+        out,
+        &inv,
+        None,
+        disk_files_sha384,
+        require_all_production_bundles,
+    )?;
     Ok(inv)
 }
 
-pub fn run(args: Vec<String>) -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .ok_or("workspace root missing")?;
-    let caller = env::current_dir()?;
-    let mut out = root.join("dist");
-    let mut content = None;
-    let mut web_only = false;
-    let mut options = args.iter();
-    while let Some(option) = options.next() {
-        match option.as_str() {
-            "--out-dir" => out = caller.join(options.next().ok_or("missing output directory")?),
-            "--content" => {
-                content = Some(caller.join(options.next().ok_or("missing content file")?))
+fn check_raw_wasm_size_cap(out: &Path) -> Result<()> {
+    fn walk(base: &Path, dir: &Path) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if dir == base && path.file_name().and_then(|n| n.to_str()) == Some("boot") {
+                continue;
             }
-            "--web-only" => web_only = true,
-            _ => return Err(format!("unknown build option {option}").into()),
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                walk(base, &path)?;
+            } else if meta.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wasm"))
+                && meta.len() > MAX_RAW_WASM_BYTES
+            {
+                let rel = path.strip_prefix(base).unwrap_or(&path);
+                return Err(format!(
+                    "raw WASM asset {} ({} bytes) exceeds 25 MiB limit ({MAX_RAW_WASM_BYTES} bytes)",
+                    rel.display(),
+                    meta.len()
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+    walk(out, out)
+}
+
+fn build_native_artifacts(root: &Path, out: &Path, jobs: Option<usize>) -> Result<()> {
+    let target = paths::cargo_target_dir()?;
+    let out_str = out.to_str().ok_or("non-UTF8 output directory")?;
+    let pkg_dir = out.join("pkg");
+    let pkg_str = pkg_dir.to_str().ok_or("non-UTF8 pkg directory")?;
+    fs::create_dir_all(&pkg_dir)?;
+
+    // 1. Frontend UI (`os-ui`)
+    run_cargo_build(
+        root,
+        &[
+            "--locked",
+            "-p",
+            "os-ui",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+        ],
+        jobs,
+        None,
+    )?;
+    let ui_wasm = target.join("wasm32-unknown-unknown/release/os_ui.wasm");
+    run_wasm_bindgen(
+        root,
+        &[
+            "--target",
+            "web",
+            "--remove-name-section",
+            "--out-dir",
+            pkg_str,
+            "--out-name",
+            "frontend",
+            ui_wasm.to_str().ok_or("non-UTF8 os_ui.wasm path")?,
+        ],
+    )?;
+    let frontend_wasm = pkg_dir.join("frontend_bg.wasm");
+    strip_wasm_file(&frontend_wasm)?;
+    let frontend_wasm_v = sha384_hex(&fs::read(&frontend_wasm)?)[..16].to_string();
+    let frontend_js = pkg_dir.join("frontend.js");
+    let frontend_js_src = fs::read_to_string(&frontend_js)?;
+    let patched_frontend_js = frontend_js_src.replace(
+        "new URL('frontend_bg.wasm', import.meta.url)",
+        &format!("new URL('frontend_bg.wasm?v={frontend_wasm_v}', import.meta.url)"),
+    );
+    if patched_frontend_js == frontend_js_src {
+        return Err(
+            "expected pkg/frontend.js to reference frontend_bg.wasm via import.meta.url".into(),
+        );
+    }
+    fs::write(&frontend_js, patched_frontend_js)?;
+
+    // 2. Preview workers (`os-preview`, all 4 feature groups)
+    for &(feature, profile, bins) in PREVIEW_GROUPS {
+        let feat_arg = format!("{feature},worker");
+        let mut cargo_args: Vec<&str> = vec![
+            "--locked",
+            "-p",
+            "os-preview",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--profile",
+            profile,
+            "--features",
+            &feat_arg,
+        ];
+        for bin in bins {
+            cargo_args.push("--bin");
+            cargo_args.push(bin);
+        }
+        run_cargo_build(root, &cargo_args, jobs, None)?;
+        for bin in bins {
+            let wasm_in = target
+                .join("wasm32-unknown-unknown")
+                .join(profile)
+                .join(format!("{bin}.wasm"));
+            run_wasm_bindgen(
+                root,
+                &[
+                    "--target",
+                    "no-modules",
+                    "--no-typescript",
+                    "--remove-name-section",
+                    "--out-dir",
+                    out_str,
+                    "--out-name",
+                    bin,
+                    wasm_in.to_str().ok_or("non-UTF8 preview wasm path")?,
+                ],
+            )?;
+            strip_wasm_file(&out.join(format!("{bin}_bg.wasm")))?;
         }
     }
+
+    // 3. WASI userspace (`os-coreutils` explicitly sharing workspace `<TARGET_DIR>`,
+    //    `os-utilities`, `os-services`, `dash`)
+    let usr_bin = out.join("usr/bin");
+    fs::create_dir_all(&usr_bin)?;
+    run_cargo_build(
+        root,
+        &[
+            "--locked",
+            "--release",
+            "--target",
+            "wasm32-wasip1",
+            "--manifest-path",
+            "crates/coreutils/Cargo.toml",
+        ],
+        jobs,
+        Some(target),
+    )?;
+    fs::copy(
+        target.join("wasm32-wasip1/release/coreutils.wasm"),
+        usr_bin.join("coreutils.wasm"),
+    )?;
+
+    run_cargo_build(
+        root,
+        &[
+            "--locked",
+            "--release",
+            "--target",
+            "wasm32-wasip1",
+            "-p",
+            "os-utilities",
+        ],
+        jobs,
+        None,
+    )?;
+    fs::copy(
+        target.join("wasm32-wasip1/release/utilities.wasm"),
+        usr_bin.join("utilities.wasm"),
+    )?;
+
+    run_cargo_build(
+        root,
+        &[
+            "--locked",
+            "--release",
+            "--target",
+            "wasm32-wasip1",
+            "-p",
+            "os-services",
+        ],
+        jobs,
+        None,
+    )?;
+    for name in SERVICE_BINS {
+        fs::copy(
+            target.join(format!("wasm32-wasip1/release/{name}.wasm")),
+            usr_bin.join(format!("{name}.wasm")),
+        )?;
+    }
+
+    shell::build_dash(out)?;
+    strip_wasm_file(&usr_bin.join("early_init.wasm"))?;
+
+    // 4. Client kernel (`os-client-kernel`)
+    run_cargo_build(
+        root,
+        &[
+            "--locked",
+            "-p",
+            "os-client-kernel",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--profile",
+            "size",
+        ],
+        jobs,
+        None,
+    )?;
+    let ck_wasm = target.join("wasm32-unknown-unknown/size/os_client_kernel.wasm");
+    run_wasm_bindgen(
+        root,
+        &[
+            "--target",
+            "no-modules",
+            "--no-typescript",
+            "--remove-name-section",
+            "--out-dir",
+            out_str,
+            "--out-name",
+            "client_kernel",
+            ck_wasm.to_str().ok_or("non-UTF8 client_kernel wasm path")?,
+        ],
+    )?;
+    strip_wasm_file(&out.join("client_kernel_bg.wasm"))?;
+
+    // 5. Lazy Pure-PQC modules (`pqc-verify`, `pqc-auth`, `pqc-tunnel`)
+    for (pkg, crate_stem, js_name, extra_features) in [
+        ("pqc-verify", "pqc_verify", "pqc-verify.js", None),
+        ("pqc-auth", "pqc_auth", "pqc-auth.js", None),
+        ("pqc-tunnel", "pqc_tunnel", "pqc-tunnel.js", Some("wasm")),
+    ] {
+        let mut cargo_args = vec![
+            "--locked",
+            "-p",
+            pkg,
+            "--target",
+            "wasm32-unknown-unknown",
+            "--profile",
+            "size",
+        ];
+        if let Some(feat) = extra_features {
+            cargo_args.push("--features");
+            cargo_args.push(feat);
+        }
+        run_cargo_build(root, &cargo_args, jobs, None)?;
+        let wasm_in = target.join(format!("wasm32-unknown-unknown/size/{crate_stem}.wasm"));
+        run_wasm_bindgen(
+            root,
+            &[
+                "--target",
+                "web",
+                "--no-typescript",
+                "--remove-name-section",
+                "--out-dir",
+                out_str,
+                "--out-name",
+                crate_stem,
+                wasm_in.to_str().ok_or("non-UTF8 pqc wasm path")?,
+            ],
+        )?;
+        let wasm_out = out.join(format!("{crate_stem}_bg.wasm"));
+        run_wasm_opt(root, &wasm_out, &format!("{crate_stem}_bg.wasm"))?;
+        strip_wasm_file(&wasm_out)?;
+        fs::rename(out.join(format!("{crate_stem}.js")), out.join(js_name))?;
+    }
+
+    Ok(())
+}
+
+fn check_output_safety(root: &Path, out: &Path, content: Option<&Path>) -> Result<()> {
+    fs::create_dir_all(out)?;
+    let destination = fs::canonicalize(out)?;
+    let canon_root = fs::canonicalize(root)?;
+    if canon_root.starts_with(&destination) {
+        return Err("build output would overwrite workspace root".into());
+    }
+    if let Some(cfg_path) = content {
+        let canon_cfg = fs::canonicalize(cfg_path)?;
+        if canon_cfg.starts_with(&destination) {
+            return Err("build output would overwrite content configuration".into());
+        }
+        if let Ok(bytes) = fs::read(&canon_cfg)
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(assets_rel) = val["assets"].as_str()
+            && let Some(parent) = canon_cfg.parent()
+        {
+            let canon_assets = fs::canonicalize(parent.join(assets_rel))?;
+            if canon_assets.starts_with(&destination) || destination.starts_with(&canon_assets) {
+                return Err("build output and content assets directories must not overlap".into());
+            }
+        }
+    }
+    if destination.starts_with(&canon_root) && root.join(".git").exists() {
+        let rel = destination
+            .strip_prefix(&canon_root)
+            .map_err(|_| "failed to compute relative output path")?;
+        if destination.starts_with(canon_root.join(".git")) {
+            return Err("build output cannot be inside .git".into());
+        }
+        let ls = Command::new("git")
+            .current_dir(root)
+            .args(["ls-files", "--"])
+            .arg(rel)
+            .output()?;
+        if !ls.stdout.is_empty() {
+            return Err("build output would overwrite version-controlled sources".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn run(opts: BuildOptions) -> Result<()> {
+    if opts.worker_only && opts.web_only {
+        return Err("cannot combine --worker-only and --web-only".into());
+    }
+    let root = paths::workspace_root();
+    let caller = env::current_dir()?;
+    let resolved_out = match opts.out_dir {
+        Some(p) => {
+            if p.is_absolute() {
+                p
+            } else {
+                caller.join(p)
+            }
+        }
+        None => paths::dist_dir()?,
+    };
+    if opts.worker_only {
+        worker::build_worker(opts.jobs, Some(resolved_out), !opts.no_wrangler_config)?;
+        return Ok(());
+    }
+
+    let out = resolved_out;
+    let content = opts
+        .content
+        .map(|p| if p.is_absolute() { p } else { caller.join(p) });
+
     // Check destination ownership BEFORE invalidating provenance or removing any file.
     let prior = validate_output_dir(&out)?;
 
-    let inputs = || -> Result<BTreeMap<String, String>> {
-        let mut inputs = package::provenance()?;
-        inputs.insert("build.web-only".into(), web_only.to_string());
-        // Record compiler flags without capturing unrelated (possibly secret) environment.
-        for name in COMPILER_ENV_KEYS {
-            if let Ok(value) = env::var(name) {
-                inputs.insert(format!("env.{name}"), value);
-            }
-        }
-        if let Some(path) = &content {
-            let bytes = fs::read(path)?;
-            let config: serde_json::Value = serde_json::from_slice(&bytes)?;
-            inputs.insert("content.config.sha384".into(), sha384_hex(&bytes));
-            if let Some(assets) = config["assets"].as_str() {
-                let tree = path.parent().ok_or("missing content parent")?.join(assets);
-                inputs.insert(
-                    "content.assets.sha384".into(),
-                    sha384_hex(&serde_json::to_vec(&files_sha384(&tree, false)?)?),
-                );
-            }
-        }
-        Ok(inputs)
-    };
-    let before = inputs()?;
+    let before = collect_build_inputs(Some(opts.web_only), content.as_deref())?;
     let rust_inputs = rust_producer_inputs(&before)?;
 
-    let preserved_native = if web_only {
+    let preserved_native = if opts.web_only {
         let prior_record = prior.as_ref().ok_or(
             "--web-only requires a prior full `cargo xtask build` with valid build-provenance.json",
         )?;
@@ -588,35 +1194,75 @@ pub fn run(args: Vec<String>) -> Result<()> {
             "--web-only requires a prior full build native artifact inventory; run a full `cargo xtask build`",
         )?;
         let current_disk_sha384 = files_sha384(&out, true)?;
-        verify_native_inventory(&out, &native_inv, Some(&rust_inputs), &current_disk_sha384)?;
-        // Remove all stale owned web/chunk/content files while preserving verified native artifacts.
-        let keep: BTreeSet<String> = native_inv.artifacts.keys().cloned().collect();
+        verify_native_inventory(
+            &out,
+            &native_inv,
+            Some(&rust_inputs),
+            &current_disk_sha384,
+            false,
+        )?;
+        // Preserve verified native artifacts AND `usr/share/dash/*` (dash source, recipe, notices, licenses).
+        let mut keep: BTreeSet<String> = native_inv.artifacts.keys().cloned().collect();
+        for rel in prior_record.files.keys() {
+            if rel.starts_with("usr/share/dash/") {
+                if let Some(expected_map) = &prior_record.files_sha384
+                    && expected_map.get(rel) != current_disk_sha384.get(rel)
+                {
+                    return Err(format!(
+                        "prebuilt dash license/source asset digest mismatch for {rel}; run a full build"
+                    )
+                    .into());
+                }
+                keep.insert(rel.clone());
+            }
+        }
         clean_owned_files(&out, &prior_record.files, &keep)?;
         Some(native_inv)
     } else {
+        check_output_safety(root, &out, content.as_deref())?;
         if let Some(prior_record) = &prior {
             clean_owned_files(&out, &prior_record.files, &BTreeSet::new())?;
         }
+        build_native_artifacts(root, &out, opts.jobs)?;
         None
     };
 
-    let status = Command::new("node")
-        .arg(root.join("scripts/build.mjs"))
-        .args(args)
-        .status()?;
-    if !status.success() {
-        return Err("asset build failed".into());
+    ensure_node_modules(root)?;
+
+    let mut bundle_cmd = Command::new("node");
+    bundle_cmd
+        .current_dir(root)
+        .arg(root.join("scripts/bundle-web.mjs"))
+        .arg("--out-dir")
+        .arg(&out);
+    if !opts.web_only {
+        bundle_cmd.arg("--transform-wasi");
     }
-    if inputs()? != before {
+    if let Some(cfg) = &content {
+        bundle_cmd.arg("--content").arg(cfg);
+    }
+    let status = bundle_cmd.status()?;
+    if !status.success() {
+        return Err("web bundle step failed".into());
+    }
+
+    if collect_build_inputs(Some(opts.web_only), content.as_deref())? != before {
         return Err("build inputs changed during assembly; rebuild before packaging".into());
     }
+    check_raw_wasm_size_cap(&out)?;
     let built_files = files(&out, true)?;
     let built_files_sha384 = files_sha384(&out, true)?;
     let native = if let Some(native_inv) = preserved_native {
-        verify_native_inventory(&out, &native_inv, Some(&rust_inputs), &built_files_sha384)?;
+        verify_native_inventory(
+            &out,
+            &native_inv,
+            Some(&rust_inputs),
+            &built_files_sha384,
+            true,
+        )?;
         native_inv
     } else {
-        build_native_inventory(&out, rust_inputs, &built_files_sha384)?
+        build_native_inventory(&out, rust_inputs, &built_files_sha384, true)?
     };
     let record = Record {
         format: "os.build".into(),
@@ -626,11 +1272,27 @@ pub fn run(args: Vec<String>) -> Result<()> {
         files_sha384: Some(built_files_sha384),
         native: Some(native),
     };
-    package::replace(&out.join(RECORD), &serde_json::to_vec(&record)?)
+    package::replace(&out.join(RECORD), &serde_json::to_vec(&record)?)?;
+
+    if opts.worker {
+        worker::build_worker(opts.jobs, Some(out.clone()), !opts.no_wrangler_config)?;
+    }
+    println!(
+        "OS built ({}): {}",
+        if opts.web_only { "web-only" } else { "full" },
+        out.display()
+    );
+    Ok(())
 }
 
-pub fn verify_build(assets: &Path) -> Result<VerifiedBuild> {
+fn verify_build_inner(assets: &Path, require_strict_deploy: bool) -> Result<VerifiedBuild> {
     let (bytes, record) = parse_record(&assets.join(RECORD))?;
+    if require_strict_deploy && (record.version < 2 || record.native.is_none()) {
+        return Err(
+            "production deploy requires a full version-2 build with native inventory and B1 SHA-384 pins; run `cargo xtask build`"
+                .into(),
+        );
+    }
     let disk = files(assets, true)?;
     if disk != record.files {
         return Err("assets differ from the recorded build; rebuild before packaging".into());
@@ -649,7 +1311,13 @@ pub fn verify_build(assets: &Path) -> Result<VerifiedBuild> {
         );
     }
     if let Some(native) = &record.native {
-        verify_native_inventory(assets, native, None, disk_sha384.as_ref().unwrap())?;
+        verify_native_inventory(
+            assets,
+            native,
+            None,
+            disk_sha384.as_ref().unwrap(),
+            require_strict_deploy,
+        )?;
     }
     let mut inputs = record.inputs;
     inputs.insert("build.record.sha384".into(), sha384_hex(&bytes));
@@ -657,6 +1325,55 @@ pub fn verify_build(assets: &Path) -> Result<VerifiedBuild> {
         inputs,
         files: record.files,
     })
+}
+
+pub fn verify_build(assets: &Path) -> Result<VerifiedBuild> {
+    verify_build_inner(assets, false)
+}
+
+/// Strict deployment build verifier requiring version 2 provenance, intact native inventory,
+/// and all production JS entrypoints embedding verified compile-time SHA-384 PQC pins.
+pub fn verify_deploy_build(assets: &Path) -> Result<VerifiedBuild> {
+    verify_build_inner(assets, true)
+}
+
+/// Check if an existing `<out>` directory has up-to-date native/full provenance,
+/// considering compiler environment variables and optional `--content` config/assets.
+pub fn current_build_state(out: &Path, content: Option<&Path>) -> Result<BuildFreshness> {
+    if !out.join(RECORD).is_file() {
+        return Ok(BuildFreshness::NeedsFull);
+    }
+    let Ok((_, record)) = parse_record(&out.join(RECORD)) else {
+        return Ok(BuildFreshness::NeedsFull);
+    };
+    let current_inputs = collect_build_inputs(None, content)?;
+    let current_rust = rust_producer_inputs(&current_inputs)?;
+    let Some(native) = &record.native else {
+        return Ok(BuildFreshness::NeedsFull);
+    };
+    if native.producer_inputs != current_rust {
+        return Ok(BuildFreshness::NeedsFull);
+    }
+    let Ok(disk_sha384) = files_sha384(out, true) else {
+        return Ok(BuildFreshness::NeedsFull);
+    };
+    if verify_native_inventory(out, native, Some(&current_rust), &disk_sha384, true).is_err() {
+        return Ok(BuildFreshness::NeedsFull);
+    }
+    let mut prior_without_mode = record.inputs.clone();
+    prior_without_mode.remove("build.web-only");
+    if prior_without_mode == current_inputs && record.files_sha384.as_ref() == Some(&disk_sha384) {
+        Ok(BuildFreshness::UpToDate)
+    } else {
+        Ok(BuildFreshness::NeedsWebOnly)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildFreshness {
+    UpToDate,
+    NeedsWebOnly,
+    NeedsFull,
 }
 
 #[cfg(test)]
@@ -705,6 +1422,12 @@ mod tests {
         disk_files.insert("usr/manifest.json".into(), digest(&manifest_bytes));
         disk_files_sha384.insert("usr/manifest.json".into(), sha384_hex(&manifest_bytes));
 
+        let dash_license = b"GPL-2.0";
+        fs::create_dir_all(dir.join("usr/share/dash")).unwrap();
+        fs::write(dir.join("usr/share/dash/COPYING"), dash_license).unwrap();
+        disk_files.insert("usr/share/dash/COPYING".into(), digest(dash_license));
+        disk_files_sha384.insert("usr/share/dash/COPYING".into(), sha384_hex(dash_license));
+
         let index_bytes = b"<html>ok</html>";
         fs::write(dir.join("index.html"), index_bytes).unwrap();
         disk_files.insert("index.html".into(), digest(index_bytes));
@@ -714,7 +1437,8 @@ mod tests {
         producer.insert("rust.source.sha384".into(), "a".repeat(96));
         producer.insert("rustc".into(), "rustc 1.85.0".into());
 
-        let native = build_native_inventory(dir, producer.clone(), &disk_files_sha384).unwrap();
+        let native =
+            build_native_inventory(dir, producer.clone(), &disk_files_sha384, false).unwrap();
         let record = Record {
             format: "os.build".into(),
             version: 2,
@@ -725,6 +1449,27 @@ mod tests {
         };
         fs::write(dir.join(RECORD), serde_json::to_vec(&record).unwrap()).unwrap();
         record
+    }
+
+    #[test]
+    fn strips_debug_and_name_custom_sections_while_preserving_other_sections() {
+        fn push_custom(buf: &mut Vec<u8>, name: &str, body: &[u8]) {
+            buf.push(0);
+            let total_len = 1 + name.len() + body.len();
+            buf.push(total_len as u8);
+            buf.push(name.len() as u8);
+            buf.extend_from_slice(name.as_bytes());
+            buf.extend_from_slice(body);
+        }
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        push_custom(&mut wasm, "name", b"fn_symbols");
+        push_custom(&mut wasm, "producers", b"rustc");
+        push_custom(&mut wasm, ".debug_info", b"dwarf");
+        push_custom(&mut wasm, "keep_me", b"payload");
+        let stripped = strip_wasm_custom_sections(&wasm).unwrap();
+        let mut expected = b"\0asm\x01\0\0\0".to_vec();
+        push_custom(&mut expected, "keep_me", b"payload");
+        assert_eq!(stripped, expected);
     }
 
     #[test]
@@ -739,8 +1484,9 @@ mod tests {
             "unexpected error: {err}"
         );
         assert_eq!(fs::read(&caller_file).unwrap(), b"do not delete");
+        assert!(clean_owned_dist(&dir).is_err());
+        assert_eq!(fs::read(&caller_file).unwrap(), b"do not delete");
 
-        // Even with a valid build-provenance.json, an extra unowned file must refuse deletion.
         let owned_dir = temp_dir("p1-13-mixed");
         seed_synthetic_full_build(&owned_dir);
         let stray = owned_dir.join("notes.txt");
@@ -752,7 +1498,6 @@ mod tests {
         );
         assert_eq!(fs::read(&stray).unwrap(), b"keep me");
 
-        // Retained `boot/` directory alone is accepted safely.
         let boot_only = temp_dir("p1-13-boot-only");
         fs::create_dir_all(boot_only.join("boot")).unwrap();
         fs::write(boot_only.join("boot/release.json"), b"{}").unwrap();
@@ -770,26 +1515,29 @@ mod tests {
         let native = record.native.as_ref().unwrap();
         let disk = files_sha384(&dir, true).unwrap();
 
-        // Matching producer inputs and intact artifacts succeed.
-        verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk).unwrap();
+        verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk, false)
+            .unwrap();
         let verified = verify_build(&dir).unwrap();
         assert_eq!(verified.inputs["build.record.sha384"].len(), 96);
+        // Strict deploy verifier requires all production pinned bundles to exist.
+        assert!(verify_deploy_build(&dir).is_err());
 
-        // Changed Rust source input rejects `--web-only` reuse.
         let mut changed = native.producer_inputs.clone();
         changed.insert("rust.source.sha384".into(), "b".repeat(96));
-        let err = verify_native_inventory(&dir, native, Some(&changed), &disk).unwrap_err();
+        let err = verify_native_inventory(&dir, native, Some(&changed), &disk, false).unwrap_err();
         assert!(err.to_string().contains("Rust/native build inputs changed"));
 
-        // Tampered `.rv1` sidecar is rejected.
         fs::write(dir.join("usr/bin/init.wasm.rv1"), b"tampered-rv1").unwrap();
         let tampered_disk = files_sha384(&dir, true).unwrap();
-        let err =
-            verify_native_inventory(&dir, native, Some(&native.producer_inputs), &tampered_disk)
-                .unwrap_err();
+        let err = verify_native_inventory(
+            &dir,
+            native,
+            Some(&native.producer_inputs),
+            &tampered_disk,
+            false,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("digest mismatch"));
-
-        // Verify `verify_build` also rejects tampered files.
         assert!(verify_build(&dir).is_err());
 
         let _ = fs::remove_dir_all(&dir);
@@ -803,7 +1551,6 @@ mod tests {
         let wasm_sha = &native.artifacts["pqc_verify_bg.wasm"];
         let js_sha = &native.artifacts["pqc-verify.js"];
 
-        // Valid pin + lexical script-scope const glue in offline-sw.js passes.
         fs::write(
             dir.join("offline-sw.js"),
             format!(
@@ -812,35 +1559,35 @@ mod tests {
         )
         .unwrap();
         let disk = files_sha384(&dir, true).unwrap();
-        verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk).unwrap();
+        verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk, false)
+            .unwrap();
 
-        // Missing or wrong pin in offline-sw.js fails closed.
         fs::write(
             dir.join("offline-sw.js"),
             "const __OS_BUNDLED_PQC_VERIFY_GLUE=Object.freeze({});const W=\"0\".repeat(96);",
         )
         .unwrap();
         let err =
-            verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk).unwrap_err();
+            verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk, false)
+                .unwrap_err();
         assert!(
             err.to_string().contains("compile-time SHA-384 pin"),
             "unexpected error: {err}"
         );
 
-        // Missing lexical const glue binding in offline-sw.js fails closed.
         fs::write(
             dir.join("offline-sw.js"),
             format!("const W={wasm_sha:?};const J={js_sha:?};"),
         )
         .unwrap();
         let err =
-            verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk).unwrap_err();
+            verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk, false)
+                .unwrap_err();
         assert!(
             err.to_string().contains("const __OS_BUNDLED_PQC_VERIFY_GLUE="),
             "unexpected error: {err}"
         );
 
-        // Forbidden mutable global glue or test pin override fails closed.
         fs::write(
             dir.join("offline-sw.js"),
             format!(
@@ -849,7 +1596,8 @@ mod tests {
         )
         .unwrap();
         let err =
-            verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk).unwrap_err();
+            verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk, false)
+                .unwrap_err();
         assert!(
             err.to_string().contains("forbidden production verifier override"),
             "unexpected error: {err}"
@@ -868,7 +1616,8 @@ mod tests {
         )
         .unwrap();
         let err =
-            verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk).unwrap_err();
+            verify_native_inventory(&dir, native, Some(&native.producer_inputs), &disk, false)
+                .unwrap_err();
         assert!(
             err.to_string().contains("__osTestPqcVerifyPins"),
             "unexpected error: {err}"
@@ -878,13 +1627,13 @@ mod tests {
     }
 
     #[test]
-    fn clean_owned_files_preserves_boot_and_kept_native_artifacts_while_removing_stale_web_files() {
+    fn clean_owned_files_preserves_boot_dash_share_and_kept_native_artifacts() {
         let dir = temp_dir("p1-12-clean");
         let record = seed_synthetic_full_build(&dir);
         fs::create_dir_all(dir.join("boot")).unwrap();
         fs::write(dir.join("boot/retained.txt"), b"retained").unwrap();
 
-        let keep: BTreeSet<String> = record
+        let mut keep: BTreeSet<String> = record
             .native
             .as_ref()
             .unwrap()
@@ -892,6 +1641,11 @@ mod tests {
             .keys()
             .cloned()
             .collect();
+        for rel in record.files.keys() {
+            if rel.starts_with("usr/share/dash/") {
+                keep.insert(rel.clone());
+            }
+        }
         clean_owned_files(&dir, &record.files, &keep).unwrap();
 
         assert!(!dir.join(RECORD).exists());
@@ -899,6 +1653,7 @@ mod tests {
         assert!(!dir.join("usr/manifest.json").exists());
         assert!(dir.join("usr/bin/init.wasm").exists());
         assert!(dir.join("usr/bin/init.wasm.rv1").exists());
+        assert_eq!(fs::read(dir.join("usr/share/dash/COPYING")).unwrap(), b"GPL-2.0");
         assert_eq!(fs::read(dir.join("boot/retained.txt")).unwrap(), b"retained");
 
         let _ = fs::remove_dir_all(&dir);

@@ -1,66 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { accessSync, constants as fsConstants, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
 import { createOpfsStore, createDirectoryStore } from '../web/kernel/fs-store.js';
+import { loadClientKernelWasm } from './wasm-helper.mjs';
 
-// --- Compile & load real `os-client-kernel` Wasm module for Node.js ---
-const repoRoot = fileURLToPath(new URL('..', import.meta.url));
-function resolveCargoTargetDir() {
-  if (process.env.CARGO_TARGET_DIR) return process.env.CARGO_TARGET_DIR;
-  try {
-    const dir = JSON.parse(
-      execFileSync('cargo', ['metadata', '--no-deps', '--format-version=1'], {
-        cwd: repoRoot,
-        encoding: 'utf8',
-      }),
-    ).target_directory;
-    mkdirSync(dir, { recursive: true });
-    accessSync(dir, fsConstants.W_OK);
-    return dir;
-  } catch {
-    return '/home/ai/target';
-  }
-}
-
-const targetDir = resolveCargoTargetDir();
-const wasmOutDir = mkdtempSync(join(tmpdir(), 'os-l2-mntns-wasm-'));
-process.on('exit', () => {
-  try {
-    rmSync(wasmOutDir, { recursive: true, force: true });
-  } catch {}
-});
-
-execFileSync(
-  'cargo',
-  ['build', '--quiet', '--locked', '-p', 'os-client-kernel', '--target', 'wasm32-unknown-unknown', '--target-dir', targetDir],
-  {
-    cwd: repoRoot,
-    stdio: 'inherit',
-    env: { ...process.env, CARGO_PROFILE_DEV_DEBUG: process.env.CARGO_PROFILE_DEV_DEBUG ?? '0' },
-  },
-);
-execFileSync(
-  'wasm-bindgen',
-  [
-    '--target',
-    'nodejs',
-    '--no-typescript',
-    '--out-dir',
-    wasmOutDir,
-    '--out-name',
-    'client_kernel',
-    join(targetDir, 'wasm32-unknown-unknown/debug/os_client_kernel.wasm'),
-  ],
-  { cwd: repoRoot, stdio: 'inherit' },
-);
-const require = createRequire(import.meta.url);
-const wasm = require(join(wasmOutDir, 'client_kernel.js'));
+// --- Load shared `os-client-kernel` Wasm module for Node.js ---
+const wasm = loadClientKernelWasm();
 globalThis.wasm_bindgen = wasm;
 
 // --- Constants ---

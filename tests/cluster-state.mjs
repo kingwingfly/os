@@ -1,11 +1,13 @@
-// Build crates/worker with worker-build --release first. Every account and DO here belongs
+// Build the Worker via `cargo xtask build --worker-only` first. Every account and DO here belongs
 // to this disposable Miniflare instance. Exercises CS-01..CS-08 against real SQLite ClusterState DO,
 // alarm(), coldStart(), and Hibernatable WebSockets.
 import {after, before, test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash, randomBytes, randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
+import {join} from 'node:path';
 import {Miniflare} from 'miniflare';
+import {workerOutDir} from '../scripts/paths.mjs';
 
 const origin = 'http://localhost';
 const workerName = 'cluster-state-test';
@@ -233,8 +235,8 @@ before(async () => {
           webSocketError(ws, err) { return this.impl.webSocketError(ws, err); }
         }`,
             },
-            'index.js': {type: 'esm', contents: readFileSync('crates/worker/build/index.js', 'utf8')},
-            'index_bg.wasm': {type: 'wasm', contents: readFileSync('crates/worker/build/index_bg.wasm')},
+            'index.js': {type: 'esm', contents: readFileSync(join(workerOutDir(), 'index.js'), 'utf8')},
+            'index_bg.wasm': {type: 'wasm', contents: readFileSync(join(workerOutDir(), 'index_bg.wasm'))},
           },
         },
         exports: Object.fromEntries(classes.map(n => [n, {type: 'durable-object', storage: 'sqlite'}])),

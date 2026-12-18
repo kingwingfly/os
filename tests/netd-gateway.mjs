@@ -1,5 +1,5 @@
 // Phase 10a (#86) Worker / Miniflare Outbound Stream Gateway Tests (NT-01..NT-09).
-// Build crates/worker first (`crates/worker/build/{index.js,index_bg.wasm}`).
+// Build the Worker first (`cargo xtask build --worker-only`).
 // Exercises `/api/net/ticket`, `/api/net/connect` WebSocket -> `cloudflare:sockets` against
 // ephemeral local TCP fixtures permitted ONLY via the two-key `NET_TEST_LOOPBACK_ADDRS` gate.
 import { after, before, test } from 'node:test';
@@ -7,7 +7,9 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import net from 'node:net';
+import { join } from 'node:path';
 import { Miniflare } from 'miniflare';
+import { workerOutDir } from '../scripts/paths.mjs';
 
 const origin = 'http://localhost';
 const workerName = 'netd-gateway-test';
@@ -249,8 +251,8 @@ before(async () => {
                   alarm() { return this.impl.alarm(); }
                 }`,
             },
-            'index.js': { type: 'esm', contents: readFileSync('crates/worker/build/index.js', 'utf8') },
-            'index_bg.wasm': { type: 'wasm', contents: readFileSync('crates/worker/build/index_bg.wasm') },
+            'index.js': { type: 'esm', contents: readFileSync(join(workerOutDir(), 'index.js'), 'utf8') },
+            'index_bg.wasm': { type: 'wasm', contents: readFileSync(join(workerOutDir(), 'index_bg.wasm')) },
           },
         },
         exports: Object.fromEntries(classes.map(n => [n, { type: 'durable-object', storage: 'sqlite' }])),

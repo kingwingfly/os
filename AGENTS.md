@@ -31,7 +31,8 @@ Read [docs/architecture/contract.md](docs/architecture/contract.md) before chang
 ## Crate & Build Boundaries
 
 - Keep pure protocol/policy logic in lightweight Rust crates (`os-abi`, `os-core`, `os-gui-proto`, `os-net-policy`, `os-oci`, `os-cloud-iam`, `os-varlink`, `pqc-*`) rather than duplicating rules in JS.
-- Respect browser WASM isolation (`scripts/conformance/check-browser.mjs`): zero `aws-lc-sys`, native GUI (`os-native-gui`/`tao`/`wry`/`wgpu`/`softbuffer`), or TPM2 crates on `wasm32*`; zero native GUI crates in headless `os-native`; keep `ml-kem`, `pqc-auth`, `slh-dsa` signing, and `os-image/signing` out of `os-client-kernel` (they stay in lazy `dist/pqc_*_bg.wasm`); keep every raw `dist/*.wasm <= 25 MiB`.
+- Respect browser WASM isolation (`scripts/conformance/check-browser.mjs`): zero `aws-lc-sys`, native GUI (`os-native-gui`/`tao`/`wry`/`wgpu`/`softbuffer`), or TPM2 crates on `wasm32*`; zero native GUI crates in headless `os-native`; keep `ml-kem`, `pqc-auth`, `slh-dsa` signing, and `os-image/signing` out of `os-client-kernel` (they stay in lazy `<TARGET_DIR>/os/dist/pqc_*_bg.wasm`); keep every raw `*.wasm <= 25 MiB`.
+- Keep all build, Worker, Wrangler, local dev secret/key, shell cache, and test-WASM outputs strictly under `<TARGET_DIR>/os/{dist,worker,wrangler,dev,cache/shell,test-wasm,abi-check}` resolved via Cargo (`xtask/src/paths.rs` & `scripts/paths.mjs`); never write `<repo>/dist`, `<repo>/crates/worker/build`, `<repo>/.wrangler`, `<repo>/.dev.vars`, or `~/.cache/os/build`.
 - Keep `Kind::RootTemplate` path rules synchronized between `crates/image/src/lib.rs` and `web/kernel/offline-installer.js`.
 - Never hand-edit `docs/compat/matrix.md` — regenerate it with `cargo xtask conformance --report`.
 - Do not weaken `deny_unknown_fields`, monotonic scope attenuation, `SO_PEERCRED`, or `LockedBootPolicy` immutability checks.
@@ -39,18 +40,21 @@ Read [docs/architecture/contract.md](docs/architecture/contract.md) before chang
 ## Build & Verification
 
 ```bash
-npm run setup                                    # Create local .dev.vars & independent .local-password
-npm run build                                    # Full build (WASI/WASM, dash, client-kernel, web) -> dist/
-npm run build:web                                # Fast web-only rebuild (requires intact full-build provenance)
-worker-build --release crates/worker             # Rebuild Cloudflare Worker WASM
-npm test                                         # Node unit tests + Rust workspace + os-preview --all-features
-cargo xtask e2e --dist dist --filter <name>      # Targeted Chromium CDP E2E suite (or omit --filter for all)
+cargo xtask build                                # Full build (WASI/WASM, dash, client-kernel, web) -> <TARGET_DIR>/os/dist
+cargo xtask build --web-only                     # Fast web-only rebuild (requires intact full-build provenance)
+cargo xtask build --worker-only                  # Rebuild Cloudflare Worker -> <TARGET_DIR>/os/worker & generated wrangler.toml
+cargo xtask dev [--tunnel]                       # Local secrets, dev signing keys, smart build, signed /boot, Wrangler + Podman
+cargo xtask deploy [--key-dir DIR | --offline-keys] [--dry-run]  # Verified build, dual-PQC sign/pin, & wrangler deploy
+cargo xtask clean [--all]                        # Remove <TARGET_DIR>/os/ (or entire <TARGET_DIR> with --all)
+cargo xtask paths --json                         # Print resolved <TARGET_DIR>/os/* paths
+cargo xtask check --require-dist                 # ABI compile gate + browser WASM isolation/size + target-dir isolation tests
+npm test                                         # Node unit/integration tests + single-pass Rust workspace + os-preview tests
+cargo xtask e2e --dist <DIST> --filter <name>    # Targeted Chromium CDP E2E suite (or omit --dist to target live dev server)
 cargo xtask conformance --check --recorded       # Offline recorded Linux vs OS conformance check
-node scripts/conformance/check-abi.mjs           # Frozen 74-variant abi::Call compile gate
-node scripts/conformance/check-browser.mjs       # WASM dep isolation & <= 25 MiB raw size gate
 ```
 
-Assemble and dual-sign offline release bundles with `cargo xtask boot` and `cargo xtask sign`.
+(`npm run build`, `build:web`, `dev`, `deploy`, `clean`, `check`, and `test:e2e` are thin aliases to `cargo xtask`.)
+Assemble and dual-sign offline release bundles with `cargo xtask boot` and `cargo xtask sign` (or `cargo xtask keygen --bundle-dir <DIR>`).
 
 ## Git Hygiene
 

@@ -64,8 +64,25 @@ fn no_overlap(input: &Path, output: &Path) -> Result<()> {
     let input = fs::canonicalize(input)?;
     fs::create_dir_all(output)?;
     let output = fs::canonicalize(output)?;
-    if input.starts_with(&output) || output.starts_with(input) {
+    if input.starts_with(&output) || output.starts_with(&input) {
         return Err("input and output trees must not overlap".into());
+    }
+    Ok(())
+}
+
+/// Like [`no_overlap`], allowing `output` at or inside `input/boot` because `boot/` is
+/// explicitly excluded from the `assets` inventory during release packaging.
+fn no_overlap_boot(assets: &Path, output: &Path) -> Result<()> {
+    let input = fs::canonicalize(assets)?;
+    fs::create_dir_all(output)?;
+    let output = fs::canonicalize(output)?;
+    if input.starts_with(&output) {
+        return Err("input and output trees must not overlap".into());
+    }
+    if output.starts_with(&input) && !output.starts_with(input.join("boot")) {
+        return Err(
+            "boot output inside assets directory is only allowed under <assets>/boot".into(),
+        );
     }
     Ok(())
 }
@@ -633,8 +650,11 @@ pub fn rust_source_digest() -> Result<String> {
         "crates",
         "xtask",
         "packages",
-        "scripts/build-shell.mjs",
+        "scripts/bundle-web.mjs",
         "web/kernel/transform.js",
+        "web/kernel/asyncify.js",
+        "web/kernel/memory.js",
+        "web/kernel/image.js",
     ] {
         hash_source_tree(root, &root.join(path), &mut source)?;
     }
@@ -801,7 +821,7 @@ pub fn boot_with_options(
     release_seq: Option<u64>,
     recovery: bool,
 ) -> Result<String> {
-    no_overlap(assets, out)?;
+    no_overlap_boot(assets, out)?;
     let verified = crate::build::verify_build(assets)?;
     let entries = build_boot_entries_from_inventory(assets, out, &verified.files)?;
     let p = verified.inputs;
@@ -1596,6 +1616,26 @@ mod tests {
             err.to_string().contains("early_init.wasm"),
             "expected missing early_init.wasm error, got: {err}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_overlap_boot_allows_assets_boot_subdir_and_rejects_other_overlaps() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-xtask-boot-overlap-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("dist");
+        fs::create_dir_all(&assets).unwrap();
+
+        assert!(super::no_overlap_boot(&assets, &assets.join("boot")).is_ok());
+        assert!(super::no_overlap_boot(&assets, &assets.join("boot/stage")).is_ok());
+        assert!(super::no_overlap_boot(&assets, &dir.join("separate-boot")).is_ok());
+        assert!(super::no_overlap_boot(&assets, &assets).is_err());
+        assert!(super::no_overlap_boot(&assets, &dir).is_err());
+        assert!(super::no_overlap_boot(&assets, &assets.join("usr")).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

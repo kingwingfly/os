@@ -4,7 +4,8 @@ import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+import { REPO_ROOT, defaultDistDir } from '../../scripts/paths.mjs';
+export { REPO_ROOT };
 
 // Minimal spec-faithful in-memory IndexedDB mock supporting CryptoKey structured storage.
 export function createMockIdbFactory({ defaultDbName, defaultStoreName } = {}) {
@@ -154,8 +155,7 @@ export async function loadEsbuild(repoRoot = REPO_ROOT) {
   throw new Error('esbuild is required to test production compiled bundles.');
 }
 
-export async function loadDistPqcAuth(repoRoot = REPO_ROOT) {
-  const distDir = join(repoRoot, 'dist');
+export async function loadDistPqcAuth(distDir = defaultDistDir()) {
   const [wasmBytes, mod] = await Promise.all([
     readFile(join(distDir, 'pqc_auth_bg.wasm')),
     import(pathToFileURL(join(distDir, 'pqc-auth.js')).href),
@@ -164,8 +164,7 @@ export async function loadDistPqcAuth(repoRoot = REPO_ROOT) {
   return mod;
 }
 
-export async function loadDistPqcVerify(repoRoot = REPO_ROOT) {
-  const distDir = join(repoRoot, 'dist');
+export async function loadDistPqcVerify(distDir = defaultDistDir()) {
   const [wasmBytes, mod] = await Promise.all([
     readFile(join(distDir, 'pqc_verify_bg.wasm')),
     import(pathToFileURL(join(distDir, 'pqc-verify.js')).href),

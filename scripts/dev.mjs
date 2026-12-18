@@ -11,7 +11,7 @@
 // later one exits at once, and Podman then stops with its lifeline.
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { once } from 'node:events';
 import { dirname, join, resolve } from 'node:path';
 import { needsPodman, egressImage, startPodman, configureWrangler, sessionDirectory } from './podman.mjs';
@@ -19,6 +19,43 @@ import { engineProxy } from './engine-proxy.mjs';
 import { ShutdownScope, signalCodes } from './process.mjs';
 
 const env={...process.env};
+const cliArgs=process.argv.slice(2);
+// When invoked directly inside the real repo without explicit `--config` / `--persist-to`,
+// default Wrangler config, state, and logs into `<TARGET_DIR>/os/wrangler/` (skipped in synthetic
+// test fixtures where `scripts/paths.mjs` is absent).
+const pathsModuleUrl=new URL('./paths.mjs',import.meta.url);
+if(existsSync(pathsModuleUrl)) {
+  try {
+    const { wranglerConfigPath, wranglerStateDir, wranglerLogsDir, wranglerConfigDir, wranglerCacheDir, devDir } = await import(pathsModuleUrl.href);
+    const hasFlag=(flag)=>cliArgs.some(a=>a===flag||a.startsWith(flag+'='));
+    if(!env.WRANGLER_LOG_PATH) {
+      const logs=wranglerLogsDir();
+      mkdirSync(logs,{recursive:true});
+      env.WRANGLER_LOG_PATH=logs;
+    }
+    if(!env.XDG_CONFIG_HOME) {
+      const cfgDir=wranglerConfigDir();
+      mkdirSync(cfgDir,{recursive:true});
+      env.XDG_CONFIG_HOME=cfgDir;
+    }
+    if(!env.XDG_CACHE_HOME) {
+      const cacheDir=wranglerCacheDir();
+      mkdirSync(cacheDir,{recursive:true});
+      env.XDG_CACHE_HOME=cacheDir;
+    }
+    if(!hasFlag('--config')&&!hasFlag('-c')&&existsSync(wranglerConfigPath())) {
+      cliArgs.push('--config',wranglerConfigPath());
+    }
+    if(!hasFlag('--persist-to')) {
+      const state=wranglerStateDir();
+      mkdirSync(state,{recursive:true});
+      cliArgs.push('--persist-to',state);
+    }
+    if(!hasFlag('--env-file')&&existsSync(join(devDir(),'.dev.vars'))) {
+      cliArgs.push('--env-file',join(devDir(),'.dev.vars'));
+    }
+  } catch { /* synthetic or non-cargo fixture: leave args as provided */ }
+}
 // After a terminal closes, writing to it fails; that must not cut the shutdown short.
 for(const stream of [process.stdout,process.stderr])stream.on('error',()=>{});
 const scope=new ShutdownScope();
@@ -30,7 +67,7 @@ function wranglerEntry() {
 }
 async function exit(code) {await scope.close();process.exit(code);}
 
-if(needsPodman(env)) {
+if(env.OS_DEV_NO_CONTAINERS!=='1'&&needsPodman(env)) {
   let dir,podman,proxy;
   try {
     dir=sessionDirectory();
@@ -59,7 +96,7 @@ if(needsPodman(env)) {
 let entry;
 try {entry=wranglerEntry();}
 catch(error) {console.error('Wrangler failed to start: '+error.message);await exit(1);}
-const wrangler=scope.own('Wrangler',()=>spawn(process.execPath,[entry,'dev',...process.argv.slice(2)],{stdio:'inherit',env}),async child=>{
+const wrangler=scope.own('Wrangler',()=>spawn(process.execPath,[entry,'dev',...cliArgs],{stdio:'inherit',env}),async child=>{
   if(child.exitCode!==null||child.signalCode!==null||child.spawnError)return;
   const exited=once(child,'exit');
   child.kill(scope.signal??'SIGTERM');

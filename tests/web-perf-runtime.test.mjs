@@ -1381,6 +1381,7 @@ test('W11: files.js measureNames() runs pure read-all then write-all (0 interlea
     document,
     Int32Array,
     Map, Set, WeakMap,
+    TextEncoder,
     requestAnimationFrame: fn => { rafQueue.push(fn); return rafQueue.length; },
     setTimeout, clearTimeout,
     Event: class Event { constructor(t, o) { this.type = t; Object.assign(this, o); } },

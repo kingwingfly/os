@@ -5,11 +5,12 @@
   "scripts": {
     "build": "cargo xtask build",
     "build:web": "cargo xtask build --web-only",
-    "dev": "node scripts/dev.mjs --ip 127.0.0.1 --port 8787",
-    "deploy": "node scripts/deploy.mjs",
-    "setup": "node scripts/setup.mjs",
+    "dev": "cargo xtask dev",
+    "deploy": "cargo xtask deploy",
+    "clean": "cargo xtask clean",
+    "check": "cargo xtask check",
     "seed": "node scripts/seed.mjs",
-    "test": "node --test tests/*.test.mjs && cargo test --workspace && cargo test -p os-preview --all-features",
+    "test": "cargo xtask test-js && cargo test --workspace --features os-preview/pdf,os-preview/archive,os-preview/diagram,os-preview/code,os-preview/worker",
     "test:e2e": "cargo xtask e2e"
   },
   "dependencies": {

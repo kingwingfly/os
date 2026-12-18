@@ -1,68 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { accessSync, constants as fsConstants, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { REPO_ROOT as repoRoot } from '../scripts/paths.mjs';
 import { prepareUserMount, CLIENT_PAGE_FD_BASE } from '../web/kernel/workspace.js';
 import { currentWorkspace, mountRequest, endWorkspace } from '../web/kernel/workspaces.js';
 import { localImage } from '../web/kernel/local-mounts.js';
 import { NativeMount } from '../web/kernel/native-mount.js';
 import { serviceHost } from './mount-service-host.mjs';
 import { SourceRegistry, mountPageRequest, serveMountBackend } from '../web/kernel/source-registry.js';
+import { loadClientKernelWasm } from './wasm-helper.mjs';
 
 const LOCAL_FD = CLIENT_PAGE_FD_BASE;
 const OS_FD_ROOT = 0x7ffffffd;
 
-// --- Compile & load real `os-client-kernel` Wasm module for Node.js ---
-const repoRoot = fileURLToPath(new URL('..', import.meta.url));
-function resolveCargoTargetDir() {
-  if (process.env.CARGO_TARGET_DIR) return process.env.CARGO_TARGET_DIR;
-  try {
-    const dir = JSON.parse(
-      execFileSync('cargo', ['metadata', '--no-deps', '--format-version=1'], {
-        cwd: repoRoot,
-        encoding: 'utf8',
-      }),
-    ).target_directory;
-    mkdirSync(dir, { recursive: true });
-    accessSync(dir, fsConstants.W_OK);
-    return dir;
-  } catch {
-    return '/home/ai/target';
-  }
-}
-
-const targetDir = resolveCargoTargetDir();
-const wasmOutDir = mkdtempSync(join(tmpdir(), 'os-wasm-node-'));
-process.on('exit', () => {
-  try { rmSync(wasmOutDir, { recursive: true, force: true }); } catch {}
-});
-
-execFileSync(
-  'cargo',
-  ['build', '--quiet', '--locked', '-p', 'os-client-kernel', '--target', 'wasm32-unknown-unknown', '--target-dir', targetDir],
-  {
-    cwd: repoRoot,
-    stdio: 'inherit',
-    env: { ...process.env, CARGO_PROFILE_DEV_DEBUG: process.env.CARGO_PROFILE_DEV_DEBUG ?? '0' },
-  },
-);
-execFileSync(
-  'wasm-bindgen',
-  [
-    '--target', 'nodejs',
-    '--no-typescript',
-    '--out-dir', wasmOutDir,
-    '--out-name', 'client_kernel',
-    join(targetDir, 'wasm32-unknown-unknown/debug/os_client_kernel.wasm'),
-  ],
-  { cwd: repoRoot, stdio: 'inherit' },
-);
-const require = createRequire(import.meta.url);
-globalThis.wasm_bindgen = require(join(wasmOutDir, 'client_kernel.js'));
+// --- Load shared `os-client-kernel` Wasm module for Node.js ---
+globalThis.wasm_bindgen = loadClientKernelWasm();
 
 // --- Spec-faithful in-memory IndexedDB + Web Locks + OPFS environment for Node tests ---
 function createMemoryIdb() {

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 os-oci = { path = "../crates/oci" }
 abi = { package = "os-abi", path = "../crates/abi" }
 base64 = "0.23"
@@ -16,11 +17,10 @@ vfs = { package = "os-vfs", path = "../crates/vfs" }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
-ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
-pqc-common = { path = "../crates/pqc-common" }
 pqc-auth = { path = "../crates/pqc-auth", default-features = false }
 pqc-tunnel.workspace = true
 slh-dsa = { version = "0.2.0", features = ["zeroize"] }
+url = "2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rustls.workspace = true

@@ -36,13 +36,14 @@ for(const signal of ['SIGINT','SIGTERM','SIGHUP'])process.on(signal,()=>{
 console.log('WRANGLER_READY');setInterval(()=>{},1000);
 `;
 
+const DEV_SCRIPT = 'node scripts/dev.mjs --ip 127.0.0.1 --port 8787';
 async function session({podman='listen',wrangler=true,hang=false,tmp}={}) {
   const root=await mkdtemp(join(tmpdir(),'dev-npm-')),project=join(root,'project'),bin=join(root,'bin');
   tmp??=join(root,'tmp');
   const events=join(tmp,'events');
   await mkdir(join(project,'scripts'),{recursive:true});await mkdir(bin);await mkdir(tmp,{recursive:true});
   const manifest=JSON.parse(await readFile(join(repo,'package.json'),'utf8'));
-  await writeFile(join(project,'package.json'),JSON.stringify({name:'dev-fixture',private:true,type:manifest.type,scripts:{dev:manifest.scripts.dev}}));
+  await writeFile(join(project,'package.json'),JSON.stringify({name:'dev-fixture',private:true,type:manifest.type,scripts:{dev:DEV_SCRIPT}}));
   for(const file of ['dev.mjs','podman.mjs','engine-proxy.mjs','process.mjs','podman-docker.sh'])await copyFile(join(repo,'scripts',file),join(project,'scripts',file));
   if(wrangler) {
     await mkdir(join(project,'node_modules/wrangler/bin'),{recursive:true});
@@ -149,8 +150,7 @@ test('npm run dev: Wrangler is started from its entry point with the dev argumen
   const s=await session();
   try {
     await s.ready();const {args}=await s.wranglerPids();
-    const manifest=JSON.parse(await readFile(join(repo,'package.json'),'utf8'));
-    assert.deepEqual(args,['dev',...manifest.scripts.dev.split(' ').slice(2)]);
+    assert.deepEqual(args,['dev',...DEV_SCRIPT.split(' ').slice(2)]);
   } finally {await s.close();}
 });
 

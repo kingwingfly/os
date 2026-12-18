@@ -1,4 +1,4 @@
-// Requires the built Worker: (cd crates/worker && worker-build --release), then
+// Requires the built Worker (`cargo xtask build --worker-only`), then
 // node --test tests/cloudfs-authority.mjs. All bindings/storage are disposable.
 // Phase 2 (#133): all `cloudfs` calls target explicit named secondary DO claims via
 // `X-OS-Sysroot` + monotonic `X-OS-Sysroot-Generation` (implicit `'filesystem'` default DO retired).
@@ -6,7 +6,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { Miniflare } from 'miniflare';
+import { workerOutDir } from '../scripts/paths.mjs';
 
 const ORIGIN = 'http://localhost';
 const TEST_ORG_SLUG = 'acme';
@@ -65,8 +67,8 @@ function makeWorkerConfig(name, { adminPassword = randomUUID(), extraExports = {
                 }
               `,
             },
-            'index.js': { type: 'esm', contents: readFileSync('crates/worker/build/index.js', 'utf8') },
-            'index_bg.wasm': { type: 'wasm', contents: readFileSync('crates/worker/build/index_bg.wasm') },
+            'index.js': { type: 'esm', contents: readFileSync(join(workerOutDir(), 'index.js'), 'utf8') },
+            'index_bg.wasm': { type: 'wasm', contents: readFileSync(join(workerOutDir(), 'index_bg.wasm')) },
           },
         },
         exports: {

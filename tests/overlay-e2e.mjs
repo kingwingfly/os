@@ -1,6 +1,6 @@
 // Phase 10b (#87) OV-07 Worker / Miniflare + real `os-cni` + real `os-native` Overlay E2E.
 //
-// Build crates/worker (`worker-build --release`), `os-cni`, and `os-native` first.
+// Build the Worker (`cargo xtask build --worker-only`), `os-cni`, and `os-native` first.
 // Exercises:
 //  1. `/api/overlay/{attach,renew,detach,connect}` auth separation (`session.*` + cookie vs
 //     `node.*` rejecting any cookie), CSRF Origin refusal, guest/no-overlay-scope `403 EACCES`,
@@ -24,10 +24,11 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { accessSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Miniflare } from 'miniflare';
+import { cargoTargetDir, defaultDistDir, workerOutDir } from '../scripts/paths.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
@@ -37,36 +38,21 @@ const sha = bytes => createHash('sha256').update(bytes).digest();
 const OVERLAY_FRAME_L3_PACKET = 0x01;
 
 function findBin(name) {
-  const dirs = [];
-  const seen = new Set();
-  const add = dir => {
-    if (!dir) return;
-    const resolved = resolve(dir);
-    if (seen.has(resolved)) return;
-    seen.add(resolved);
-    dirs.push(resolved);
-  };
-  add(process.env.CARGO_TARGET_DIR);
-  add(join(homedir(), 'target'));
-  add('/home/ai/target');
-  add(join(ROOT, 'target'));
-  for (const targetDir of dirs) {
-    let best = null;
-    let bestMtime = -Infinity;
-    for (const profile of ['debug', 'release']) {
-      const p = join(targetDir, profile, name);
-      try {
-        accessSync(p, fsConstants.X_OK);
-        const mtime = statSync(p).mtimeMs;
-        if (mtime > bestMtime) {
-          best = p;
-          bestMtime = mtime;
-        }
-      } catch {}
-    }
-    if (best) return best;
+  const targetDir = cargoTargetDir();
+  let best = null;
+  let bestMtime = -Infinity;
+  for (const profile of ['debug', 'release']) {
+    const p = join(targetDir, profile, name);
+    try {
+      accessSync(p, fsConstants.X_OK);
+      const mtime = statSync(p).mtimeMs;
+      if (mtime > bestMtime) {
+        best = p;
+        bestMtime = mtime;
+      }
+    } catch {}
   }
-  return null;
+  return best;
 }
 
 function ipToBytes(ip) {
@@ -411,8 +397,8 @@ before(async () => {
                   webSocketError(ws, err) { return this.impl.webSocketError(ws, err); }
                 }`,
             },
-            'index.js': { type: 'esm', contents: readFileSync(join(ROOT, 'crates/worker/build/index.js'), 'utf8') },
-            'index_bg.wasm': { type: 'wasm', contents: readFileSync(join(ROOT, 'crates/worker/build/index_bg.wasm')) },
+            'index.js': { type: 'esm', contents: readFileSync(join(workerOutDir(), 'index.js'), 'utf8') },
+            'index_bg.wasm': { type: 'wasm', contents: readFileSync(join(workerOutDir(), 'index_bg.wasm')) },
           },
         },
         exports: Object.fromEntries(classes.map(n => [n, { type: 'durable-object', storage: 'sqlite' }])),
@@ -771,8 +757,8 @@ test('OV-07d real compiled os-native --overlay-url L3 ICMP roundtrip through liv
   assert.ok(nativeBin, 'compiled `os-native` binary must exist in target/{debug,release}/os-native');
   const xtaskBin = findBin('xtask');
   assert.ok(xtaskBin, 'compiled `xtask` binary must exist in target/{debug,release}/xtask');
-  const distDir = join(ROOT, 'dist');
-  assert.ok(existsSync(join(distDir, 'os-config.json')), 'dist/ assets must be built via xtask build');
+  const distDir = defaultDistDir();
+  assert.ok(existsSync(join(distDir, 'os-config.json')), 'dist assets must be built via `cargo xtask build`');
 
   // Assemble an ephemeral unsigned dev Release v2 bundle from `dist/` for `os-native run`.
   const bundleDir = join(workDir, 'bundle-ov07d');

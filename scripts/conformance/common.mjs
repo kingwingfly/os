@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve, relative, isAbsolute } from 'node:path';
 import { existsSync, realpathSync } from 'node:fs';
 import { start as spawnOwned } from '../process.mjs';
+import { cargoTargetDir } from '../paths.mjs';
 export { stop } from '../process.mjs';
 export const generatedFiles = Object.freeze({baseline:'baseline.json',linuxLatency:'linux-latency.json',linuxEvidence:'linux-evidence.json',latency:'latency.json',evidence:'evidence.json',matrix:'matrix.md'});
 export const filesystems = ['cloud', 'browser-storage', 'directory-handle', 'local-helper', 'relay'];
@@ -12,7 +13,7 @@ export const probeOperations = {'stat-eight-deep':'stat','read-1mib':'read','wri
 export const observationCases = ['startup','gui-processes','tab-pids'];
 export const cases = ['alias','remount','open-rename','open-unlink','unmount-open','unmount-cwd','flush','mount-parent','link-dotdot','cloud-to-provider','absolute-symlink','cwd-rename','cwd-remove','cross-rename','exclusive','append','noreplace','hard-link','symlink','creation','two-accounts','chroot-api','mount-api','umount-api'];
 export const run = (cmd,args,options={}) => execFileSync(cmd,args,{encoding:'utf8',maxBuffer:32<<20,...options});
-export const targetDir = () => JSON.parse(run('cargo',['metadata','--no-deps','--format-version=1'])).target_directory;
+export const targetDir = () => cargoTargetDir();
 export const jsonLines = s => s.trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
 export function requireProbeSuccess(rows,phase) {
   if(rows.some(row=>row.errno||row.skipped))throw new Error(phase+': '+JSON.stringify(rows));

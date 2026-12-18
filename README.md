@@ -15,12 +15,13 @@ Requires Rust (`wasm32-unknown-unknown`, `wasm32-wasip1`), `wasm-bindgen-cli`, `
 
 ```bash
 npm install
-npm run setup      # generate local .dev.vars and independent .local-password
-npm run build      # compile WASI/WASM binaries, dash, client-kernel, and web assets into dist/
-npm run dev        # run local Worker + assets at http://127.0.0.1:8787
+cargo xtask build            # compile WASI/WASM binaries, dash, client-kernel, and web assets into <TARGET_DIR>/os/dist
+cargo xtask dev              # auto-init local secrets & dev keys, build, sign /boot, and start Wrangler at http://127.0.0.1:8787
 ```
 
-Use `npm run build:web` for fast frontend-only rebuilds after a full build, `cargo xtask boot` + `cargo xtask sign` to assemble and dual-sign an offline release bundle, and `npm run deploy` to deploy to Cloudflare Workers. To run the native Linux desktop directly over Wayland/X11 (`--mode desktop` or `--mode rootless`):
+All build artifacts, Cloudflare Worker bundles (`<TARGET_DIR>/os/worker`), Wrangler config/state/logs (`<TARGET_DIR>/os/wrangler`), local dev secrets/keys (`<TARGET_DIR>/os/dev`), and WASI-SDK/`dash` caches (`<TARGET_DIR>/os/cache/shell`) live strictly under Cargo's configured `<TARGET_DIR>/os/` — keeping the repository and `$HOME/.cache` clean.
+
+Use `cargo xtask build --web-only` (or `npm run build:web`) for fast frontend-only rebuilds, `cargo xtask build --worker-only` to rebuild only the Worker, `cargo xtask clean` to remove `<TARGET_DIR>/os/`, `cargo xtask boot` + `cargo xtask sign` to assemble and dual-sign an offline release bundle, and `cargo xtask deploy` (or `npm run deploy`) for guided or `--offline-keys` Cloudflare deployment. To run the native Linux desktop directly over Wayland/X11 (`--mode desktop` or `--mode rootless`):
 
 ```bash
 cargo run -p os-native-gui -- run --bundle /path/to/release-bundle --state /path/to/state --trust /path/to/trust.json --mode desktop
@@ -52,11 +53,10 @@ The Rust workspace has **43** crates (including `xtask`), plus a separate `crate
 ## Verification
 
 ```bash
-npm test                                       # Node unit tests + Rust workspace + os-preview --all-features
-cargo xtask e2e --dist dist                    # Pure-Rust Chromium CDP E2E suites against built dist/
+npm test                                       # Node unit tests + unified Rust workspace & os-preview tests
+cargo xtask check --require-dist               # Frozen 74-variant ABI gate, WASM isolation/size <= 25 MiB, & target-dir isolation
+cargo xtask e2e                                # Pure-Rust Chromium CDP E2E suites against running dev server (or pass --dist <DIST>)
 cargo xtask conformance --check --recorded     # Offline recorded Linux vs OS conformance check
-node scripts/conformance/check-abi.mjs         # Frozen 74-variant abi::Call exhaustive compile gate
-node scripts/conformance/check-browser.mjs     # WASM dependency isolation & <= 25 MiB raw size gate
 ```
 
 ## Planned Next

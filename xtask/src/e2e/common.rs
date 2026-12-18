@@ -746,14 +746,21 @@ pub fn api_bootstrap_root_in_dir(
         })?;
         Some(p)
     } else if loopback {
-        let dir = repo_root
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::current_dir().ok())
-            .ok_or_else(|| {
-                CdpError::Message(
-                    "could not determine directory to persist .local-recovery-key".into(),
-                )
-            })?;
+        let dir = if repo_root.is_some_and(is_workspace_root)
+            && let Ok(dev) = crate::paths::dev_dir()
+        {
+            let _ = fs::create_dir_all(&dev);
+            dev
+        } else {
+            repo_root
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::current_dir().ok())
+                .ok_or_else(|| {
+                    CdpError::Message(
+                        "could not determine directory to persist .local-recovery-key".into(),
+                    )
+                })?
+        };
         Some(persist_loopback_recovery_key(&dir, &enrolled.recovery_key_display)?)
     } else {
         None
@@ -1520,6 +1527,41 @@ fn candidate_repo_roots(repo_root: &Path) -> Vec<PathBuf> {
     roots
 }
 
+fn is_workspace_root(repo_root: &Path) -> bool {
+    let ws = crate::paths::workspace_root();
+    repo_root == ws
+        || fs::canonicalize(repo_root)
+            .ok()
+            .zip(fs::canonicalize(ws).ok())
+            .is_some_and(|(a, b)| a == b)
+}
+
+fn candidate_dev_vars_paths(repo_root: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if is_workspace_root(repo_root)
+        && let Ok(dev) = crate::paths::dev_dir()
+    {
+        paths.push(dev.join(".dev.vars"));
+    }
+    for root in candidate_repo_roots(repo_root) {
+        paths.push(root.join(".dev.vars"));
+    }
+    paths
+}
+
+fn candidate_local_password_paths(repo_root: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if is_workspace_root(repo_root)
+        && let Ok(dev) = crate::paths::dev_dir()
+    {
+        paths.push(dev.join("local-password"));
+    }
+    for root in candidate_repo_roots(repo_root) {
+        paths.push(root.join(".local-password"));
+    }
+    paths
+}
+
 /// Resolve the one-time deployment bootstrap secret (`ADMIN_PASSWORD` in `.dev.vars` or env).
 pub fn bootstrap_secret(repo_root: &Path) -> Result<String> {
     for key in [
@@ -1533,8 +1575,7 @@ pub fn bootstrap_secret(repo_root: &Path) -> Result<String> {
             return Ok(val.trim().to_owned());
         }
     }
-    for root in candidate_repo_roots(repo_root) {
-        let dev_vars = root.join(".dev.vars");
+    for dev_vars in candidate_dev_vars_paths(repo_root) {
         if let Ok(text) = fs::read_to_string(&dev_vars) {
             for line in text.lines() {
                 if let Some(val) = line.strip_prefix("ADMIN_PASSWORD=") {
@@ -1547,7 +1588,7 @@ pub fn bootstrap_secret(repo_root: &Path) -> Result<String> {
         }
     }
     Err(CdpError::Message(
-        "could not determine deployment bootstrap secret from OS_TEST_BOOTSTRAP_SECRET, BOOTSTRAP_SECRET, OS_TEST_ADMIN_PASSWORD, or .dev.vars".into(),
+        "could not determine deployment bootstrap secret from OS_TEST_BOOTSTRAP_SECRET, BOOTSTRAP_SECRET, OS_TEST_ADMIN_PASSWORD, or <TARGET_DIR>/os/dev/.dev.vars".into(),
     ))
 }
 
@@ -1603,8 +1644,7 @@ fn read_configured_root_password(
             }
         }
     }
-    for root in candidate_repo_roots(repo_root) {
-        let local_pw = root.join(".local-password");
+    for local_pw in candidate_local_password_paths(repo_root) {
         if let Ok(text) = fs::read_to_string(&local_pw) {
             let val = text.trim();
             if !val.is_empty() {
@@ -1655,7 +1695,14 @@ pub fn root_password_for_url(repo_root: &Path, base_url: &str) -> Result<String>
             "Codex B2: generated root password collided with bootstrap_secret".into(),
         ));
     }
-    let local_pw_path = repo_root.join(".local-password");
+    let local_pw_path = if is_workspace_root(repo_root)
+        && let Ok(dev) = crate::paths::dev_dir()
+    {
+        let _ = fs::create_dir_all(&dev);
+        dev.join("local-password")
+    } else {
+        repo_root.join(".local-password")
+    };
     match write_secret_file_exclusive(&local_pw_path, &generated) {
         Ok(()) => Ok(generated),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {

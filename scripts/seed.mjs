@@ -1,8 +1,10 @@
 import { constants as fsConstants } from 'node:fs';
 import { open, readFile, readdir, unlink } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { pqcBootstrapRoot, pqcCloudLogin, pqcCloudStatus } from '../web/pqc-auth-client.js';
+import { devDir } from './paths.mjs';
 
 export function maskRecoveryKey(raw) {
   const text = String(raw || '').trim();
@@ -67,10 +69,10 @@ export async function seedAuthenticate({
   let auth;
   if (status?.root_bootstrapped === false) {
     if (!bootstrapSecret) {
-      throw new Error('Root bootstrap requires deployment bootstrap secret (--bootstrap-secret, BOOTSTRAP_SECRET, or .dev.vars ADMIN_PASSWORD). Run npm run setup first.');
+      throw new Error('Root bootstrap requires deployment bootstrap secret (--bootstrap-secret, BOOTSTRAP_SECRET, or <TARGET_DIR>/os/dev/.dev.vars ADMIN_PASSWORD). Run `cargo xtask dev` first.');
     }
     if (!rootPassword) {
-      throw new Error('Root bootstrap requires an independent root passphrase (--root-password, ROOT_PASSWORD, or .local-password) distinct from ADMIN_PASSWORD.');
+      throw new Error('Root bootstrap requires an independent root passphrase (--root-password, ROOT_PASSWORD, or <TARGET_DIR>/os/dev/local-password) distinct from ADMIN_PASSWORD.');
     }
     if (rootPassword === bootstrapSecret) {
       throw new Error('Root passphrase MUST be distinct from the deployment bootstrap secret (ADMIN_PASSWORD).');
@@ -258,8 +260,12 @@ async function main() {
   if (!/^\d+$/.test(port)) throw new Error('Invalid local port');
   const origin = `http://127.0.0.1:${port}`; // Deliberately local-only; never seed a remote account.
 
-  const devVarsText = await readFile('.dev.vars', 'utf8').catch(() => '');
-  const localPasswordText = await readFile('.local-password', 'utf8').catch(() => '');
+  let resolvedDevDir = null;
+  try { resolvedDevDir = devDir(); } catch {}
+  const devVarsText = (resolvedDevDir && await readFile(join(resolvedDevDir, '.dev.vars'), 'utf8').catch(() => ''))
+    || await readFile('.dev.vars', 'utf8').catch(() => '');
+  const localPasswordText = (resolvedDevDir && await readFile(join(resolvedDevDir, 'local-password'), 'utf8').catch(() => ''))
+    || await readFile('.local-password', 'utf8').catch(() => '');
   const { bootstrapSecret, rootPassword } = resolveSeedCredentials({
     cliBootstrapSecret: values['bootstrap-secret'] || '',
     cliRootPassword: values['root-password'] || '',

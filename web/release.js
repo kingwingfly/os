@@ -397,7 +397,8 @@ export async function loadPqcVerify(options = {}) {
         dynamicImport('node:' + 'path'),
         dynamicImport('node:' + 'url'),
       ]);
-      const distDir = pathMod.resolve(pathMod.dirname(urlMod.fileURLToPath(import.meta.url)), '../dist');
+      const pathsMod = await dynamicImport(urlMod.pathToFileURL(pathMod.resolve(pathMod.dirname(urlMod.fileURLToPath(import.meta.url)), '../scripts/paths.mjs')).href);
+      const distDir = pathsMod.defaultDistDir();
       const jsPath = pathMod.join(distDir, 'pqc-verify.js');
       const wasmPath = pathMod.join(distDir, 'pqc_verify_bg.wasm');
       const [jsBytes, wasmBytes] = await Promise.all([

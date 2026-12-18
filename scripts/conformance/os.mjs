@@ -12,6 +12,7 @@ import { imageStore } from './storage.mjs';
 import { RunRecord, recoverInterrupted, runPrefix } from './recovery.mjs';
 import { performance } from 'node:perf_hooks';
 import { run, targetDir, jsonLines, requireProbeSuccess, ok, ports, start, stop, sourceEvidence, filesystems, operations, probeOperations } from './common.mjs';
+import { defaultDistDir, osOutDir, workerOutDir } from '../paths.mjs';
 import { pqcCloudRegister } from '../../web/pqc-auth-client.js';
 
 // Local VFS batch routed through `web/local-files.js` into the tab's client-kernel `MountNamespace`.
@@ -303,7 +304,7 @@ export async function os() {
   run('cargo', ['xtask', 'build', '--web-only'], { stdio: 'inherit' });
   run('cargo', ['build', '--locked', '-p', 'os-conformance', '--target', 'wasm32-wasip1', '--release'], { stdio: 'inherit' });
   run('cargo', ['build', '--locked', '-p', 'os-local-helper', '--release'], { stdio: 'inherit' });
-  run('worker-build', ['--release'], { cwd: 'crates/worker', stdio: 'inherit' });
+  run('cargo', ['xtask', 'build', '--worker-only'], { stdio: 'inherit' });
   const target = targetDir(), bytes = await readFile(join(target, 'wasm32-wasip1/release/os-conformance.wasm'));
   // A runner killed outright leaves its processes and containers behind; stop those first.
   for (const run of await recoverInterrupted()) {
@@ -314,7 +315,9 @@ export async function os() {
     if (run.containers) parts.push('containers: ' + JSON.stringify(run.containers));
     console.error(`Recovered interrupted run ${run.state}: ${parts.join('; ')}`);
   }
-  const state = await mkdtemp(join(tmpdir(), runPrefix));
+  const runsRoot = join(osOutDir(), 'conformance-runs');
+  await mkdir(runsRoot, { recursive: true });
+  const state = await mkdtemp(join(runsRoot, runPrefix));
   const record = new RunRecord(state); await record.save();
   const scope = new ShutdownScope();
   const previousMask = process.umask(0o022);
@@ -326,12 +329,20 @@ export async function os() {
   try {
     const [number, inspectorPort] = await ports(2), url = `http://127.0.0.1:${number}`;
     const root = resolve('.');
-    let config = conformanceConfig(await readFile('wrangler.toml', 'utf8'), root);
+    let config = conformanceConfig(await readFile('wrangler.toml', 'utf8'), root, {
+      distDir: defaultDistDir(),
+      workerEntry: join(workerOutDir(), 'entry.js'),
+    });
     await writeFile(join(state, 'wrangler.toml'), config);
     const password = randomBytes(20).toString('hex');
-    await writeFile(join(state, '.dev.vars'), `ADMIN_PASSWORD=${password}\nSESSION_SECRET=${randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
+    await writeFile(join(state, '.dev.vars'), `ADMIN_PASSWORD=${password}\nSESSION_SECRET=${randomBytes(32).toString('hex')}\nFAKE_SALT_SECRET=${randomBytes(32).toString('hex')}\n`, { mode: 0o600 });
     log = await scope.acquire('log', () => open(join(state, 'server.log'), 'w'), file => file.close());
-    const serverEnv = { ...process.env };
+    const serverEnv = {
+      ...process.env,
+      WRANGLER_LOG_PATH: join(state, 'wrangler-logs'),
+      XDG_CONFIG_HOME: join(state, 'wrangler-config'),
+      XDG_CACHE_HOME: join(state, 'wrangler-cache'),
+    };
     if (needsPodman(serverEnv)) {
       const cache = await imageStore(process.env.OS_CONFORMANCE_PODMAN_DIR);
       const storage = join(state, 'storage.conf');
@@ -361,7 +372,7 @@ export async function os() {
     // One proxy: it labels this run's containers and, on Podman, drops the swappiness crun refuses.
     const lease = await scope.acquire('containers', () => containerLease(serverEnv, join(state, 'owned-containers.sock'), { stripMemorySwappiness: !!podman }), lease => lease.close());
     await record.setContainers({ engine: podman ? 'podman' : 'docker', label: lease.label });
-    server = scope.own('server', () => start(process.execPath, ['scripts/dev.mjs', '--config', join(state, 'wrangler.toml'), '--local', '--ip', '127.0.0.1', '--port', String(number), '--inspector-port', String(inspectorPort), '--persist-to', join(state, 'persist')], { stdio: ['ignore', log.fd, log.fd], env: serverEnv }), stop);
+    server = scope.own('server', () => start(process.execPath, ['scripts/dev.mjs', '--config', join(state, 'wrangler.toml'), '--env-file', join(state, '.dev.vars'), '--local', '--ip', '127.0.0.1', '--port', String(number), '--inspector-port', String(inspectorPort), '--persist-to', join(state, 'persist')], { stdio: ['ignore', log.fd, log.fd], env: serverEnv }), stop);
     await record.addGroup('server', server.pid);
     console.log(`Isolated OS at ${url}; temporary state ${state}`);
     const until = Date.now() + 900000;
