@@ -15,6 +15,7 @@ import {
   encodeBase64Url,
 } from '../web/kernel/offline-installer.js';
 import { createBootProfileStore, defaultBootProfile } from '../web/kernel/boot-profile.js';
+import { readClientKernelSource } from './support/client-kernel-source.mjs';
 import {
   ROOT,
   PQC_JS_BYTES,
@@ -1189,7 +1190,7 @@ test('H1 (standalone console-window.js): reboot_with_boot_entry reloads latest c
 });
 
 test('Phase 3 (#134): client.js Stage 0/1 source-qualified BLS IDs, stage0_load_cloud_esp RO scope, stage0_status bootOptsCached, and crypttab RPC contracts', async () => {
-  const clientSrc = await readFile(join(ROOT, 'web/kernel/client.js'), 'utf8');
+  const clientSrc = await readClientKernelSource(ROOT);
   const protoSrc = await readFile(join(ROOT, 'web/kernel/protocol.js'), 'utf8');
 
   // 1. STAGE0_RPCS includes stage0_load_cloud_esp and stage1_crypttab_reply.
@@ -1212,7 +1213,8 @@ test('Phase 3 (#134): client.js Stage 0/1 source-qualified BLS IDs, stage0_load_
   const statusIdx = clientSrc.indexOf("if (message.type === 'stage0_status')");
   const statusBlock = clientSrc.slice(statusIdx, statusIdx + 650);
   assert.ok(
-    statusBlock.includes('bootOptsCached ? JSON.stringify(bootOptsCached) : undefined'),
+    statusBlock.includes('kernelCtx.bootOptsCached ? JSON.stringify(kernelCtx.bootOptsCached) : undefined')
+      || statusBlock.includes('bootOptsCached ? JSON.stringify(bootOptsCached) : undefined'),
     'stage0_status must pass bootOptsCached to kernel.stage0_inspect',
   );
 
@@ -1394,9 +1396,9 @@ test('Phase 3 R4-B1, R4-H12, R4-H19: registry-only OCI tenant/claim pin, X-OS-Te
   assert.ok(closeIdx > 0);
   const instrumented = `${rawIife.slice(0, closeIdx)}
 self.__r5Test = {
-  setKernel: k => { kernel = k; self.kernel = k; starting = Promise.resolve(); stage0ReadyResolve(); },
-  prepareCloudForCmdline: (c, ch, e) => prepareCloudForCmdline(c, ch, e),
-  boot: override => { starting = null; return boot(override); },
+  setKernel: k => { kernelCtx.kernel = k; self.kernel = k; kernelCtx.starting = Promise.resolve(); kernelCtx.stage0ReadyResolve(); },
+  prepareCloudForCmdline: (c, ch, e) => kernelCtx.prepareCloudForCmdline(c, ch, e),
+  boot: override => { kernelCtx.starting = null; return kernelCtx.boot(override); },
 };
 })();`;
 

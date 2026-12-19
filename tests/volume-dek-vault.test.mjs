@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { randomBytes, webcrypto } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { readClientKernelSource } from './support/client-kernel-source.mjs';
 import {
   createVaultHost,
   MAX_DEK_WRAP_JSON_BYTES,
@@ -130,7 +131,7 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
 
     // Verify client.js & vault-worker.js never expose volume DEK callbacks via RPC cases.
     const [clientSrc, workerSrc] = await Promise.all([
-      readFile(join(REPO_ROOT, 'web', 'kernel', 'client.js'), 'utf8'),
+      readClientKernelSource(REPO_ROOT),
       readFile(join(REPO_ROOT, 'web', 'kernel', 'vault-worker.js'), 'utf8'),
     ]);
     assert.doesNotMatch(clientSrc, /case\s+['"](?:volume_dek_|vault_.*dek|wrapVolumeDek|unwrapVolumeDek)/);

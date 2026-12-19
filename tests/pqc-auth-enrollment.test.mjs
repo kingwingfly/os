@@ -11,6 +11,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { readClientKernelSource } from './support/client-kernel-source.mjs';
 import {
   ROOT_USER_ID,
   loadPqcAuth,
@@ -835,7 +836,7 @@ test('H1 SA secret dialog dismiss/blob revoke on account change, L1 Settings int
   // Static contract checks for app.js, client.js, compat-bridge.js, and settings.js:
   const [appSrc, clientSrc, bridgeSrc, settingsJsSrc] = await Promise.all([
     readFile(join(REPO_ROOT, 'web/app.js'), 'utf8'),
-    readFile(join(REPO_ROOT, 'web/kernel/client.js'), 'utf8'),
+    readClientKernelSource(REPO_ROOT),
     readFile(join(REPO_ROOT, 'web/gui/compat-bridge.js'), 'utf8'),
     readFile(join(REPO_ROOT, 'web/gui/settings/settings.js'), 'utf8'),
   ]);
