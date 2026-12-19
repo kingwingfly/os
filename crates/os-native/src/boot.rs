@@ -41,6 +41,15 @@ pub struct NativeBootConfig {
     pub overlay: NativeOverlayConfig,
     /// TPM 2.0 device specification (`auto`, `/dev/tpmrm0`, `swtpm:...`, `sim`, `sim:<state-file>`).
     pub tpm2_device: String,
+    /// Optional raw partitioned GPT disk image file (`--disk-image <PATH>`). When set, Stage 0
+    /// attaches this image as `/dev/vd0`, parses GPT partitions, discovers the EFI System
+    /// Partition (FAT32 `vfat` or `os-cowfs`), verifies dual-PQC UKI/kernel & initramfs
+    /// signatures against pinned trust, and Stage 1 unlocks `rd.luks.name=` / mounts `@` RO +
+    /// `@home` RW + `@var` RW + `/boot`.
+    pub disk_image: Option<PathBuf>,
+    /// Optional non-interactive LUKS2 passphrases/keyfiles (zeroized on drop; never persisted to
+    /// `/run` or logs) used strictly during Stage 1 `rd.luks.name=` root unlock.
+    pub luks_passphrases: Vec<zeroize::Zeroizing<Vec<u8>>>,
     /// Optional native GUI host event channel receiving verified [`crate::gui_host::NativeGuiEvent`]s
     /// emitted by `/dev/display` and `os.gui_{paint,resize}` (#148 Phase 1).
     pub gui_event_tx: Option<mpsc::UnboundedSender<crate::gui_host::NativeGuiEvent>>,
@@ -66,8 +75,23 @@ impl NativeBootConfig {
             netd: NativeNetdConfig::default(),
             overlay: NativeOverlayConfig::default(),
             tpm2_device: crate::tpm_ctl::DEFAULT_TPM2_DEVICE_SPEC.to_string(),
+            disk_image: None,
+            luks_passphrases: Vec::new(),
             gui_event_tx: None,
         }
+    }
+
+    /// Boot directly from a partitioned GPT raw disk image (`--disk-image`).
+    pub fn with_disk_image(mut self, path: PathBuf) -> Self {
+        self.disk_image = Some(path);
+        self
+    }
+
+    /// Supply a LUKS2 passphrase/keyfile (zeroized on drop) for Stage 1 `rd.luks.name=` unlock.
+    pub fn with_luks_passphrase(mut self, secret: impl Into<Vec<u8>>) -> Self {
+        self.luks_passphrases
+            .push(zeroize::Zeroizing::new(secret.into()));
+        self
     }
 
     /// Attach a native windowing event channel for receiving [`crate::gui_host::NativeGuiEvent`]s.
@@ -186,6 +210,8 @@ impl NativeOsHost {
         let actor_netd = cfg.netd.clone();
         let actor_overlay = cfg.overlay.clone();
         let actor_tpm2_device = cfg.tpm2_device.clone();
+        let actor_disk_image = cfg.disk_image.clone();
+        let actor_luks_passphrases = cfg.luks_passphrases.clone();
         let actor_gui_event_tx = cfg.gui_event_tx.clone();
 
         let actor_thread = std::thread::Builder::new()
@@ -204,7 +230,7 @@ impl NativeOsHost {
                 };
                 let local = tokio::task::LocalSet::new();
                 local.block_on(&rt, async move {
-                    match KernelActor::boot_stage1(
+                    match KernelActor::boot_stage1_with_disk(
                         actor_instance_id,
                         actor_state_dir,
                         release,
@@ -215,6 +241,8 @@ impl NativeOsHost {
                         actor_netd,
                         actor_overlay,
                         actor_tpm2_device,
+                        actor_disk_image,
+                        actor_luks_passphrases,
                         actor_gui_event_tx,
                     )
                     .await

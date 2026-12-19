@@ -152,6 +152,9 @@ fn main() {
     if args[0] == "pacman" {
         std::process::exit(os_utilities::pacman::run(&args[1..]));
     }
+    if args[0] == "appctl" {
+        std::process::exit(os_utilities::appctl::run(&args[1..]));
+    }
     if args[0] == "reboot" {
         std::process::exit(os_utilities::service::run_reboot(&args[1..]));
     }

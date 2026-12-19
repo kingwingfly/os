@@ -13,17 +13,17 @@ use crate::block_store::{
 };
 use crate::fs::{AsyncMutex, CowFs, CowFsClock, CowFsConfig, CowFsOpenMode, XATTR_COWFS_LABEL};
 use crate::gpt::{
-    GPT_ATTR_READ_ONLY, GPT_ENTRY_ARRAY_LBAS, GPT_ENTRY_COUNT, GPT_ENTRY_SIZE,
-    GPT_FIRST_USABLE_LBA, GPT_MIN_DISK_LBAS, GPT_SECTOR_SIZE, GPT_SIGNATURE, GptDiagnostic,
-    GptDisk, GptGuid, GptPartition, crc32_ieee, decode_gpt_header, decode_partition_entries,
-    encode_gpt_header, encode_protective_mbr, validate_protective_mbr,
+    GPT_ATTR_READ_ONLY, GPT_ENTRY_ARRAY_LBAS, GPT_ENTRY_COUNT, GPT_FIRST_USABLE_LBA,
+    GPT_MIN_DISK_LBAS, GPT_SECTOR_SIZE, GPT_SIGNATURE, GptDiagnostic, GptDisk, GptGuid,
+    GptPartition, crc32_ieee, decode_gpt_header, decode_partition_entries, encode_gpt_header,
+    encode_protective_mbr, validate_protective_mbr,
 };
 use abi::Errno;
 use abi::contract::{Durability, WriterModel};
 use abi::volume::{
     BlkApplyGptReq, BlkGeometryResp, BlkInfoResp, BlkLeaseResp, BlkPartitionEntry,
-    BlkPartitionsResp, BlkProbeResp, CowfsForkReq, CowfsForkResp, CowfsInfoResp, CowfsMkfsReq,
-    CowfsSnapshotReq, CowfsSnapshotResp, VolumeRole,
+    BlkPartitionsResp, BlkProbeResp, CowfsForkReq, CowfsForkResp, CowfsFsckReq, CowfsFsckResp,
+    CowfsInfoResp, CowfsMkfsReq, CowfsSnapshotReq, CowfsSnapshotResp, VolumeRole,
 };
 use cowtree::{VolumeId, WriterMode, digest_to_hex};
 use std::cell::{Cell, RefCell};
@@ -180,18 +180,10 @@ pub async fn open_gpt_async(dev: &dyn VolumeDevice) -> Result<GptDisk> {
     let mut primary_sec = [0u8; GPT_SECTOR_SIZE as usize];
     read_raw_exact(dev, GPT_SECTOR_SIZE, &mut primary_sec).await?;
     let primary = decode_gpt_header(&primary_sec)?;
-    if primary.my_lba != 1
-        || primary.disk_guid.is_zero()
-        || primary.num_entries == 0
-        || primary.num_entries > 1024
-        || primary.entry_size < GPT_ENTRY_SIZE
-        || !primary.entry_size.is_multiple_of(8)
-    {
+    if primary.my_lba != 1 || primary.disk_guid.is_zero() {
         return Err(Errno::EIO);
     }
-    let array_bytes_u64 = u64::from(primary.num_entries)
-        .checked_mul(u64::from(primary.entry_size))
-        .ok_or(Errno::EIO)?;
+    let array_bytes_u64 = primary.checked_array_bytes()?;
     let array_lbas = array_bytes_u64.div_ceil(GPT_SECTOR_SIZE);
     let primary_array_end = primary
         .partition_entry_lba
@@ -333,23 +325,10 @@ pub async fn diagnose_gpt_async(dev: &dyn VolumeDevice) -> GptDiagnostic {
         disk_lbas: u64,
     ) -> Option<GptDisk> {
         let hdr = decode_gpt_header(sec).ok()?;
-        // Strict upper bounds before allocating `num_entries * entry_size` to prevent DoS/OOM.
-        const MAX_DIAGNOSE_ENTRY_SIZE: u32 = 512;
-        const MAX_DIAGNOSE_ARRAY_BYTES: u64 = 128 * 1024;
-        if hdr.my_lba != expected_my_lba
-            || hdr.disk_guid.is_zero()
-            || hdr.num_entries == 0
-            || hdr.num_entries > GPT_ENTRY_COUNT
-            || hdr.entry_size < GPT_ENTRY_SIZE
-            || hdr.entry_size > MAX_DIAGNOSE_ENTRY_SIZE
-            || !hdr.entry_size.is_multiple_of(8)
-        {
+        if hdr.my_lba != expected_my_lba || hdr.disk_guid.is_zero() {
             return None;
         }
-        let array_bytes = u64::from(hdr.num_entries).checked_mul(u64::from(hdr.entry_size))?;
-        if array_bytes > MAX_DIAGNOSE_ARRAY_BYTES {
-            return None;
-        }
+        let array_bytes = hdr.checked_array_bytes().ok()?;
         let disk_bytes = disk_lbas.checked_mul(GPT_SECTOR_SIZE)?;
         let array_offset = hdr.partition_entry_lba.checked_mul(GPT_SECTOR_SIZE)?;
         let array_end = array_offset.checked_add(array_bytes)?;
@@ -1020,6 +999,37 @@ impl VolumeDevice for PartitionBlockDevice {
                 durability: Durability::TreeCommit,
                 read_only: self.self_read_only(),
                 parent_volume: head.parent_volume.map(|v| v.0),
+            })
+        })
+    }
+
+    fn cowfs_fsck<'a>(&'a self, req: &'a CowfsFsckReq) -> BoxFuture<'a, CowfsFsckResp> {
+        Box::pin(async move {
+            self.check_live()?;
+            let self_rc = self.vblk.get(&self.dev_name).ok_or(Errno::ESTALE)?;
+            let backing = Rc::new(VolumeDeviceBlockBacking::new(self_rc)?);
+            let store = open_block_store(backing).await?;
+            let vid = store.volume_id();
+            if let Some(ref wanted) = req.volume
+                && wanted != &vid.0
+            {
+                return Err(Errno::ENOENT);
+            }
+            let (head, report) =
+                crate::fsck::verify_view(&store, &store, &vid, req.snapshot.as_deref(), None)
+                    .await?;
+            Ok(CowfsFsckResp {
+                ok: report.ok,
+                volume: head.volume.0,
+                format_version: head.format_version,
+                epoch: head.epoch,
+                root: digest_to_hex(&head.root),
+                subvols_checked: report.subvols_checked,
+                nodes_verified: report.nodes_verified,
+                extents_verified: report.extents_verified,
+                packs_verified: report.packs_verified,
+                orphan_inodes: report.orphan_inodes,
+                errors: report.errors,
             })
         })
     }
@@ -1819,6 +1829,30 @@ mod tests {
 
     fn run<T>(f: impl std::future::Future<Output = T>) -> T {
         now_or_never(f).expect("sync future")
+    }
+
+    #[test]
+    fn rejects_oversized_gpt_arrays_before_allocation() {
+        let dev = MemRawBlockDevice::new("bad-gpt", 32768 * GPT_SECTOR_SIZE, false).unwrap();
+        let mbr = encode_protective_mbr(32768);
+        run(write_raw_aligned(&dev, 0, &mbr)).unwrap();
+        let mut sector = encode_gpt_header(1, 32767, 2048, 30000, GPT_TYPE_ESP, 2, 0);
+        assert_eq!(
+            decode_gpt_header(&sector).unwrap().checked_array_bytes(),
+            Ok(128 * 128)
+        );
+        for (count, size) in [(128u32, 520u32), (129, 128), (128, 1 << 30), (1024, 512)] {
+            // Valid header CRC, so the size checks actually run before the array read.
+            sector[80..84].copy_from_slice(&count.to_le_bytes());
+            sector[84..88].copy_from_slice(&size.to_le_bytes());
+            sector[16..20].fill(0);
+            let crc = crc32_ieee(&sector[..crate::gpt::GPT_HEADER_SIZE as usize]);
+            sector[16..20].copy_from_slice(&crc.to_le_bytes());
+            let header = decode_gpt_header(&sector).unwrap();
+            assert_eq!(header.checked_array_bytes(), Err(Errno::EIO));
+            run(write_raw_aligned(&dev, GPT_SECTOR_SIZE, &sector)).unwrap();
+            assert!(matches!(run(open_gpt_async(&dev)), Err(Errno::EIO)));
+        }
     }
 
     #[test]

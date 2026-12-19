@@ -1438,82 +1438,117 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
         );
     }
 
-    // Mount independent ESP (`volume:os-esp-boot-v1`) onto `/sysroot/boot` when Stage 1 exposed
-    // `/boot` so Stage 2 `bootctl` and `fstab` see the live independent ESP (`BOOT-R3-P1-03`).
-    // Under `systemd.volatile=yes`, mount ESP strictly read-only (`H4`).
+    // Move or mount the verified Stage 1 ESP onto `/sysroot/boot` so Stage 2 `bootctl`,
+    // `BOOT_IOC_BLESS`, and `/etc/fstab` see the exact live ESP (whether FAT32 `vfat` on a GPT
+    // disk image or independent `os-cowfs` ESP, `BOOT-R3-P1-03`).
+    // Under `systemd.volatile=yes`, enforce strictly read-only `/boot` (`H4`).
     if backend.list_dir(BOOT_ENTRIES_DIR).is_ok() {
-        let esp_source = format!("volume:{ESP_VOLUME_ID}");
-        let esp_flags = if volatile_mode {
-            mount_flags::MS_RDONLY
-        } else {
-            0
-        };
-        let esp_data = volatile_mode.then_some("ro");
-        let _ = backend.mount(
-            Some(&esp_source),
-            "/sysroot/boot",
-            Some("cowfs"),
-            esp_flags,
-            esp_data,
-        );
+        let moved = backend
+            .mount(
+                Some(abi::boot::BOOT_DIR),
+                "/sysroot/boot",
+                None,
+                mount_flags::MS_MOVE,
+                None,
+            )
+            .is_ok();
+        if !moved {
+            let esp_source = format!("volume:{ESP_VOLUME_ID}");
+            let esp_flags = if volatile_mode {
+                mount_flags::MS_RDONLY
+            } else {
+                0
+            };
+            let esp_data = volatile_mode.then_some("ro");
+            let _ = backend.mount(
+                Some(&esp_source),
+                "/sysroot/boot",
+                Some("cowfs"),
+                esp_flags,
+                esp_data,
+            );
+        }
     }
 
-    // Step 3b: Auto-unlock non-`noauto` keyfile-backed `/sysroot/etc/crypttab` entries BEFORE
-    // `switch_root` (with full rollback on failure) when not already unlocked by Stage 1 host
-    // (`BOOT-R3-P1-03`).
-    let mut unlocked_crypttab_here = false;
+    // Stage 1 may already have unlocked only the root. cryptsetup checks the live
+    // registry for each entry and publishes the complete set, including rd.luks.
+    let mut opened_here = Vec::new();
     let sysroot_crypttab_path = format!("/sysroot{CRYPTTAB_PATH}");
-    if backend.read_file(CRYPTTAB_STATUS_PATH).is_err() {
-        match backend.read_file(&sysroot_crypttab_path) {
-            Ok(text) => {
-                let has_entries = text
-                    .lines()
-                    .map(str::trim)
-                    .any(|l| !l.is_empty() && !l.starts_with('#'));
-                if has_entries {
-                    match backend.run_cryptsetup_unlock_all(&sysroot_crypttab_path, "/sysroot") {
-                        Ok(0) => {
-                            unlocked_crypttab_here = true;
-                        }
-                        Ok(code) => {
-                            return enter_recovery_outcome(
-                                backend,
-                                format!(
-                                    "Stage 1 /etc/crypttab auto-unlock failed (exit {code}); rolled back partial mappings"
-                                ),
-                                Some(Errno::EACCES),
-                            );
-                        }
-                        Err(err) => {
-                            let errno = os_posix::errno_of(&err);
-                            return enter_recovery_outcome(
-                                backend,
-                                format!("Stage 1 /etc/crypttab auto-unlock error: {err}"),
-                                errno,
-                            );
-                        }
+    match backend.read_file(&sysroot_crypttab_path) {
+        Ok(text) => {
+            let entries = match abi::boot::parse_crypttab_strict(&text) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    return enter_recovery_outcome(
+                        backend,
+                        format!("invalid crypttab: {err}"),
+                        Some(Errno::EINVAL),
+                    );
+                }
+            };
+            if entries.iter().any(|e| !e.parsed_options().noauto) {
+                let previous = match backend.list_dir(abi::boot::DEV_MAPPER_DIR) {
+                    Ok(names) => names,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                    Err(e) => {
+                        return enter_recovery_outcome(
+                            backend,
+                            format!("cannot enumerate active mappers: {e}"),
+                            os_posix::errno_of(&e),
+                        );
+                    }
+                };
+                match backend.run_cryptsetup_unlock_all(&sysroot_crypttab_path, "/sysroot") {
+                    Ok(0) => {
+                        opened_here = entries
+                            .into_iter()
+                            .filter(|e| !e.parsed_options().noauto && !previous.contains(&e.name))
+                            .map(|e| e.name)
+                            .collect();
+                    }
+                    Ok(code) => {
+                        return enter_recovery_outcome(
+                            backend,
+                            format!(
+                                "Stage 1 /etc/crypttab auto-unlock failed (exit {code}); rolled back partial mappings"
+                            ),
+                            Some(Errno::EACCES),
+                        );
+                    }
+                    Err(err) => {
+                        let errno = os_posix::errno_of(&err);
+                        return enter_recovery_outcome(
+                            backend,
+                            format!("Stage 1 /etc/crypttab auto-unlock error: {err}"),
+                            errno,
+                        );
                     }
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => {
-                let errno = os_posix::errno_of(&err);
-                return enter_recovery_outcome(
-                    backend,
-                    format!("failed to read {sysroot_crypttab_path}: {err}"),
-                    errno,
-                );
-            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            let errno = os_posix::errno_of(&err);
+            return enter_recovery_outcome(
+                backend,
+                format!("failed to read {sysroot_crypttab_path}: {err}"),
+                errno,
+            );
         }
     }
 
     // Step 4: Transfer PID 1 to Stage 2 via `switch_root` using the selected `init=` target.
     if let Err(err) = backend.exec_switch_root("/sysroot", &stage2_init_path) {
-        if unlocked_crypttab_here
+        if !opened_here.is_empty()
             && let Ok(raw) = backend.read_file(CRYPTTAB_STATUS_PATH)
-            && let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw)
+            && let Ok(map) =
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw)
         {
-            for name in map.keys().rev() {
+            for name in opened_here
+                .iter()
+                .rev()
+                .filter(|name| map.contains_key(*name))
+            {
                 let _ = backend.run_cryptsetup_close(name);
             }
         }
@@ -2024,7 +2059,9 @@ mod tests {
         // `/sysroot/usr` MUST NOT be mounted when `os.usr=none`!
         assert!(!mock.mounts.iter().any(|m| m.1 == "/sysroot/usr"));
         assert_eq!(mock.mounts[2].1, "/sysroot/tmp");
-        assert_eq!(mock.mounts[3].0, format!("cowfs:volume:{ESP_VOLUME_ID}"));
+        assert_eq!(mock.mounts[3].0, ":/boot");
+        assert_eq!(mock.mounts[3].2, mount_flags::MS_MOVE);
+        assert_eq!(mock.mounts[3].3, None);
         assert_eq!(mock.mounts[3].1, "/sysroot/boot");
     }
 
@@ -2052,8 +2089,19 @@ mod tests {
             format!("/sysroot{CRYPTTAB_PATH}"),
             "a_vault /var/a.img /etc/cryptsetup-keys.d/a.key luks\nb_vault /var/b.img /etc/cryptsetup-keys.d/b.key luks\n".into(),
         );
+        rollback_mock
+            .files
+            .insert("/dev/mapper/cryptroot".into(), String::new());
+        rollback_mock
+            .files
+            .insert(CRYPTTAB_STATUS_PATH.into(), r#"{"cryptroot":{}}"#.into());
+        rollback_mock
+            .files
+            .get_mut(&format!("/sysroot{CRYPTTAB_PATH}"))
+            .unwrap()
+            .push_str("cryptroot /dev/vd0p2 none luks\n");
         rollback_mock.cryptsetup_status_on_ok =
-            Some(r#"{"a_vault":{"active":true},"b_vault":{"active":true}}"#.into());
+            Some(r#"{"cryptroot":{},"a_vault":{"active":true},"b_vault":{"active":true}}"#.into());
         rollback_mock.fail_switch_root = true;
         let out = run_early_init(&mut rollback_mock).unwrap();
         assert!(matches!(out, EarlyBootOutcome::Recovery { .. }));
@@ -2210,12 +2258,10 @@ mod tests {
             .iter()
             .find(|m| m.1 == "/sysroot/boot")
             .expect("ESP mounted at /sysroot/boot");
-        assert_ne!(
-            esp_m.2 & mount_flags::MS_RDONLY,
-            0,
-            "ESP must be mounted strictly RO in volatile mode (H4)"
-        );
-        assert_eq!(esp_m.3.as_deref(), Some("ro"));
+        // MS_MOVE preserves the already read-only volatile Stage 1 ESP.
+        assert_eq!(esp_m.0, ":/boot");
+        assert_eq!(esp_m.2, mount_flags::MS_MOVE);
+        assert_eq!(esp_m.3, None);
     }
 
     #[test]

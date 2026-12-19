@@ -897,6 +897,44 @@ impl Kernel {
                 )
                 .await;
         }
+        // Stage 1 `rd.luks.name=<UUID|PARTUUID>=<mapper>` unlock strictly AFTER `LockedBootPolicy`
+        // is published to `/run/os/boot-policy.json` (browser parity with native Stage 1).
+        if !abi::boot::parse_rd_luks_from_cmdline(&locked_policy.effective_cmdline).is_empty() {
+            let (vblk, dm_reg) = {
+                let rt = self.vfs_rt.borrow();
+                (Rc::clone(&rt.vblk), std::sync::Arc::clone(&rt.dm_reg))
+            };
+            let esp_dyn: Option<&dyn Filesystem> = attempt
+                .esp
+                .as_ref()
+                .map(|e| &*e.fs as &dyn Filesystem);
+            match self
+                .with_page_scope(
+                    false,
+                    crate::linux_boot::unlock_stage1_rd_luks_with_prompter(
+                        &vfs,
+                        &vblk,
+                        &dm_reg,
+                        esp_dyn,
+                        &locked_policy,
+                        crate::linux_boot::browser_crypttab_prompter,
+                    ),
+                )
+                .await
+            {
+                Ok(names) => attempt.crypt_mappers.extend(names),
+                Err(e) => {
+                    return Ok(fail_to_stage0_with_errno(
+                        abi::boot::Stage1FailureKind::MountFailed,
+                        Some(&format!("{:?}", e.errno)),
+                        format!("Stage 1 rd.luks unlock failed: {e}"),
+                        Some(e.to_string()),
+                        Some(effective_cmdline),
+                        chosen_bls_entry.id.clone(),
+                    ));
+                }
+            }
+        }
         if profile.recovery {
             let vol = match &profile.root {
                 RootSpec::CowFs { volume_uuid, .. } => volume_uuid.clone(),
@@ -1801,6 +1839,39 @@ impl Kernel {
                         mounted_at: now_secs(),
                     });
                 }
+                RootSpec::CowFs { volume_uuid, .. }
+                    if !abi::boot::parse_rd_luks_from_cmdline(&locked_policy.effective_cmdline)
+                        .is_empty() =>
+                {
+                    let prepared = attempt
+                        .prepare_dm_root(
+                            self,
+                            &locked_policy,
+                            volume_uuid.as_deref(),
+                            boot_uki_cowtree_pin,
+                        )
+                        .await;
+                    match prepared {
+                        Ok((fs, source, mounted, _)) => {
+                            mounted_root_fs = Some(fs);
+                            mounted_root_source = source;
+                            mounted_root_rdonly = true;
+                            info_opt = Some(mounted);
+                            profile.pending_provision = false;
+                        }
+                        Err(e) => {
+                            return Ok(enter_recovery(
+                                RecoveryReason::IoError {
+                                    errno: format!("{:?}", e.errno),
+                                    detail: e.to_string(),
+                                },
+                                volume_uuid,
+                                Vec::new(),
+                                format!("Encrypted root acquisition failed: {e}"),
+                            ));
+                        }
+                    }
+                }
                 RootSpec::CowFs {
                     volume_uuid,
                     writer_mode,
@@ -2478,6 +2549,11 @@ impl Kernel {
                     if let Some(ref fs) = attempt.root {
                         backing = backing.with_volume_device(Rc::new(
                             CowFsVolumeDevice::from_mounted(fs.clone()),
+                        ));
+                    }
+                    if let Some(ref root) = attempt.dm_root {
+                        backing = backing.with_volume_device(Rc::new(
+                            CowFsVolumeDevice::from_mounted(Rc::clone(&root.fs)),
                         ));
                     }
                     (
@@ -3303,7 +3379,7 @@ impl Kernel {
                                 .await;
                             }
                         }
-                        attempt.crypt_mappers = unlocked_mappers;
+                        attempt.crypt_mappers.extend(unlocked_mappers);
                         active
                     }
                     Err(e) => {

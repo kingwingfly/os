@@ -3412,6 +3412,142 @@ pub(crate) async fn unwind_dm_mappers(dm_reg: &DmCryptRegistry, names: &[String]
     }
 }
 
+// The status file describes the live registry. Each unlock pass separately tracks only
+// the devices it created so rollback cannot remove a mapping owned by an earlier pass.
+async fn publish_mapping_status(vfs: &Vfs, dm_reg: &DmCryptRegistry) -> Result<(), Error> {
+    let active: BTreeMap<_, _> = dm_reg
+        .list_devices()
+        .into_iter()
+        .map(|status| (status.name.clone(), status))
+        .collect();
+    if !active.is_empty() {
+        ensure_dir(vfs, "/run/crypttab", 0o755).await?;
+        write_file(
+            vfs,
+            CRYPTTAB_STATUS_PATH,
+            &serde_json::to_vec_pretty(&active).map_err(|_| Errno::EIO)?,
+            0o444,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+type DmRootStore = cowfs::BlockStore<cowfs::DmCryptBlockBacking>;
+
+/// Keep the decrypted device pinned for the entire lifetime of the verified writer,
+/// including sibling subvolume mounts and any retry after a failed clean shutdown.
+pub(crate) struct DmBootRoot {
+    pub(crate) name: String,
+    pub(crate) fs: Rc<CowFs<DmRootStore, DmRootStore>>,
+    _dirty: Option<crate::cowfs_bridge::DirtyFlushGuard>,
+    _guard: vfs::dmcrypt::DmMountGuard,
+}
+
+pub(crate) async fn open_stage1_dm_root(
+    dm_reg: &DmCryptRegistry,
+    policy: &LockedBootPolicy,
+    requested_uuid: Option<&str>,
+    pin: Option<cowtree::CasDigest>,
+    clock: cowfs::CowFsClock,
+) -> Result<(DmBootRoot, Option<cowfs::FsckReport>), Error> {
+    use crate::cowfs_bridge::{
+        AmutableRootLayoutError, bind_dirty_flush_timer, open_for_boot_stores_detailed_pinned,
+        verify_amutable_root_layout,
+    };
+    let abi::boot::RootTarget::CowfsLocal {
+        volume_uuid,
+        subvol,
+        ..
+    } = &policy.root_target
+    else {
+        return Err(Errno::EINVAL.into());
+    };
+    let expected = volume_uuid.as_deref().or(requested_uuid);
+    let mut selected = None;
+    // Match the inner CowFS UUID, never the LUKS UUID, partition number or mapper order.
+    // Do not provision an empty volume or fall back to a same-named JS store on failure.
+    for (_, name) in abi::boot::parse_rd_luks_from_cmdline(&policy.effective_cmdline) {
+        let (device, guard) = dm_reg.acquire_mount(&name, false)?;
+        // Probe both superblock slots so a torn first slot can be recovered by BlockStore.
+        if device.data_size() < cowfs::block_store::BLOCK_STORE_MIN_BYTES {
+            continue;
+        }
+        let mut header = [0; 8192];
+        if device.read_at(0, &mut header).await? != header.len() {
+            return Err(Errno::EIO.into());
+        }
+        if cowfs::probe_header_bytes(&name, &header, None)
+            .fstype
+            .as_deref()
+            != Some("cowfs")
+        {
+            continue;
+        }
+        let store =
+            Rc::new(cowfs::open_block_store(Rc::new(cowfs::DmCryptBlockBacking(device))).await?);
+        if expected.is_some_and(|id| store.volume_id().0 != id) {
+            continue;
+        }
+        if selected.is_some() {
+            return Err(Error::because(
+                Errno::EINVAL,
+                "ambiguous encrypted root volume",
+            ));
+        }
+        if !policy.volatile_mode && dm_reg.status(&name)?.read_only {
+            return Err(Errno::EROFS.into());
+        }
+        selected = Some((name, guard, store));
+    }
+    let (name, guard, store) = selected.ok_or_else(|| {
+        Error::because(
+            Errno::ENODEV,
+            "no unlocked mapper matches the requested CowFS root",
+        )
+    })?;
+    let cfg = CowFsConfig::local_browser(clock)
+        .with_arena(cowtree::ArenaConfig::fixed_32mib())
+        .with_subvol(subvol);
+    let (cfg, binder) = bind_dirty_flush_timer::<DmRootStore, DmRootStore>(cfg);
+    let opened =
+        open_for_boot_stores_detailed_pinned::<_, _, crate::release_v2::VerifiedAssetBlobStore>(
+            Rc::clone(&store),
+            Rc::clone(&store),
+            Some(store.volume_id().0),
+            WriterMode::Exclusive,
+            policy.volatile_mode,
+            false,
+            None,
+            None,
+            cfg,
+            pin,
+            || Err(Errno::EPERM),
+        )
+        .await
+        .map_err(|e| Error::because(e.errno(), format!("verify /dev/mapper/{name} root")))?;
+    if let Err(err) = verify_amutable_root_layout(&opened.fs).await {
+        opened.fs.close_clean().await?;
+        return Err(match err {
+            AmutableRootLayoutError::LegacyLayout(_) => Error::because(
+                Errno::EPROTONOSUPPORT,
+                "invalid encrypted root layout or /etc digest",
+            ),
+            AmutableRootLayoutError::IoError { errno, detail } => Error::because(errno, detail),
+        });
+    }
+    let dirty = (!policy.volatile_mode).then(|| binder.attach(&opened.fs));
+    Ok((
+        DmBootRoot {
+            name,
+            fs: opened.fs,
+            _dirty: dirty,
+            _guard: guard,
+        },
+        opened.fsck_report,
+    ))
+}
+
 /// Unlock all non-`noauto` `/etc/crypttab` LUKS2 devices under `prefix`, invoking `prompter` for
 /// interactive (`key_file: None`, i.e. `none` / `-`) entries up to `opts.tries.clamp(1, 16)`
 /// attempts on `Errno::EACCES`. Immediately zeroizes and drops each passphrase/keyfile buffer
@@ -3430,13 +3566,33 @@ where
     let text = read_optional_text(vfs, &join_prefix(prefix, CRYPTTAB_PATH))
         .await?
         .unwrap_or_default();
-    let mut active_map = BTreeMap::new();
     let mut unlocked_names: Vec<String> = Vec::new();
     let mut warnings = Vec::new();
     let entries = parse_boot_table(&text, CRYPTTAB_PATH, parse_crypttab, &mut warnings)?;
     for entry in entries {
         let opts = entry.parsed_options();
         if opts.noauto {
+            continue;
+        }
+        // If Stage 1 `rd.luks.name=` already unlocked this mapper (e.g. `cryptroot`), preserve
+        // its active status and skip re-prompting / failing with `EEXIST`.
+        if let Ok(existing) = dm_reg.status(&entry.name) {
+            let matches = if let Some(uuid) = entry.device.strip_prefix("UUID=") {
+                existing.uuid.eq_ignore_ascii_case(uuid)
+            } else if let Some(label) = entry.device.strip_prefix("LABEL=") {
+                existing.label == label
+            } else {
+                existing.backing_path == entry.device
+            };
+            if !matches || (opts.readonly && !existing.read_only) {
+                let err = boot_error(&entry.name, Errno::EINVAL);
+                if opts.nofail {
+                    warnings.push(err.to_string());
+                    continue;
+                }
+                unwind_dm_mappers(dm_reg, &unlocked_names).await;
+                return Err(err);
+            }
             continue;
         }
         let open_flags = if opts.readonly {
@@ -3563,10 +3719,7 @@ where
         }
         .await;
         match result {
-            Ok(status) => {
-                unlocked_names.push(entry.name.clone());
-                active_map.insert(entry.name, status);
-            }
+            Ok(_) => unlocked_names.push(entry.name),
             Err(e) if opts.nofail => warnings.push(boot_error(&entry.name, e).to_string()),
             Err(e) => {
                 unwind_dm_mappers(dm_reg, &unlocked_names).await;
@@ -3574,25 +3727,275 @@ where
             }
         }
     }
-    if !active_map.is_empty() {
-        let write_res: Result<(), Error> = async {
-            ensure_dir(vfs, "/run/crypttab", 0o755).await?;
-            write_file(
-                vfs,
-                CRYPTTAB_STATUS_PATH,
-                &serde_json::to_vec_pretty(&active_map).map_err(|_| Errno::EIO)?,
-                0o644,
-            )
-            .await?;
-            Ok(())
-        }
-        .await;
-        if let Err(e) = write_res {
-            unwind_dm_mappers(dm_reg, &unlocked_names).await;
-            return Err(e);
-        }
+    if let Err(e) = publish_mapping_status(vfs, dm_reg).await {
+        unwind_dm_mappers(dm_reg, &unlocked_names).await;
+        return Err(e);
     }
     Ok((warnings, unlocked_names))
+}
+
+/// Unlock Stage 1 `rd.luks.name=<UUID|PARTUUID>=<mapper>` devices from the verified kernel command
+/// line strictly AFTER [`LockedBootPolicy`] has been published to `/run/os/boot-policy.json`.
+///
+/// Resolves each requested identifier across attached virtual block devices & GPT partitions
+/// (`/dev/vdN`, `/dev/vdNpM`) by matching LUKS2 header UUID, GPT `PARTUUID`, or volume UUID,
+/// unlocks via optional ESP `/boot/cryptsetup-keys.d/<mapper>.key` or `prompter`, registers
+/// `/dev/mapper/<mapper>`, and publishes `/run/crypttab/status.json` (`0444`). Unwinds any
+/// partially created mappings on failure.
+pub async fn unlock_stage1_rd_luks_with_prompter<F, Fut>(
+    vfs: &Vfs,
+    vblk: &vfs::vblk::VblkRegistry,
+    dm_reg: &DmCryptRegistry,
+    esp_fs: Option<&dyn Filesystem>,
+    locked_policy: &LockedBootPolicy,
+    mut prompter: F,
+) -> Result<Vec<String>, Error>
+where
+    F: FnMut(CrypttabPromptRequest) -> Fut,
+    Fut: Future<Output = Option<Zeroizing<Vec<u8>>>>,
+{
+    let rd_luks_entries = abi::boot::parse_rd_luks_from_cmdline(&locked_policy.effective_cmdline);
+    if rd_luks_entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Fail closed if `/run/os/boot-policy.json` was not locked BEFORE any LUKS unlock/prompt!
+    match vfs
+        .statat(INIT_PID, StartAnchor::Root, BOOT_POLICY_PATH, false)
+        .await
+    {
+        Ok(st) if st.kind() == S_IFREG => {}
+        _ => {
+            return Err(Error::because(
+                Errno::EPERM,
+                format!("{BOOT_POLICY_PATH} must be locked before rd.luks unlock"),
+            ));
+        }
+    }
+
+    let read_only = locked_policy.volatile_mode;
+    let open_flags = if read_only {
+        abi::O_RDONLY
+    } else {
+        abi::O_RDWR
+    };
+    let mut unlocked_names: Vec<String> = Vec::new();
+    let root_cred = Cred::root();
+
+    for (raw_dev, mapper_name) in rd_luks_entries {
+        let wanted = raw_dev
+            .strip_prefix("UUID=")
+            .or_else(|| raw_dev.strip_prefix("PARTUUID="))
+            .unwrap_or(&raw_dev)
+            .to_ascii_lowercase();
+
+        let matched_dev_path: Option<String> = if raw_dev.starts_with("/dev/") {
+            Some(raw_dev.clone())
+        } else {
+            let mut found = None;
+            for (name, dev) in vblk.list_devices() {
+                if let Ok(probe) = dev.blk_probe(&name).await {
+                    let is_match = probe
+                        .luks_uuid
+                        .as_deref()
+                        .is_some_and(|u| u.eq_ignore_ascii_case(&wanted))
+                        || probe
+                            .partuuid
+                            .as_deref()
+                            .is_some_and(|u| u.eq_ignore_ascii_case(&wanted))
+                        || probe
+                            .uuid
+                            .as_deref()
+                            .is_some_and(|u| u.eq_ignore_ascii_case(&wanted));
+                    if is_match {
+                        found = Some(format!("/dev/{name}"));
+                        break;
+                    }
+                }
+            }
+            found
+        };
+
+        let Some(dev_path) = matched_dev_path else {
+            unwind_dm_mappers(dm_reg, &unlocked_names).await;
+            return Err(Error::because(
+                Errno::ENOENT,
+                format!("rd.luks.name={raw_dev}={mapper_name}: no matching LUKS2 block device"),
+            ));
+        };
+
+        if let Ok(existing) = dm_reg.status(&mapper_name) {
+            if existing.backing_path != dev_path || (read_only && !existing.read_only) {
+                unwind_dm_mappers(dm_reg, &unlocked_names).await;
+                return Err(boot_error(&mapper_name, Errno::EINVAL));
+            }
+            continue;
+        }
+
+        let unlock_res: vfs::Result<CryptMappingStatus> = async {
+            let backing_fd = vfs
+                .openat(INIT_PID, StartAnchor::Root, &dev_path, open_flags, 0)
+                .await?;
+            let backing_file = {
+                let fds = vfs.process_fds(INIT_PID)?;
+                fds.borrow().get(backing_fd)?
+            };
+            let _ = vfs.close(INIT_PID, backing_fd).await;
+            let file_size = match backing_file.metadata().await {
+                Ok(m) => m.size,
+                Err(e) => {
+                    let _ = backing_file.close().await;
+                    return Err(e);
+                }
+            };
+
+            // Optional ESP keyfile `/boot/cryptsetup-keys.d/<mapper>.key` takes precedence before
+            // interactive prompting, bounded to `LUKS2_MAX_KEYFILE_BYTES`.
+            let esp_key = if let Some(esp) = esp_fs {
+                let rel = format!("cryptsetup-keys.d/{mapper_name}.key");
+                let mut cur = esp.root();
+                let mut resolved_handle = None;
+                let parts: Vec<&str> = rel.split('/').collect();
+                for (idx, seg) in parts.iter().enumerate() {
+                    match esp.lookup(&root_cred, &cur, seg).await {
+                        Ok(ent) => {
+                            if idx + 1 == parts.len() {
+                                if ent.metadata.file_type == FileType::File
+                                    && ent.metadata.size <= abi::boot::LUKS2_MAX_KEYFILE_BYTES as u64
+                                {
+                                    resolved_handle = Some((ent.handle, ent.metadata.size as usize));
+                                }
+                            } else if ent.metadata.file_type == FileType::Dir {
+                                cur = ent.handle;
+                            } else {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if let Some((h, sz)) = resolved_handle {
+                    let mut opts = OpenOptions::new();
+                    opts.read(true);
+                    if let Ok(open) = esp.open(&root_cred, &h, &opts).await {
+                        let mut buf = Zeroizing::new(vec![0u8; sz]);
+                        let mut off = 0usize;
+                        let mut ok = true;
+                        while off < sz {
+                            match esp.read_at(&open, &mut buf[off..], off as u64).await {
+                                Ok(0) => break,
+                                Ok(n) => off += n,
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = esp.release(&open).await;
+                        buf.truncate(off);
+                        if ok && !buf.is_empty() {
+                            Some(buf)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let unlocked = if let Some(key_bytes) = esp_key {
+                let open_res = stream_open_luks2(&backing_file, file_size, &key_bytes).await;
+                drop(key_bytes);
+                match open_res {
+                    Ok(u) => u,
+                    Err(e) => {
+                        let _ = backing_file.close().await;
+                        return Err(e);
+                    }
+                }
+            } else {
+                let max_tries = 3u32;
+                let mut last_error: Option<String> = None;
+                let mut unlocked_opt = None;
+                for attempt in 1..=max_tries {
+                    let req = CrypttabPromptRequest {
+                        qualified_entry_id: locked_policy.qualified_id.clone(),
+                        mapper_name: mapper_name.clone(),
+                        device: dev_path.clone(),
+                        attempt,
+                        max_tries,
+                        readonly: read_only,
+                        error: last_error.take(),
+                    };
+                    let Some(passphrase) = prompter(req).await else {
+                        let _ = backing_file.close().await;
+                        return Err(Errno::EACCES);
+                    };
+                    let open_res = stream_open_luks2(&backing_file, file_size, &passphrase).await;
+                    drop(passphrase);
+                    match open_res {
+                        Ok(u) => {
+                            unlocked_opt = Some(u);
+                            break;
+                        }
+                        Err(Errno::EACCES) if attempt < max_tries => {
+                            last_error = Some(format!(
+                                "Incorrect passphrase (attempt {attempt}/{max_tries})."
+                            ));
+                        }
+                        Err(e) => {
+                            let _ = backing_file.close().await;
+                            return Err(e);
+                        }
+                    }
+                }
+                match unlocked_opt {
+                    Some(u) => u,
+                    None => {
+                        let _ = backing_file.close().await;
+                        return Err(Errno::EACCES);
+                    }
+                }
+            };
+
+            match dm_reg
+                .create_mapping_from_unlocked(
+                    &root_cred,
+                    backing_file.clone(),
+                    mapper_name.clone(),
+                    dev_path.clone(),
+                    unlocked,
+                    read_only,
+                )
+                .await
+            {
+                Ok(st) => Ok(st),
+                Err(e) => {
+                    let _ = backing_file.close().await;
+                    Err(e)
+                }
+            }
+        }
+        .await;
+
+        match unlock_res {
+            Ok(_) => unlocked_names.push(mapper_name),
+            Err(e) => {
+                unwind_dm_mappers(dm_reg, &unlocked_names).await;
+                return Err(boot_error(&mapper_name, e));
+            }
+        }
+    }
+
+    if let Err(e) = publish_mapping_status(vfs, dm_reg).await {
+        unwind_dm_mappers(dm_reg, &unlocked_names).await;
+        return Err(e);
+    }
+    Ok(unlocked_names)
 }
 
 #[cfg(test)]
@@ -3665,7 +4068,9 @@ fn is_canonical_default_system_fstab_entry(
     match norm_target {
         "/" => matches!(entry.vfstype.as_str(), "cowfs" | "cloudfs" | "tmpfs"),
         "/boot" => {
-            entry.vfstype == "cowfs" && entry.spec == format!("UUID={ESP_VOLUME_ID}")
+            (entry.vfstype == "cowfs" && entry.spec == format!("UUID={ESP_VOLUME_ID}"))
+                || (matches!(entry.vfstype.as_str(), "vfat" | "cowfs")
+                    && (entry.spec.starts_with("UUID=") || entry.spec.starts_with("PARTUUID=")))
         }
         "/usr" => {
             entry.vfstype == "image" && (opts.mount_flags & abi::mount_flags::MS_RDONLY) != 0
@@ -8360,5 +8765,488 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
             block_on(discover_esp_homed_signer_pins_with_bytes_fs(esp.as_ref())).unwrap_err(),
             Errno::ELOOP
         );
+    }
+
+    #[test]
+    fn browser_stage1_subvol_at_and_gpt_luks2_rd_luks_boot_plan_parity() {
+        use abi::contract::cowfs_ioctl;
+        use abi::volume::{BlkApplyGptPartition, BlkApplyGptReq};
+        use cowfs::gpt::{GPT_TYPE_ESP, GPT_TYPE_LUKS};
+        use cowfs::partition::{
+            MemRawBlockDevice, PartitionableBlockDevice, VolumeDeviceBlockBacking,
+        };
+        use cowfs::vfat::VfatFs;
+        use cowfs::{BlockBacking, DmCryptBlockBacking, format_block_store};
+        use vfs::devfs::{DefaultDeviceBackend, DevTmpFs};
+        use vfs::drivers::dmcrypt::{DmCryptDeviceBackend, DmNodeManager};
+        use vfs::vblk::{VblkDeviceBackend, VblkNodeSync, VblkRegistry, VolumeDevice};
+
+        let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(|| abi::fs::Timespec {
+            sec: 1_735_000_000,
+            nsec: 0,
+        });
+
+        // 1. Construct a GPT raw disk with Partition 1 = FAT32 ESP (`>= 33 MiB`) and
+        //    Partition 2 = LUKS2 encrypted `os-cowfs` root (`@`, `@home`, `@var`).
+        let vblk = Rc::new(VblkRegistry::new());
+        let dm_reg = Arc::new(DmCryptRegistry::new());
+        let dev_fs = Rc::new(DevTmpFs::new(
+            vfs::FsId("devtmpfs:stage1-gpt".into()),
+            7,
+            Box::new(|| (1_735_000_000, 0)),
+            DmCryptDeviceBackend::new(
+                Arc::clone(&dm_reg),
+                VblkDeviceBackend::with_registry(DefaultDeviceBackend, Rc::clone(&vblk)),
+            ),
+        ));
+        dev_fs.register_dm_devices().expect("register dm devices");
+        dm_reg.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn DmNodeManager>);
+        vblk.attach_devfs(Rc::clone(&dev_fs) as Rc<dyn VblkNodeSync>);
+
+        let esp_sectors = 68_000u64; // ~34.8 MiB FAT32 (>= 65,525 clusters)
+        let root_sectors = 49_152u64; // 24 MiB LUKS2 (16 MiB header + 8 MiB CowFS payload)
+        let total_bytes = (2048 + esp_sectors + root_sectors + 2048) * 512;
+        let raw = Rc::new(MemRawBlockDevice::new("browser-gpt-test", total_bytes, false).unwrap());
+        let disk_dev = Rc::new(
+            PartitionableBlockDevice::new(
+                Rc::clone(&raw) as Rc<dyn VolumeDevice>,
+                Rc::clone(&vblk),
+                "vd0",
+                Rc::clone(&clock),
+            )
+            .unwrap(),
+        );
+        vblk.attach_named("vd0", Rc::clone(&disk_dev) as Rc<dyn VolumeDevice>)
+            .unwrap();
+        vblk.register_node(&dev_fs, "vd0", 0o660).unwrap();
+
+        let apply_req = BlkApplyGptReq {
+            expected_generation: 1,
+            disk_guid: None,
+            partitions: vec![
+                BlkApplyGptPartition {
+                    number: 1,
+                    type_guid: GPT_TYPE_ESP.to_uuid_string(),
+                    unique_guid: Some("11223344-5566-7788-99aa-bbccddeeff01".into()),
+                    first_lba: 2048,
+                    last_lba: 2048 + esp_sectors - 1,
+                    attributes: 0,
+                    name: "EFI".into(),
+                },
+                BlkApplyGptPartition {
+                    number: 2,
+                    type_guid: GPT_TYPE_LUKS.to_uuid_string(),
+                    unique_guid: Some("aabbccdd-eeff-0011-2233-445566778899".into()),
+                    first_lba: 2048 + esp_sectors,
+                    last_lba: 2048 + esp_sectors + root_sectors - 1,
+                    attributes: 0,
+                    name: "cryptroot".into(),
+                },
+            ],
+        };
+        block_on(vblk.ioctl_rdev(
+            &Cred::root(),
+            "vblk:vd0",
+            cowfs_ioctl::BLK_APPLY_GPT,
+            &serde_json::to_vec(&apply_req).unwrap(),
+        ))
+        .expect("apply GPT partitions");
+
+        let p1 = vblk.get("vd0p1").expect("vd0p1 registered");
+        let p2 = vblk.get("vd0p2").expect("vd0p2 registered");
+        let root_part_probe = block_on(p2.blk_probe("vd0p2")).expect("probe root part");
+        let root_partuuid = root_part_probe
+            .partuuid
+            .clone()
+            .expect("GPT PARTUUID present");
+
+        // Format Partition 1 as FAT32 ESP (`>= 65,525` clusters) and verify `VfatFs::open` reads it.
+        let esp_backing = Rc::new(VolumeDeviceBlockBacking::new(Rc::clone(&p1)).unwrap());
+        let esp_serial = 0xCAFE_BEEFu32;
+        {
+            let total_sectors = esp_sectors as u32;
+            let reserved = 32u16;
+            let num_fats = 2u8;
+            let mut fat_sectors = 1u32;
+            loop {
+                let data = u64::from(total_sectors)
+                    - u64::from(reserved)
+                    - u64::from(num_fats) * u64::from(fat_sectors);
+                if u64::from(fat_sectors) * 128 >= data + 2 {
+                    break;
+                }
+                fat_sectors += 1;
+            }
+            let total_clusters = total_sectors - u32::from(reserved) - u32::from(num_fats) * fat_sectors;
+            let mut bpb = [0u8; 512];
+            bpb[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+            bpb[3..11].copy_from_slice(b"OSMKFAT ");
+            bpb[11..13].copy_from_slice(&512u16.to_le_bytes());
+            bpb[13] = 1;
+            bpb[14..16].copy_from_slice(&reserved.to_le_bytes());
+            bpb[16] = num_fats;
+            bpb[21] = 0xF8;
+            bpb[32..36].copy_from_slice(&total_sectors.to_le_bytes());
+            bpb[36..40].copy_from_slice(&fat_sectors.to_le_bytes());
+            bpb[44..48].copy_from_slice(&2u32.to_le_bytes());
+            bpb[48..50].copy_from_slice(&1u16.to_le_bytes());
+            bpb[50..52].copy_from_slice(&6u16.to_le_bytes());
+            bpb[66] = 0x29;
+            bpb[67..71].copy_from_slice(&esp_serial.to_le_bytes());
+            bpb[71..82].copy_from_slice(b"OS-ESP     ");
+            bpb[82..90].copy_from_slice(b"FAT32   ");
+            bpb[510] = 0x55;
+            bpb[511] = 0xAA;
+
+            let mut fsi = [0u8; 512];
+            fsi[0..4].copy_from_slice(&0x4161_5252u32.to_le_bytes());
+            fsi[484..488].copy_from_slice(&0x6141_7272u32.to_le_bytes());
+            fsi[488..492].copy_from_slice(&(total_clusters - 1).to_le_bytes());
+            fsi[492..496].copy_from_slice(&3u32.to_le_bytes());
+            fsi[508..512].copy_from_slice(&0xAA55_0000u32.to_le_bytes());
+
+            let mut fat0 = [0u8; 512];
+            fat0[0..4].copy_from_slice(&0x0FFF_FFF8u32.to_le_bytes());
+            fat0[4..8].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+            fat0[8..12].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+
+            block_on(p1.write_raw(&bpb, 0)).unwrap();
+            block_on(p1.write_raw(&fsi, 512)).unwrap();
+            let fat1_off = u64::from(reserved) * 512;
+            let fat2_off = fat1_off + u64::from(fat_sectors) * 512;
+            block_on(p1.write_raw(&fat0, fat1_off)).unwrap();
+            block_on(p1.write_raw(&fat0, fat2_off)).unwrap();
+            block_on(p1.sync_raw()).unwrap();
+        }
+        let vfat_esp = block_on(VfatFs::open(esp_backing, false, Rc::clone(&clock)))
+            .expect("open FAT32 ESP");
+        let esp_uuid_str = format!(
+            "{:04X}-{:04X}",
+            (esp_serial >> 16) & 0xffff,
+            esp_serial & 0xffff
+        );
+
+        // Format Partition 2 as LUKS2 (`pbkdf2`, fast test iterations).
+        let passphrase = b"browser-stage1-passphrase";
+        let root_part_size = root_sectors * 512;
+        let luks_opts = os_luks2::FormatOptions {
+            label: "cryptroot".into(),
+            sector_size: 4096,
+            kdf: os_luks2::kdf::KdfParams::Pbkdf2 {
+                hash: "sha512".into(),
+                iterations: 1000,
+            },
+            ..os_luks2::FormatOptions::default()
+        };
+        let luks_dev_backing = VolumeDeviceBlockBacking::new(Rc::clone(&p2)).unwrap();
+        let mut luks_buf = vec![0u8; root_part_size as usize];
+        let mut cursor = std::io::Cursor::new(&mut luks_buf[..]);
+        let luks_info =
+            os_luks2::format_to_writer(&mut cursor, passphrase, &luks_opts).expect("luks2");
+        block_on(luks_dev_backing.write_at(0, &luks_buf)).expect("write LUKS2 image to vd0p2");
+
+        // Mount `Vfs` with `/dev` (`devtmpfs` + `vblk` + `dm_reg`) and `/run`.
+        let root_mem = Rc::new(MemFs::new(
+            vfs::FsId("tmpfs:stage1".into()),
+            1,
+            0,
+            0,
+            0o755,
+            Box::new(|| (1_735_000_000, 0)),
+        ));
+        let factory_clock: Rc<dyn Fn() -> (u64, u32)> = Rc::new(|| (1_735_000_000, 0));
+        let factory = Rc::new(DefaultFilesystemFactory::new(factory_clock));
+        let vfs = block_on(Vfs::boot(
+            "test-browser-gpt-luks2",
+            Rc::new(MountBacking::new(
+                root_mem as Rc<dyn Filesystem>,
+                FsType::TmpFs,
+            )),
+            "tmpfs",
+            factory,
+        ))
+        .expect("boot test vfs");
+        let sys_ns = vfs.system_namespace();
+        let rcred = Cred::root();
+        block_on(vfs.mkdirat(INIT_PID, StartAnchor::Root, "/dev", 0o755)).unwrap();
+        block_on(vfs.mkdirat(INIT_PID, StartAnchor::Root, "/run", 0o755)).unwrap();
+        block_on(vfs.mount_on_namespace(
+            &sys_ns,
+            &rcred,
+            Rc::new(MountBacking::new(
+                Rc::clone(&dev_fs) as Rc<dyn Filesystem>,
+                FsType::DevTmpFs,
+            )),
+            None,
+            "devtmpfs",
+            "/dev",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+
+        // 2. Build BLS entry, VerifiedBootPlan, and LockedBootPolicy with `rootflags=subvol=@` +
+        //    `rd.luks.name=<LUKS_UUID>=cryptroot` (and verify PARTUUID matching too!).
+        let root_vol_uuid = "11111111-2222-3333-4444-555555555555".to_string();
+        let luks_uuid = luks_info.info.uuid.clone();
+        let cmdline = format!(
+            "BOOT_IMAGE=/vmlinuz-os-wasm root=cowfs:UUID={root_vol_uuid} ro rootflags=subvol=@ rd.luks.name={luks_uuid}=cryptroot os.usr=current init=/usr/bin/init"
+        );
+        let bls_text = format!(
+            "title OS\nversion 3.0.0-os\nlinux /vmlinuz-os-wasm\noptions root=cowfs:UUID={root_vol_uuid} ro rootflags=subvol=@ rd.luks.name={luks_uuid}=cryptroot os.usr=current init=/usr/bin/init\n"
+        );
+        assert!(!root_partuuid.is_empty());
+        let entry = abi::boot::parse_bls_entry_with_source(
+            abi::boot::BlsEntrySource::Local,
+            "os-local.conf",
+            &bls_text,
+        )
+        .unwrap();
+        let kernel_desc = abi::boot::default_kernel_descriptor("3.0.0-os");
+        let fstab_text = format!(
+            "UUID={root_vol_uuid} / cowfs ro,relatime,subvol=@ 0 1\n\
+             UUID={esp_uuid_str} /boot vfat rw,relatime 0 2\n\
+             UUID={root_vol_uuid} /home cowfs rw,relatime,nosuid,nodev,subvol=@home 0 0\n\
+             UUID={root_vol_uuid} /var cowfs rw,relatime,nosuid,nodev,subvol=@var 0 0\n\
+             os-base /usr image ro,os.usr=current 0 0\n\
+             tmpfs /tmp tmpfs rw,nosuid,nodev,mode=1777 0 0\n"
+        );
+        let crypttab_text = format!("cryptroot UUID={} none luks\n", luks_info.info.uuid);
+
+        let parsed_root = abi::boot::parse_root_target_from_cmdline(&cmdline).unwrap();
+        assert_eq!(
+            parsed_root,
+            abi::boot::RootTarget::CowfsLocal {
+                volume_uuid: Some(root_vol_uuid.clone()),
+                subvol: "@".to_string(),
+                read_only: true,
+            }
+        );
+        let boot_plan = abi::boot::VerifiedBootPlan {
+            version: abi::boot::VERIFIED_BOOT_PLAN_VERSION,
+            deployment_id: "browser-parity-1".into(),
+            bls_entry_id: "os-local.conf".into(),
+            qualified_id: "local:os-local.conf".into(),
+            root_target: parsed_root,
+            root_volume_uuid: Some(root_vol_uuid.clone()),
+            subvol: "@".into(),
+            expected_root_digest: None,
+            esp_uuid: Some(esp_uuid_str),
+            release_manifest_sha384: None,
+            base_usr_sha384: None,
+            kernel_path: "/vmlinuz-os-wasm".into(),
+            kernel_desc_sha384: image::digest(&serde_json::to_vec(&kernel_desc).unwrap()),
+            wasm_sha384: kernel_desc.sha384.clone(),
+            initramfs_sha384: kernel_desc.initramfs_sha384.clone(),
+            effective_cmdline: cmdline.clone(),
+            cryptroot_name: Some("cryptroot".into()),
+            cryptroot_luks_uuid: Some(luks_info.info.uuid.clone()),
+            staged_ddis: Vec::new(),
+            init_path: "/usr/bin/init".into(),
+        };
+        boot_plan
+            .verify_with_descriptors(&entry, &kernel_desc, &fstab_text, Some(&crypttab_text))
+            .expect("VerifiedBootPlan must validate GPT/LUKS2 + subvol=@ + FAT32 ESP");
+
+        let locked =
+            build_locked_boot_policy(&entry, &kernel_desc, Vec::new(), &cmdline).unwrap();
+
+        // 3. Fail-closed BEFORE `/run/os/boot-policy.json` is locked!
+        let pre_lock_err = block_on(unlock_stage1_rd_luks_with_prompter(
+            &vfs,
+            &vblk,
+            &dm_reg,
+            Some(&vfat_esp),
+            &locked,
+            |_| async { Some(Zeroizing::new(passphrase.to_vec())) },
+        ))
+        .unwrap_err();
+        assert_eq!(pre_lock_err.errno, Errno::EPERM);
+
+        // Lock policy, then verify wrong passphrase fails closed (`EACCES`).
+        block_on(publish_locked_boot_policy_file(&vfs, &locked)).unwrap();
+        let bad_pw_err = block_on(unlock_stage1_rd_luks_with_prompter(
+            &vfs,
+            &vblk,
+            &dm_reg,
+            Some(&vfat_esp),
+            &locked,
+            |_| async { Some(Zeroizing::new(b"wrong-passphrase".to_vec())) },
+        ))
+        .unwrap_err();
+        assert_eq!(bad_pw_err.errno, Errno::EACCES);
+        assert!(dm_reg.status("cryptroot").is_err());
+
+        // 4. Correct passphrase unlocks GPT `PARTUUID` -> `/dev/mapper/cryptroot` and writes
+        //    `/run/crypttab/status.json`.
+        let unlocked = block_on(unlock_stage1_rd_luks_with_prompter(
+            &vfs,
+            &vblk,
+            &dm_reg,
+            Some(&vfat_esp),
+            &locked,
+            |_| async { Some(Zeroizing::new(passphrase.to_vec())) },
+        ))
+        .expect("unlock rd.luks.name=<PARTUUID>=cryptroot");
+        assert_eq!(unlocked, vec!["cryptroot"]);
+        assert!(dm_reg.status("cryptroot").is_ok());
+
+        // Subsequent `/etc/crypttab` pass MUST skip already-unlocked `cryptroot` without failing.
+        block_on(ensure_dir(&vfs, "/etc", 0o755)).unwrap();
+        block_on(write_file(&vfs, CRYPTTAB_PATH, crypttab_text.as_bytes(), 0o600)).unwrap();
+        let (ct_warns, ct_new) = block_on(unlock_crypttab_at_prefix_with_prompter(
+            &vfs,
+            &dm_reg,
+            "",
+            &locked.qualified_id,
+            |_| async { panic!("already-unlocked cryptroot must not re-prompt") },
+        ))
+        .expect("crypttab must skip already-unlocked rd.luks mapper");
+        assert!(ct_warns.is_empty());
+        assert!(ct_new.is_empty());
+
+        // A subsequent table can omit the root entirely and add an independent volume.
+        let extra = make_luks2_with_payload(
+            b"data-key",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "data",
+            b"extra",
+        );
+        block_on(write_file(&vfs, "/run/data.img", &extra, 0o600)).unwrap();
+        block_on(write_file(&vfs, "/run/data.key", b"data-key", 0o400)).unwrap();
+        block_on(write_file(
+            &vfs,
+            CRYPTTAB_PATH,
+            b"data /run/data.img /run/data.key luks\n",
+            0o600,
+        ))
+        .unwrap();
+        let (warnings, ct_new) = block_on(unlock_crypttab_at_prefix_with_prompter(
+            &vfs,
+            &dm_reg,
+            "",
+            &locked.qualified_id,
+            |_| async { panic!("keyfile must not prompt") },
+        ))
+        .unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(ct_new, ["data"]);
+        let status: BTreeMap<String, CryptMappingStatus> = serde_json::from_slice(
+            &block_on(read_file_capped(
+                &vfs,
+                CRYPTTAB_STATUS_PATH,
+                MAX_BOOT_FILE_BYTES,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status.len(), 2);
+        assert_eq!(status["cryptroot"].uuid, luks_uuid);
+        assert_eq!(status["data"].label, "data");
+
+        // 5. Format & open `os-cowfs` inside unlocked `/dev/mapper/cryptroot` with `@`, `@home`,
+        //    `@var` subvolumes and verify `rootflags=subvol=@` opens cleanly!
+        let (dm_dev, _dm_guard) = dm_reg.acquire_mount("cryptroot", true).unwrap();
+        let block_backing = Rc::new(DmCryptBlockBacking(dm_dev));
+        let store = block_on(format_block_store(
+            block_backing,
+            cowtree::VolumeId(root_vol_uuid.clone()),
+        ))
+        .expect("format os-cowfs on unlocked cryptroot");
+        let store = Rc::new(store);
+        block_on(cowfs::CowFs::format_volume_with_role(
+            store.as_ref(),
+            store.as_ref(),
+            cowtree::VolumeId(root_vol_uuid.clone()),
+            0,
+            0,
+            0o755,
+            (clock)(),
+            Some("root"),
+            Some("root"),
+        ))
+        .expect("format CowFS root volume on unlocked cryptroot");
+        let cf_init = Rc::new(
+            block_on(cowfs::CowFs::open(
+                Rc::clone(&store),
+                Rc::clone(&store),
+                cowtree::VolumeId(root_vol_uuid.clone()),
+                cowfs::CowFsOpenMode::ReadWrite(cowtree::WriterMode::Exclusive),
+                cowfs::CowFsConfig::local_browser(Rc::clone(&clock)),
+            ))
+            .expect("open fresh CowFS on unlocked cryptroot"),
+        );
+        if !cf_init.has_subvol("@") {
+            block_on(cf_init.create_subvol("@", 0o755)).unwrap();
+        }
+        block_on(crate::cowfs_bridge::ensure_amutable_subvols(&cf_init)).unwrap();
+        // A different persisted default makes ignoring the signed subvol=@ selector observable.
+        block_on(cf_init.set_default_subvol(Some("@home"), None)).unwrap();
+        block_on(crate::cowfs_bridge::stamp_amutable_root_layout(&cf_init)).unwrap();
+        block_on(cf_init.close_clean()).unwrap();
+        drop(cf_init);
+        drop(store);
+        drop(_dm_guard);
+
+        // Reacquire through the exact opener shared by both browser boot flows.
+        let mut wrong = locked.clone();
+        if let abi::boot::RootTarget::CowfsLocal { volume_uuid, .. } = &mut wrong.root_target {
+            *volume_uuid = Some("other-volume".into());
+        }
+        assert!(matches!(
+            block_on(open_stage1_dm_root(&dm_reg, &wrong, None, None, Rc::clone(&clock))),
+            Err(e) if e.errno == Errno::ENODEV
+        ));
+        assert!(matches!(
+            block_on(open_stage1_dm_root(&dm_reg, &locked, None, Some(cowtree::CasDigest::ZERO), Rc::clone(&clock))),
+            Err(e) if e.errno == Errno::EACCES
+        ));
+        let (root, report) = block_on(open_stage1_dm_root(
+            &dm_reg,
+            &locked,
+            None,
+            None,
+            Rc::clone(&clock),
+        ))
+        .expect("verified mapper-backed root");
+        assert!(report.unwrap().ok);
+        assert_eq!(root.name, "cryptroot");
+        let cf = &root.fs;
+        assert_eq!(cf.volume_id().0, root_vol_uuid);
+        assert_eq!(cf.default_subvol().0, "@home");
+        assert_eq!(cf.subvol(), boot_plan.subvol);
+        assert_eq!(
+            block_on(dm_reg.remove_mapping(&Cred::root(), "cryptroot")),
+            Err(Errno::EBUSY)
+        );
+        assert!(cf.has_subvol("@"));
+        assert!(cf.has_subvol("@home"));
+        assert!(cf.has_subvol("@var"));
+        assert!(cf.open_subvol_view("@home").is_ok());
+        assert!(cf.open_subvol_view("@var").is_ok());
+        // 6. Verify all `/etc/fstab` entries (including FAT32 `/boot` + `@home`/`@var`) pass policy.
+        let mut owned = unlocked;
+        owned.extend(ct_new);
+        let active_mappers = owned.iter().cloned().collect::<BTreeSet<_>>();
+        assert_eq!(active_mappers, status.into_keys().collect::<BTreeSet<_>>());
+        let already_mounted =
+            BTreeSet::from(["/".to_string(), "/boot".to_string(), "/usr".to_string()]);
+        for fentry in abi::boot::parse_fstab(&fstab_text) {
+            let fopts = fentry.parsed_options();
+            validate_fstab_entry_against_policy(
+                &fentry,
+                &fopts,
+                Some(&locked),
+                &active_mappers,
+                &already_mounted,
+            )
+            .unwrap_or_else(|e| panic!("fstab entry '{}' should be valid: {e:?}", fentry.file));
+        }
+
+        block_on(cf.close_clean()).unwrap();
+        drop(root);
+        block_on(unwind_dm_mappers(&dm_reg, &owned));
+        assert!(dm_reg.list_devices().is_empty());
     }
 }

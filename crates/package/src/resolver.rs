@@ -2,7 +2,7 @@
 //! resolver for immutable DDI packages.
 
 use crate::error::{PackageError, Result};
-use crate::index::{DepSpec, PackageDescriptor, PackageTargetRole, RepoIndex};
+use crate::index::{AppEntrypoint, DepSpec, PackageDescriptor, PackageTargetRole, RepoIndex};
 use abi::boot::compare_vpick_version;
 use os_image::{CatalogScope, DdiKind};
 use serde::{Deserialize, Serialize};
@@ -77,6 +77,10 @@ pub struct InstalledPackageRecord {
     pub conflicts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entrypoints: Vec<AppEntrypoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_grants: Vec<String>,
 }
 
 impl InstalledPackageRecord {
@@ -749,6 +753,8 @@ mod tests {
             provides: p.provides.clone(),
             conflicts: p.conflicts.clone(),
             files: vec![],
+            entrypoints: p.entrypoints.clone(),
+            declared_grants: p.declared_grants.clone(),
         }
     }
 

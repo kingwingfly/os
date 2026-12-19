@@ -99,6 +99,7 @@ pub(crate) trait CryptBackend {
     ) -> io::Result<CryptMappingStatus>;
     fn dm_remove(&mut self, name: &str) -> io::Result<()>;
     fn dm_status(&self, name: &str) -> io::Result<Option<CryptMappingStatus>>;
+    fn publish_active_mappings(&mut self) -> io::Result<()>;
     fn tpm_unseal(&mut self, req: &TpmUnsealReq) -> io::Result<Zeroizing<Vec<u8>>> {
         let mut tpm = os_utilities::tpm_ctl_client::OsTpmCtlBackend::new();
         os_utilities::tpm_ctl_client::unseal_secret_bytes(&mut tpm, req)
@@ -259,6 +260,36 @@ impl CryptBackend for OsCryptBackend {
         });
         drop(ctl_fd);
         res.map(|_| ())
+    }
+
+    fn publish_active_mappings(&mut self) -> io::Result<()> {
+        // Query the registry after activation so even rd.luks mappings absent from
+        // crypttab are included, and stale entries in an old projection are discarded.
+        let fd = AbiFdGuard(open_fd(DEV_MAPPER_CONTROL, abi::O_RDONLY, 0)?);
+        let list: dm_ioctl::DmListResponse = serde_json::from_value(call_one(abi::Call::Ioctl {
+            fd: fd.0.into(),
+            request: dm_ioctl::DM_LIST_DEVICES,
+            arg: serde_json::Value::Null,
+        })?)?;
+        let active: std::collections::BTreeMap<_, _> = list
+            .devices
+            .into_iter()
+            .map(|st| (st.name.clone(), st))
+            .collect();
+        let path = Path::new(CRYPTTAB_STATUS_PATH);
+        fs::create_dir_all(path.parent().unwrap())?;
+        let tmp = path.with_extension("json.new");
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let result = (|| {
+            serde_json::to_writer_pretty(&mut file, &active)?;
+            drop(file);
+            os_posix::chmod(&tmp, 0o444)?;
+            fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
     }
 
     fn dm_status(&self, name: &str) -> io::Result<Option<CryptMappingStatus>> {
@@ -1611,21 +1642,50 @@ pub(crate) fn run_with_backend(
             let mut out = String::new();
             let mut errs = Vec::new();
             let mut unlocked_names: Vec<String> = Vec::new();
-            let mut active_map: std::collections::BTreeMap<String, CryptMappingStatus> =
-                std::collections::BTreeMap::new();
             let mut failed_mandatory = false;
             for entry in entries {
                 let opts = entry.parsed_options();
                 if opts.noauto {
                     continue;
                 }
-                // `/dev/*` backing devices live in live Stage 1 `/dev` (never under `--prefix`).
-                let dev_path = if entry.device.starts_with("/dev/") {
-                    entry.device.clone()
-                } else {
-                    join_pref(&entry.device)
-                };
                 let readonly = opts.readonly || parsed.readonly;
+                // Only filesystem paths are relative to the sysroot. Device selectors
+                // and /dev nodes refer to the live Stage 1 device namespace.
+                let spec = if entry.device.starts_with('/') && !entry.device.starts_with("/dev/") {
+                    join_pref(&entry.device)
+                } else {
+                    entry.device.clone()
+                };
+                let check = backend
+                    .dm_status(&entry.name)
+                    .map_err(|e| e.to_string())
+                    .and_then(|active| {
+                        if let Some(st) = active {
+                            let matches = if let Some(uuid) = spec.strip_prefix("UUID=") {
+                                st.uuid.eq_ignore_ascii_case(uuid)
+                            } else if let Some(label) = spec.strip_prefix("LABEL=") {
+                                st.label == label
+                            } else {
+                                st.backing_path == resolve_device_spec(&spec)?
+                            };
+                            if !matches || (readonly && !st.read_only) {
+                                return Err("active mapping conflicts with crypttab".into());
+                            }
+                            Ok(None)
+                        } else {
+                            resolve_device_spec(&spec).map(Some)
+                        }
+                    });
+                let dev_path = match check {
+                    Ok(Some(path)) => path,
+                    Ok(None) => continue,
+                    Err(_) if opts.nofail => continue,
+                    Err(e) => {
+                        errs.push(format!("cryptsetup: {}: {e}", entry.name));
+                        failed_mandatory = true;
+                        break;
+                    }
+                };
                 let unlock_res = if let Some(ref kf) = entry.key_file
                     && kf != "pqc"
                     && kf != "tpm2"
@@ -1750,7 +1810,6 @@ pub(crate) fn run_with_backend(
                     Ok(st) => {
                         out.push_str(&format!("Unlocked {}\n", st.device_path));
                         unlocked_names.push(entry.name.clone());
-                        active_map.insert(entry.name, st);
                     }
                     Err((e, _)) => {
                         if !opts.nofail {
@@ -1761,22 +1820,16 @@ pub(crate) fn run_with_backend(
                     }
                 }
             }
+            if !failed_mandatory && let Err(e) = backend.publish_active_mappings() {
+                errs.push(format!("cryptsetup: publish active mappings: {e}"));
+                failed_mandatory = true;
+            }
             if failed_mandatory {
                 // Roll back any mappings unlocked during this attempt in reverse order (`BOOT-R3-P1-03`).
                 for name in unlocked_names.iter().rev() {
                     let _ = backend.dm_remove(name);
                 }
                 return (String::new(), errs, 1);
-            }
-            if !active_map.is_empty()
-                && let Ok(bytes) = serde_json::to_vec_pretty(&active_map)
-            {
-                let status_path = Path::new(CRYPTTAB_STATUS_PATH);
-                if let Some(parent) = status_path.parent()
-                    && fs::create_dir_all(parent).is_ok()
-                {
-                    let _ = fs::write(status_path, &bytes);
-                }
             }
             (out, errs, 0)
         }
@@ -1817,6 +1870,7 @@ mod tests {
         next_minor: u32,
         busy: std::collections::BTreeSet<String>,
         active: BTreeMap<String, CryptMappingStatus>,
+        published: BTreeMap<String, CryptMappingStatus>,
         prompts: std::collections::VecDeque<Result<Zeroizing<String>, String>>,
         seen_prompts: Vec<String>,
         tpm2_available: bool,
@@ -1832,6 +1886,7 @@ mod tests {
                 next_minor: 0,
                 busy: Default::default(),
                 active: BTreeMap::new(),
+                published: BTreeMap::new(),
                 prompts: Default::default(),
                 seen_prompts: Vec::new(),
                 tpm2_available: false,
@@ -1848,6 +1903,11 @@ mod tests {
     }
 
     impl CryptBackend for MockCryptBackend {
+        fn publish_active_mappings(&mut self) -> io::Result<()> {
+            self.published = self.active.clone();
+            Ok(())
+        }
+
         fn uid(&self) -> io::Result<u32> {
             Ok(self.uid)
         }
@@ -2063,6 +2123,29 @@ mod tests {
         assert_eq!(code, 0, "errs={errs:?}");
         assert!(ua_out.contains("/dev/mapper/vault"));
         assert!(backend.active.contains_key("vault"));
+
+        // An rd.luks-style mapping needs neither a second key nor an interactive prompt.
+        let prior_prompts = backend.seen_prompts.len();
+        let uuid = &backend.active["vault"].uuid;
+        fs::write(
+            &crypttab,
+            format!("vault UUID={uuid} none luks\nextra {dev_str} {key_str} luks\n"),
+        )
+        .unwrap();
+        let (_, errs, code) =
+            run_with_backend(&s(&["unlock-all", "--crypttab", &ct_str]), &mut backend);
+        assert_eq!(code, 0, "errs={errs:?}");
+        assert_eq!(backend.published.len(), 2);
+        assert!(backend.published.contains_key("vault"));
+        assert!(backend.published.contains_key("extra"));
+        assert_eq!(backend.seen_prompts.len(), prior_prompts);
+
+        fs::write(&crypttab, "vault UUID=wrong none luks\n").unwrap();
+        let (_, errs, code) =
+            run_with_backend(&s(&["unlock-all", "--crypttab", &ct_str]), &mut backend);
+        assert_eq!(code, 1);
+        assert!(errs.iter().any(|e| e.contains("conflicts with crypttab")));
+        assert_eq!(backend.active.len(), 2);
 
         let _ = fs::remove_dir_all(&base);
     }

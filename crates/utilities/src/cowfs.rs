@@ -2183,13 +2183,16 @@ pub(super) mod tests {
                 Call::Getcreds => json!(abi::Creds::default()),
                 Call::Getdents { path, .. } if path == "/dev" => {
                     let stat = abi::Stat { mode: abi::S_IFCHR, rdev: Some("vblk:test".into()), ..Default::default() };
-                    json!([{"name":"vd7", "stat":stat}, {"name":"vd8", "stat":stat}])
+                    json!([
+                        {"name":"vd7", "stat":stat}, {"name":"vd8", "stat":stat},
+                        {"name":"vd8p128", "stat":stat}
+                    ])
                 }
-                Call::Lstat { path } if matches!(path.as_str(), "/dev/vd7" | "/dev/vd8") =>
+                Call::Lstat { path } if matches!(path.as_str(), "/dev/vd7" | "/dev/vd8" | "/dev/vd8p128") =>
                     json!(abi::Stat { mode: abi::S_IFCHR, rdev: Some("vblk:test".into()), ..Default::default() }),
                 Call::Lstat { .. } => return Some(Err(io::ErrorKind::NotFound.into())),
                 Call::Ioctl { fd, request: cowfs_ioctl::COWFS_IOC_INFO, .. } => json!({
-                    "volume": if fd.number() == 7 { "data" } else { "other" },
+                    "volume": match fd.number() { 7 => "data", 9 => "last-partition", _ => "other" },
                     "format_version":abi::contract::COWFS_FORMAT_VERSION, "root":"aa", "epoch":1,
                     "incarnation":1, "fence":1, "writer_model":"local", "durability":"tree-commit", "read_only":false
                 }),
@@ -2198,6 +2201,7 @@ pub(super) mod tests {
                         format_version:abi::contract::COWFS_FORMAT_VERSION, ..Default::default() }),
                 Call::Open { path, .. } if path == "/dev/vd7" => json!({"fd":7}),
                 Call::Open { path, .. } if path == "/dev/vd8" => json!({"fd":8}),
+                Call::Open { path, .. } if path == "/dev/vd8p128" => json!({"fd":9}),
                 Call::Close { .. } => json!(null),
                 Call::Ioctl { fd, request: cowfs_ioctl::BLK_INFO, .. } => json!({
                     "device":"test", "volume":"data", "size":4096, "sector":512,

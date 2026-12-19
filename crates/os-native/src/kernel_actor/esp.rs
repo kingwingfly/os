@@ -35,8 +35,8 @@ pub(super) async fn native_cowfs_ensure_dir(
     Ok(dir)
 }
 
-pub(super) async fn native_cowfs_read_file(
-    fs: &CowFs<NativeSqliteHeadStore, NativePackStore>,
+pub(super) async fn native_fs_read_file(
+    fs: &dyn Filesystem,
     rel_parts: &[&str],
 ) -> vfs::Result<Vec<u8>> {
     let cred = Cred::root();
@@ -72,6 +72,14 @@ pub(super) async fn native_cowfs_read_file(
     }
     let _ = fs.release(&open).await;
     Ok(out)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) async fn native_cowfs_read_file(
+    fs: &CowFs<NativeSqliteHeadStore, NativePackStore>,
+    rel_parts: &[&str],
+) -> vfs::Result<Vec<u8>> {
+    native_fs_read_file(fs, rel_parts).await
 }
 
 pub(super) async fn native_cowfs_write_file(
@@ -116,8 +124,8 @@ pub(super) async fn native_cowfs_write_file(
     final_res
 }
 
-pub(super) async fn native_cowfs_unlink_file(
-    fs: &CowFs<NativeSqliteHeadStore, NativePackStore>,
+pub(super) async fn native_fs_unlink_file(
+    fs: &dyn Filesystem,
     parent_parts: &[&str],
     name: &str,
 ) -> vfs::Result<()> {
@@ -128,6 +136,15 @@ pub(super) async fn native_cowfs_unlink_file(
         dir = e.handle;
     }
     fs.unlink(&cred, &dir, name).await
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) async fn native_cowfs_unlink_file(
+    fs: &CowFs<NativeSqliteHeadStore, NativePackStore>,
+    parent_parts: &[&str],
+    name: &str,
+) -> vfs::Result<()> {
+    native_fs_unlink_file(fs, parent_parts, name).await
 }
 
 #[derive(Clone, Copy)]
@@ -618,7 +635,7 @@ pub(super) fn classify_sidecar_kind(name: &str) -> &'static str {
 }
 
 pub(super) async fn discover_native_esp_entry_sidecars_with_bytes(
-    esp: &NativeCowFs,
+    esp: &dyn Filesystem,
     entry_id: &str,
 ) -> Result<Vec<(abi::boot::ExtraSidecarEntry, Vec<u8>)>, String> {
     const MAX_SIDECARS: usize = 64;
@@ -743,7 +760,7 @@ pub(super) async fn discover_native_esp_entry_sidecars_with_bytes(
 }
 
 pub(super) async fn discover_native_esp_homed_keys_with_bytes(
-    esp: &NativeCowFs,
+    esp: &dyn Filesystem,
 ) -> Result<Vec<(abi::boot::ExtraSidecarEntry, Vec<u8>)>, String> {
     let max_keys = abi::boot::MAX_HOMED_SIGNER_PINS;
     let max_bytes = crate::homed_seam::MAX_SIGNER_JSON_BYTES;
@@ -844,8 +861,9 @@ pub(super) async fn discover_native_esp_homed_keys_with_bytes(
 }
 
 pub(super) struct NativeResolvedStage1Esp {
-    pub(super) esp: NativeCowFs,
+    pub(super) esp: NativeEspVolume,
     pub(super) esp_ro: bool,
+    pub(super) esp_source: String,
     pub(super) active: abi::boot::ActiveBootEntry,
     pub(super) cmdline: String,
     pub(super) locked_policy: abi::boot::LockedBootPolicy,
@@ -857,7 +875,7 @@ pub(super) struct NativeResolvedStage1Esp {
 }
 
 pub(super) async fn verify_native_esp_entry_kernel_and_initrds(
-    esp: &NativeCowFs,
+    esp: &dyn Filesystem,
     entry: &abi::boot::BlsEntry,
     trust: Option<&os_image::Trust>,
     release_binding: Option<NativeEspReleaseBinding<'_>>,
@@ -872,7 +890,7 @@ pub(super) async fn verify_native_esp_entry_kernel_and_initrds(
     if kparts.iter().any(|s| matches!(*s, "" | "." | "..")) {
         return Err(format!("invalid kernel path {kpath:?}"));
     }
-    let kernel_raw = native_cowfs_read_file(esp, &kparts)
+    let kernel_raw = native_fs_read_file(esp, &kparts)
         .await
         .map_err(|e| format!("read kernel {kpath}: {e:?}"))?;
     let kernel = if let Some(trust) = trust {
@@ -881,7 +899,7 @@ pub(super) async fn verify_native_esp_entry_kernel_and_initrds(
             last.push_str(".sig");
         }
         let sig_refs: Vec<&str> = sig_parts.iter().map(String::as_str).collect();
-        let sig_raw = native_cowfs_read_file(esp, &sig_refs)
+        let sig_raw = native_fs_read_file(esp, &sig_refs)
             .await
             .map_err(|e| format!("read kernel signature {kpath}.sig: {e:?}"))?;
         verify_native_esp_kernel(&kernel_raw, &sig_raw, trust)
@@ -946,7 +964,7 @@ pub(super) async fn verify_native_esp_entry_kernel_and_initrds(
         if iparts.is_empty() || iparts.iter().any(|s| matches!(*s, "" | "." | "..")) {
             return Err(format!("invalid initramfs path {ipath:?}"));
         }
-        let initrd_raw = native_cowfs_read_file(esp, &iparts)
+        let initrd_raw = native_fs_read_file(esp, &iparts)
             .await
             .map_err(|e| format!("read initramfs descriptor {ipath}: {e:?}"))?;
         let initrd = if let Some(trust) = trust {
@@ -955,7 +973,7 @@ pub(super) async fn verify_native_esp_entry_kernel_and_initrds(
                 last.push_str(".sig");
             }
             let isig_refs: Vec<&str> = isig_parts.iter().map(String::as_str).collect();
-            let isig_raw = native_cowfs_read_file(esp, &isig_refs)
+            let isig_raw = native_fs_read_file(esp, &isig_refs)
                 .await
                 .map_err(|e| format!("read initramfs signature {ipath}.sig: {e:?}"))?;
             verify_native_esp_initramfs(&initrd_raw, &isig_raw, trust)
@@ -1025,7 +1043,15 @@ pub(super) async fn resolve_native_stage1_esp(
         release_binding,
     )
     .await?;
-    Ok((res.esp, res.esp_ro, res.active, res.cmdline))
+    Ok((
+        res.esp
+            .as_sqlite_cowfs()
+            .cloned()
+            .ok_or_else(|| "expected SQLite CowFs ESP".to_string())?,
+        res.esp_ro,
+        res.active,
+        res.cmdline,
+    ))
 }
 
 #[cfg(test)]
@@ -1160,6 +1186,64 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
     .await
     .map_err(|e| format!("open independent ESP {}: {e:?}", abi::boot::ESP_VOLUME_ID))?;
 
+    let esp_source = format!("cowfs:{}", abi::boot::ESP_VOLUME_ID);
+    let mut resolved = resolve_native_stage1_esp_on_volume(
+        NativeEspVolume::SqliteCowfs(esp),
+        esp_ro,
+        esp_source,
+        &version,
+        boot_profile,
+        Rc::clone(&clock),
+        trust,
+        effective_security,
+        release_binding,
+        state_dir,
+    )
+    .await?;
+
+    // Under `systemd.volatile=yes` (whether from `boot_profile.volatile` or BLS cmdline),
+    // reopen the SQLite ESP strictly `ReadOnly` so `/boot` cannot accept persistent writes (`H4`).
+    if resolved.locked_policy.volatile_mode && !resolved.esp_ro {
+        let _ = resolved.esp.close_clean().await;
+        let ro_cfg = CowFsConfig::local_native(Rc::clone(&clock));
+        let ro_esp = Rc::new(
+            CowFs::open(
+                head_store,
+                pack_store,
+                VolumeId(abi::boot::ESP_VOLUME_ID.to_string()),
+                CowFsOpenMode::ReadOnly,
+                ro_cfg,
+            )
+            .await
+            .map_err(|e| format!("reopen volatile ESP RO: {e:?}"))?,
+        );
+        resolved.esp = NativeEspVolume::SqliteCowfs(ro_esp);
+        resolved.esp_ro = true;
+    }
+    Ok(resolved)
+}
+
+/// Resolve and verify Stage 0/1 BLS entries, dual-PQC kernel & initramfs descriptors, sidecars,
+/// homed signer keys, publisher pins, try-counting, and `LockedBootPolicy` directly from any
+/// opened [`NativeEspVolume`] (SQLite `os-cowfs` ESP, raw GPT `os-cowfs` ESP, or pure-Rust FAT32
+/// `vfat` ESP created by `mkfs.fat`).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn resolve_native_stage1_esp_on_volume(
+    esp_vol: NativeEspVolume,
+    esp_ro: bool,
+    esp_source: String,
+    version: &str,
+    boot_profile: &NativeBootProfile,
+    clock: Rc<dyn Fn() -> Timespec>,
+    trust: Option<&os_image::Trust>,
+    mut effective_security: abi::boot_ctl::SecurityStateRecord,
+    release_binding: Option<NativeEspReleaseBinding<'_>>,
+    state_dir: Option<&Path>,
+) -> Result<NativeResolvedStage1Esp, String> {
+    let now_sec = (clock)().sec;
+    let esp_fs = esp_vol.as_fs();
+    let version = version.to_string();
+
     struct ResolvedEspPayload {
         active: abi::boot::ActiveBootEntry,
         cmdline: String,
@@ -1173,7 +1257,7 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
 
     let resolved: Result<ResolvedEspPayload, String> = async {
         // Reconcile out-of-`/var` monotonic security floor with any ESP mirror.
-        if let Some(esp_sec) = crate::boot_ctl::read_esp_security_state(&esp).await {
+        if let Some(esp_sec) = crate::boot_ctl::read_esp_security_state(esp_fs.as_ref()).await {
             effective_security.merge_monotonic(&esp_sec);
         }
         let effective_trust =
@@ -1185,18 +1269,18 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
             Some(dir) => crate::boot_ctl::load_host_boot_state(dir)?,
             None => abi::boot_ctl::BootStateStore::new(),
         };
-        if let Some(esp_boot) = crate::boot_ctl::read_esp_boot_state(&esp).await {
+        if let Some(esp_boot) = crate::boot_ctl::read_esp_boot_state(esp_fs.as_ref()).await {
             crate::boot_ctl::merge_boot_state_with_esp(&mut boot_state, &esp_boot);
         }
 
-        let loader_raw = native_cowfs_read_file(&esp, &["loader", "loader.conf"])
+        let loader_raw = native_fs_read_file(esp_fs.as_ref(), &["loader", "loader.conf"])
             .await
             .map_err(|e| format!("read {}: {e:?}", abi::boot::BOOT_LOADER_CONF))?;
         let loader_text = std::str::from_utf8(&loader_raw)
             .map_err(|_| format!("invalid UTF-8 in {}", abi::boot::BOOT_LOADER_CONF))?;
         let loader = abi::boot::parse_loader_conf(loader_text);
 
-        let oneshot = match native_cowfs_read_file(&esp, &["loader", "oneshot"]).await {
+        let oneshot = match native_fs_read_file(esp_fs.as_ref(), &["loader", "oneshot"]).await {
             Ok(raw) => {
                 let text = std::str::from_utf8(&raw)
                     .map_err(|_| format!("invalid UTF-8 in {}", abi::boot::BOOT_ONESHOT_PATH))?
@@ -1209,9 +1293,9 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
 
         let cred = Cred::root();
         let dir_entries = async {
-            let loader_dir = esp.lookup(&cred, &esp.root(), "loader").await?;
-            let entries_dir = esp.lookup(&cred, &loader_dir.handle, "entries").await?;
-            esp.read_dir(&cred, &entries_dir.handle).await
+            let loader_dir = esp_fs.lookup(&cred, &esp_fs.root(), "loader").await?;
+            let entries_dir = esp_fs.lookup(&cred, &loader_dir.handle, "entries").await?;
+            esp_fs.read_dir(&cred, &entries_dir.handle).await
         }
         .await
         .map_err(|e| format!("list {}: {e:?}", abi::boot::BOOT_ENTRIES_DIR))?;
@@ -1221,7 +1305,7 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
             .into_iter()
             .filter(|de| abi::boot::valid_bls_entry_id(&de.name))
         {
-            let raw = native_cowfs_read_file(&esp, &["loader", "entries", &de.name])
+            let raw = native_fs_read_file(esp_fs.as_ref(), &["loader", "entries", &de.name])
                 .await
                 .map_err(|e| format!("read {}/{}: {e:?}", abi::boot::BOOT_ENTRIES_DIR, de.name))?;
             let text = std::str::from_utf8(&raw).map_err(|_| {
@@ -1251,9 +1335,6 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
             .clone();
         let primary_qid = primary_entry.effective_qualified_id()?;
 
-        // Evaluate all sorted BLS candidates so 3x unblessed exhaustion, revocation, or release
-        // floor violation can automatically fall back to the highest-priority eligible blessed
-        // entry `>= min_release_seq` within the exact same `BlsEntrySource` scope.
         let mut verified_kernels: HashMap<String, abi::boot::WasmKernelDescriptor> = HashMap::new();
         let mut entries_by_qid: HashMap<String, abi::boot::BlsEntry> = HashMap::new();
         let mut candidates: Vec<abi::boot_ctl::BootCandidate> = Vec::with_capacity(entries.len());
@@ -1264,7 +1345,7 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
             let is_primary = qid == primary_qid;
             entries_by_qid.insert(qid.clone(), entry.clone());
             match verify_native_esp_entry_kernel_and_initrds(
-                &esp,
+                esp_fs.as_ref(),
                 entry,
                 effective_trust.as_ref(),
                 release_binding,
@@ -1325,8 +1406,6 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
         ) {
             Ok(sel) => sel,
             Err(err) => {
-                // Persist exhausted `Bad` status when primary ran out of tries and no fallback was
-                // eligible so subsequent boots stay consistent.
                 if let Some(dir) = state_dir {
                     let _ = crate::boot_ctl::save_host_boot_state(dir, &boot_state);
                 }
@@ -1357,9 +1436,6 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
             && (oneshot.as_deref() == Some(selected.id.as_str())
                 || oneshot.as_deref() == Some(selected.qualified_id.as_str()));
 
-        // R2-B1 / R2-H6 (#134): Share the exact UKI cmdline authority evaluator with the browser
-        // kernel: never let unsigned BLS `options` replace a signed `os.wasm.uki` `default_cmdline`,
-        // fail closed on blank UKI `default_cmdline`, and reject conflicting root= requests.
         abi::boot::check_uki_requested_root_conflict(&selected, &kernel, None, false)
             .map_err(|e| format!("UKI boot policy conflict (EPERM): {e}"))?;
         let mut cmdline =
@@ -1382,8 +1458,6 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
         {
             match &boot_profile.root {
                 NativeRootSpec::Ephemeral => {
-                    // `R2-H10`: Mount `--root ephemeral` strictly RO unless `systemd.volatile=yes`
-                    // is explicitly active!
                     let rw_or_ro = if boot_profile.volatile { "rw" } else { "ro" };
                     cmdline = format!(
                         "BOOT_IMAGE={} root=tmpfs:ephemeral {} os.usr={} init=/usr/bin/init",
@@ -1415,10 +1489,6 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
             }
         }
 
-        // Phase 4 (#135): Verify UKI cmdline authority, parse `os.sysext=`/`os.confext=`
-        // selectors, discover `.extra.d/` sidecars AND `/boot/homed-keys/*.json` SHA-384 pins,
-        // and validate `LockedBootPolicy` STRICTLY BEFORE consuming `loader/oneshot` (matching
-        // browser `boot_stage.rs:2228-2296`!).
         abi::boot::verify_uki_cmdline_authority(&kernel, &cmdline)
             .map_err(|e| format!("UKI cmdline authority violation (EPERM): {e}"))?;
         let final_root_target = abi::boot::parse_root_target_from_cmdline(&cmdline)
@@ -1437,14 +1507,15 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
             .map(|s| s.to_token())
             .collect();
         let verified_sidecars =
-            discover_native_esp_entry_sidecars_with_bytes(&esp, &selected.id).await?;
+            discover_native_esp_entry_sidecars_with_bytes(esp_fs.as_ref(), &selected.id).await?;
         let extra_sidecars: Vec<abi::boot::ExtraSidecarEntry> = verified_sidecars
             .iter()
             .map(|(entry, _)| entry.clone())
             .collect();
-        let verified_homed_keys = discover_native_esp_homed_keys_with_bytes(&esp).await?;
+        let verified_homed_keys =
+            discover_native_esp_homed_keys_with_bytes(esp_fs.as_ref()).await?;
         let boot_esp_publisher_pins =
-            crate::ext_ctl::capture_esp_publisher_pins_from_fs(esp.as_ref())
+            crate::ext_ctl::capture_esp_publisher_pins_from_fs(esp_fs.as_ref())
                 .await
                 .map_err(|msg| format!("Stage 0 /boot/publisher-pins.json failed: {msg}"))?;
         let homed_signer_pins: Vec<abi::boot::ExtraSidecarEntry> = verified_homed_keys
@@ -1476,9 +1547,6 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
             .validate()
             .map_err(|e| format!("invalid locked boot policy: {e}"))?;
 
-        // Fail closed on read-only oneshot consumption (`BOOT-R3-P1-03`) AFTER policy is locked.
-        // Under `systemd.volatile=yes` (whether from `boot_profile.volatile` or BLS cmdline),
-        // NEVER mutate or commit the ESP (`R2-M16`).
         if oneshot_used && !volatile_mode {
             if esp_ro {
                 return Err(format!(
@@ -1486,11 +1554,11 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
                     abi::boot::BOOT_ONESHOT_PATH
                 ));
             }
-            native_cowfs_unlink_file(&esp, &["loader"], "oneshot")
+            native_fs_unlink_file(esp_fs.as_ref(), &["loader"], "oneshot")
                 .await
                 .map_err(|e| format!("unlink {}: {e:?}", abi::boot::BOOT_ONESHOT_PATH))?;
-            if let Err(e) = esp.commit_tx_group().await {
-                let _ = esp.abort_close().await;
+            if let Err(e) = esp_vol.commit().await {
+                let _ = esp_vol.abort_close().await;
                 return Err(format!(
                     "commit {} removal: {e:?}",
                     abi::boot::BOOT_ONESHOT_PATH
@@ -1498,8 +1566,6 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
             }
         }
 
-        // Durably persist per-install boot state and monotonic out-of-`/var` security floor
-        // inside `$STATE` (works identically even when ESP is strictly read-only!).
         if let Some(dir) = state_dir {
             crate::boot_ctl::save_host_boot_state(dir, &boot_state)
                 .map_err(|e| format!("persist host boot-state.json: {e}"))?;
@@ -1507,11 +1573,14 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
                 crate::boot_ctl::merge_and_save_host_security_state(dir, &effective_security)
                     .map_err(|e| format!("persist host security-state.json: {e}"))?;
         }
-        // Best-effort write-through to local ESP when writable (`EROFS`/`EBUSY` strictly non-fatal).
         if !esp_ro && !volatile_mode {
-            crate::boot_ctl::try_write_esp_boot_state(&esp, &boot_state, volatile_mode).await;
-            crate::boot_ctl::try_write_esp_security_state(&esp, &effective_security, volatile_mode)
-                .await;
+            crate::boot_ctl::try_write_esp_boot_state(&esp_vol, &boot_state, volatile_mode).await;
+            crate::boot_ctl::try_write_esp_security_state(
+                &esp_vol,
+                &effective_security,
+                volatile_mode,
+            )
+            .await;
         }
 
         let active = abi::boot::ActiveBootEntry {
@@ -1541,42 +1610,21 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
     .await;
 
     match resolved {
-        Ok(payload) => {
-            // Under `systemd.volatile=yes` (whether from `boot_profile.volatile` or BLS cmdline),
-            // reopen the ESP strictly `ReadOnly` so `/boot` cannot accept persistent writes (`H4`).
-            let (esp, esp_ro) = if payload.locked_policy.volatile_mode && !esp_ro {
-                let _ = esp.close_clean().await;
-                let ro_cfg = CowFsConfig::local_native(Rc::clone(&clock));
-                let ro_esp = Rc::new(
-                    CowFs::open(
-                        head_store,
-                        pack_store,
-                        VolumeId(abi::boot::ESP_VOLUME_ID.to_string()),
-                        CowFsOpenMode::ReadOnly,
-                        ro_cfg,
-                    )
-                    .await
-                    .map_err(|e| format!("reopen volatile ESP RO: {e:?}"))?,
-                );
-                (ro_esp, true)
-            } else {
-                (esp, esp_ro)
-            };
-            Ok(NativeResolvedStage1Esp {
-                esp,
-                esp_ro,
-                active: payload.active,
-                cmdline: payload.cmdline,
-                locked_policy: payload.locked_policy,
-                verified_sidecars: payload.verified_sidecars,
-                verified_homed_keys: payload.verified_homed_keys,
-                boot_esp_publisher_pins: payload.boot_esp_publisher_pins,
-                boot_state: payload.boot_state,
-                security_state: payload.security_state,
-            })
-        }
+        Ok(payload) => Ok(NativeResolvedStage1Esp {
+            esp: esp_vol,
+            esp_ro,
+            esp_source,
+            active: payload.active,
+            cmdline: payload.cmdline,
+            locked_policy: payload.locked_policy,
+            verified_sidecars: payload.verified_sidecars,
+            verified_homed_keys: payload.verified_homed_keys,
+            boot_esp_publisher_pins: payload.boot_esp_publisher_pins,
+            boot_state: payload.boot_state,
+            security_state: payload.security_state,
+        }),
         Err(err) => {
-            let _ = esp.close_clean().await;
+            let _ = esp_vol.close_clean().await;
             Err(err)
         }
     }

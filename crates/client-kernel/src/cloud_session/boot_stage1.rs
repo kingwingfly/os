@@ -786,6 +786,39 @@ impl Kernel {
             };
             let _ = crate::boot_ctl::publish_boot_ctl_runtime_files(&vfs, &boot_ctl_snap).await;
         }
+        // Stage 1 `rd.luks.name=<UUID|PARTUUID>=<mapper>` unlock strictly AFTER `LockedBootPolicy`
+        // is published to `/run/os/boot-policy.json` (browser parity with native Stage 1).
+        if !abi::boot::parse_rd_luks_from_cmdline(&locked_policy.effective_cmdline).is_empty() {
+            let (vblk, dm_reg) = {
+                let rt = self.vfs_rt.borrow();
+                (Rc::clone(&rt.vblk), std::sync::Arc::clone(&rt.dm_reg))
+            };
+            match crate::linux_boot::unlock_stage1_rd_luks_with_prompter(
+                &vfs,
+                &vblk,
+                &dm_reg,
+                Some(&*esp.fs),
+                &locked_policy,
+                crate::linux_boot::browser_crypttab_prompter,
+            )
+            .await
+            {
+                Ok(names) => attempt.crypt_mappers.extend(names),
+                Err(e) => {
+                    return Ok(enter_recovery(
+                        &profile,
+                        RecoveryReason::IoError {
+                            errno: format!("{:?}", e.errno),
+                            detail: e.to_string(),
+                        },
+                        profile_vol_hint,
+                        Vec::new(),
+                        format!("Stage 1 rd.luks unlock failed: {e}"),
+                        None,
+                    ));
+                }
+            }
+        }
         // Fail closed on read-only ESP oneshot consumption (`BOOT-R3-P1-03`).
         if chosen_oneshot_used
             && let Err(e) = crate::linux_boot::consume_esp_oneshot(&esp.fs, &esp_state).await
@@ -1134,6 +1167,42 @@ impl Kernel {
                     writer_mode: BootWriterMode::Exclusive,
                     mounted_at: now_secs(),
                 };
+            }
+            RootSpec::CowFs { volume_uuid, .. }
+                if !abi::boot::parse_rd_luks_from_cmdline(&locked_policy.effective_cmdline)
+                    .is_empty() =>
+            {
+                let prepared = attempt
+                    .prepare_dm_root(
+                        self,
+                        &locked_policy,
+                        volume_uuid.as_deref(),
+                        standalone_uki_cowtree_pin,
+                    )
+                    .await;
+                match prepared {
+                    Ok((fs, source, mounted, report)) => {
+                        root_fs = fs;
+                        root_source = source;
+                        root_rdonly = true;
+                        info = mounted;
+                        fsck_report = report;
+                        profile.pending_provision = false;
+                    }
+                    Err(e) => {
+                        return Ok(enter_recovery(
+                            &profile,
+                            RecoveryReason::IoError {
+                                errno: format!("{:?}", e.errno),
+                                detail: e.to_string(),
+                            },
+                            volume_uuid,
+                            Vec::new(),
+                            format!("Encrypted root acquisition failed: {e}"),
+                            None,
+                        ));
+                    }
+                }
             }
             RootSpec::CowFs {
                 volume_uuid,
@@ -1505,6 +1574,11 @@ impl Kernel {
         if let Some(ref cowfs) = attempt.root {
             root_backing = root_backing
                 .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(cowfs))));
+        }
+        if let Some(ref root) = attempt.dm_root {
+            root_backing = root_backing.with_volume_device(Rc::new(
+                CowFsVolumeDevice::from_mounted(Rc::clone(&root.fs)),
+            ));
         }
         if root_rdonly {
             root_backing = root_backing.with_ceilings(true, false);
@@ -1984,7 +2058,7 @@ impl Kernel {
                             .await;
                         }
                     }
-                    attempt.crypt_mappers = unlocked_mappers;
+                    attempt.crypt_mappers.extend(unlocked_mappers);
                     active
                 }
                 Err(e) => {

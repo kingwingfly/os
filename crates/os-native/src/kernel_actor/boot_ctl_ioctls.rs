@@ -1,7 +1,7 @@
 use super::amutable_layout::ensure_subvol_dir_tree;
 use super::boot_policy::populate_ephemeral_root_tmpfs;
-use super::esp::native_cowfs_read_file;
-use super::esp::native_cowfs_unlink_file;
+use super::esp::native_fs_read_file;
+use super::esp::native_fs_unlink_file;
 use super::esp::resolve_native_uki_cowtree_root_pin;
 use super::esp::verify_native_cowfs_root_pin;
 use super::esp::verify_native_esp_entry_kernel_and_initrds;
@@ -161,6 +161,83 @@ impl KernelActor {
         Ok(())
     }
 
+    async fn reset_root_var<H: HeadStore + 'static, P: cowtree::PackStore + 'static>(
+        &self,
+        root_cf: Rc<CowFs<H, P>>,
+        mounted_root: &vfs::Handle,
+    ) -> vfs::Result<()> {
+        if root_cf.is_read_only() || root_cf.is_subvol_read_only("@var") {
+            return Err(Errno::EROFS);
+        }
+        // Verify the exact mounted view before detaching it. A volume UUID alone
+        // does not distinguish @var from @home or the immutable root.
+        if &root_cf.open_subvol_view("@var")?.root() != mounted_root {
+            return Err(Errno::EINVAL);
+        }
+        let previous_epoch = root_cf.current_head().epoch;
+        self.umount2_and_drain_own_detached(1, "/var", 0).await?;
+        root_cf.delete_subvol("@var").await?;
+        root_cf.create_subvol("@var", 0o755).await?;
+        let var_view = root_cf.open_subvol_view("@var")?;
+        if !var_view
+            .read_dir(&Cred::root(), &var_view.root())
+            .await?
+            .is_empty()
+        {
+            return Err(Errno::EIO);
+        }
+        for parts in [
+            &["lib"][..],
+            &["lib", "extensions"][..],
+            &["lib", "confexts"][..],
+            &["lib", "os"][..],
+            &["lib", "os", "services"][..],
+            &["tmp"][..],
+            &["log"][..],
+        ] {
+            let leaf_mode = if parts == ["tmp"] { 0o1777 } else { 0o755 };
+            ensure_subvol_dir_tree(&var_view, parts, leaf_mode).await?;
+        }
+        root_cf.commit_tx_group().await?;
+        let head = root_cf
+            .head_store_rc()
+            .read_head(root_cf.volume_id())
+            .await?;
+        let current = root_cf.current_head();
+        if head.epoch <= previous_epoch || head.root != current.root || head.epoch != current.epoch
+        {
+            return Err(Errno::EIO);
+        }
+        let vol_uuid = &root_cf.volume_id().0;
+        let dev = Rc::new(cowfs_volume_device_for_subvol(Rc::clone(&root_cf), "@var"));
+        let backing = Rc::new(
+            MountBacking::new(var_view, FsType::Cowfs)
+                .with_ceilings(false, false)
+                .with_volume_device(dev),
+        );
+        let sys_ns = self.vfs.system_namespace();
+        let mut root_cred = Cred::root();
+        root_cred.umask = 0;
+        self.vfs
+            .mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                backing,
+                None,
+                &format!("volume:{vol_uuid}"),
+                "/var",
+                MountFlags {
+                    nosuid: true,
+                    nodev: true,
+                    ..MountFlags::default()
+                },
+                mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
     pub(super) async fn handle_boot_factory_reset(
         &mut self,
         arg: &Value,
@@ -183,19 +260,8 @@ impl KernelActor {
         let preserved_min_release_seq = self.boot_ctl.security_state.min_release_seq;
         let preserved_next_attempt_id = self.boot_ctl.boot_state.next_attempt_id;
 
-        // Best-effort unlink of early-boot PQC host credential keypair on ESP (while strictly
-        // preserving `security-state.json` and `boot-state.json`!).
-        if let Some(ref esp) = self.boot_ctl.esp_fs
-            && !esp.is_read_only()
-            && !self.boot_volatile_mode
-        {
-            let _ = native_cowfs_unlink_file(esp, &["os", "credstore"], "host.mlkem1024.key").await;
-            let _ = native_cowfs_unlink_file(esp, &["os", "credstore"], "host.mlkem1024.pub").await;
-            let _ = esp.commit_tx_group().await;
-        }
-
         // Identify the active mount at `/var` (if distinct from `/`).
-        let var_mount_info: Option<(vfs::MountId, String, FsType)> = async {
+        let var_mount_info = async {
             let fd = self
                 .vfs
                 .openat(
@@ -220,53 +286,68 @@ impl KernelActor {
                 return None;
             }
             let entry = ns_ref.mounts().get(&mid)?;
-            Some((mid, entry.source.clone(), entry.slot.backing.fstype))
+            let backing = &entry.slot.backing;
+            if backing.fstype != FsType::Cowfs {
+                return None;
+            }
+            let volume = backing.cowfs_volume_device()?.volume_id().to_string();
+            Some((entry.source.clone(), entry.root.clone(), volume))
         }
         .await;
 
-        let dm_reg = Arc::clone(self.dev_fs.backend().dm_reg());
-        let mounted_dm_name = var_mount_info
-            .as_ref()
-            .and_then(|(_, src, _)| vfs::dmcrypt::parse_dm_device_path(src).map(str::to_string))
-            .or_else(|| {
-                dm_reg
-                    .list_devices()
-                    .into_iter()
-                    .find(|st| st.name == "var" || st.label == "var" || st.label == "os-var")
-                    .map(|st| st.name)
-            });
-
-        // Unmount `/var` if it is a separate mountpoint so backing CowFs / dm-crypt guards release.
-        if var_mount_info.is_some() {
-            let _ = self.umount2_and_drain_own_detached(1, "/var", 2).await;
-        }
-
-        let mut re_provisioned_var = false;
+        let (src, var_root, volume) = var_mount_info.ok_or_else(|| {
+            abi::Error::because(Errno::ENODEV, "cannot identify a persistent /var mount")
+        })?;
+        let root_uuid = self.root_volume_uuid.borrow().clone();
         let mut active_var_vol_id: Option<String> = None;
-
-        if let Some(dm_name) = mounted_dm_name {
-            let dm_status = dm_reg.status(&dm_name).map_err(abi::Error::from)?;
-            // Close & drop any tracked `DmCowFs` backed by this mapper so `DmMountGuard` drops.
-            let mut remaining = Vec::new();
-            let mut to_close = Vec::new();
-            for fs in self.dm_cowfs_mounts.borrow_mut().drain(..) {
-                let vol_matches = fs.volume_id().0 == format!("dm:{dm_name}")
-                    || fs.volume_id().0 == dm_status.uuid
-                    || Rc::strong_count(&fs) == 1;
-                if vol_matches {
-                    to_close.push(fs);
-                } else {
-                    remaining.push(fs);
+        if root_uuid.as_deref() == Some(volume.as_str()) {
+            // Never shred the LUKS headers of a mapper shared with the root volume.
+            let block_root = self.root_block_fs.borrow().clone();
+            let sqlite = self
+                .root_cowfs
+                .borrow()
+                .clone()
+                .filter(|fs| fs.volume_id().0 == volume);
+            let is_root = |fs: Rc<dyn Filesystem>| {
+                block_root
+                    .as_ref()
+                    .is_some_and(|root| Rc::ptr_eq(root, &fs))
+            };
+            let dm = self
+                .dm_cowfs_mounts
+                .borrow()
+                .iter()
+                .find(|fs| {
+                    fs.volume_id().0 == volume && is_root(Rc::clone(*fs) as Rc<dyn Filesystem>)
+                })
+                .cloned();
+            let raw = self
+                .raw_cowfs_mounts
+                .borrow()
+                .iter()
+                .find(|fs| {
+                    fs.volume_id().0 == volume && is_root(Rc::clone(*fs) as Rc<dyn Filesystem>)
+                })
+                .cloned();
+            match (sqlite, dm, raw) {
+                (Some(fs), None, None) => self.reset_root_var(fs, &var_root).await?,
+                (None, Some(fs), None) => self.reset_root_var(fs, &var_root).await?,
+                (None, None, Some(fs)) => self.reset_root_var(fs, &var_root).await?,
+                _ => {
+                    return Err(abi::Error::because(
+                        Errno::ENODEV,
+                        "missing or ambiguous root writer",
+                    ));
                 }
             }
-            *self.dm_cowfs_mounts.borrow_mut() = remaining;
-            for fs in to_close {
-                let _ = fs.close_clean().await;
-            }
+        } else if let Some(dm_name) = vfs::dmcrypt::parse_dm_device_path(&src) {
+            let dm_reg = Arc::clone(self.dev_fs.backend().dm_reg());
+            let dm_status = dm_reg.status(dm_name).map_err(abi::Error::from)?;
+            self.umount2_and_drain_own_detached(1, "/var", 0).await?;
             // Tear down `dm-crypt` mapping (drops `XtsCipher`, zeroizing `VolumeKey`).
             let root_cred = Cred::root();
             dm_reg
-                .remove_mapping(&root_cred, &dm_name)
+                .remove_mapping(&root_cred, dm_name)
                 .await
                 .map_err(abi::Error::from)?;
             // Cryptographically shred LUKS2 primary + secondary headers + keyslot areas with CSPRNG + fsync.
@@ -279,148 +360,115 @@ impl KernelActor {
             .map_err(abi::Error::from)?;
             // Re-provision blank writable `/var` mount for live operation until reboot.
             self.mount_blank_tmpfs_at_var().await?;
-            re_provisioned_var = true;
-        } else if let Some((_, ref src, FsType::Cowfs)) = var_mount_info
-            && let Some(vol_uuid) = src.strip_prefix("volume:")
+        } else if src.strip_prefix("volume:") == Some(volume.as_str())
+            && volume != abi::boot::ESP_VOLUME_ID
+            && self
+                .cowfs_mounts
+                .borrow()
+                .iter()
+                .any(|fs| fs.volume_id().0 == volume)
         {
-            let root_uuid = self.root_volume_uuid.borrow().clone();
-            if root_uuid.as_deref() == Some(vol_uuid) {
-                // `/var` was mounted from the root volume's `@var` subvolume.
-                let root_cf_opt = self.root_cowfs.borrow().clone();
-                if let Some(root_cf) = root_cf_opt
-                    && !root_cf.is_read_only()
-                {
-                    let _ = root_cf.delete_subvol("@var").await;
-                    root_cf
-                        .create_subvol("@var", 0o755)
-                        .await
-                        .map_err(abi::Error::from)?;
-                    if let Ok(var_view) = root_cf.open_subvol_view("@var") {
-                        for parts in [
-                            &["lib"][..],
-                            &["lib", "extensions"][..],
-                            &["lib", "confexts"][..],
-                            &["lib", "os"][..],
-                            &["lib", "os", "services"][..],
-                            &["tmp"][..],
-                            &["log"][..],
-                        ] {
-                            let leaf_mode = if parts == ["tmp"] { 0o1777 } else { 0o755 };
-                            let _ = ensure_subvol_dir_tree(&var_view, parts, leaf_mode).await;
-                        }
-                        let _ = root_cf.commit_tx_group().await;
-                        let dev =
-                            Rc::new(cowfs_volume_device_for_subvol(Rc::clone(&root_cf), "@var"));
-                        let backing = Rc::new(
-                            MountBacking::new(var_view, FsType::Cowfs)
-                                .with_ceilings(false, false)
-                                .with_volume_device(dev),
-                        );
-                        let sys_ns = self.vfs.system_namespace();
-                        let mut root_cred = Cred::root();
-                        root_cred.umask = 0;
-                        self.vfs
-                            .mount_on_namespace(
-                                &sys_ns,
-                                &root_cred,
-                                backing,
-                                None,
-                                &format!("volume:{vol_uuid}"),
-                                "/var",
-                                MountFlags {
-                                    nosuid: true,
-                                    nodev: true,
-                                    ..MountFlags::default()
-                                },
-                                mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
-                                None,
-                            )
-                            .await
-                            .map_err(abi::Error::from)?;
-                        re_provisioned_var = true;
-                    }
+            let vol_uuid = volume.as_str();
+            self.umount2_and_drain_own_detached(1, "/var", 0).await?;
+            // Dedicated local `os-cowfs` `var` volume: close, delete volume + all snapshots,
+            // re-format blank volume with DPS `role=var`, and remount at `/var`.
+            let mut kept = Vec::new();
+            let mut closed = Vec::new();
+            for fs in self.cowfs_mounts.borrow_mut().drain(..) {
+                if fs.volume_id().0 == vol_uuid {
+                    closed.push(fs);
+                } else {
+                    kept.push(fs);
                 }
-            } else {
-                // Dedicated local `os-cowfs` `var` volume: close, delete volume + all snapshots,
-                // re-format blank volume with DPS `role=var`, and remount at `/var`.
-                let mut kept = Vec::new();
-                let mut closed = Vec::new();
-                for fs in self.cowfs_mounts.borrow_mut().drain(..) {
-                    if fs.volume_id().0 == vol_uuid {
-                        closed.push(fs);
-                    } else {
-                        kept.push(fs);
-                    }
-                }
-                *self.cowfs_mounts.borrow_mut() = kept;
-                for fs in closed {
-                    let _ = fs.close_clean().await;
-                }
-                let vid = VolumeId(vol_uuid.to_string());
-                self.head_store
-                    .delete_volume(&vid)
-                    .await
-                    .map_err(abi::Error::from)?;
-                CowFs::format_volume_with_role(
-                    &*self.head_store,
-                    &*self.pack_store,
-                    vid.clone(),
-                    0,
-                    0,
-                    0o755,
-                    (self.clock)(),
-                    Some("var"),
-                    Some("var"),
+            }
+            *self.cowfs_mounts.borrow_mut() = kept;
+            for fs in closed {
+                fs.close_clean().await?;
+            }
+            let vid = VolumeId(vol_uuid.to_string());
+            self.head_store
+                .delete_volume(&vid)
+                .await
+                .map_err(abi::Error::from)?;
+            CowFs::format_volume_with_role(
+                &*self.head_store,
+                &*self.pack_store,
+                vid.clone(),
+                0,
+                0,
+                0o755,
+                (self.clock)(),
+                Some("var"),
+                Some("var"),
+            )
+            .await
+            .map_err(abi::Error::from)?;
+            let cfg = CowFsConfig::local_native(Rc::clone(&self.clock));
+            let new_fs = Rc::new(
+                CowFs::open(
+                    Rc::clone(&self.head_store),
+                    Rc::clone(&self.pack_store),
+                    vid,
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    cfg,
+                )
+                .await
+                .map_err(abi::Error::from)?,
+            );
+            new_fs.set_repart_type("var").await?;
+            new_fs.set_repart_factory_reset(true).await?;
+            new_fs.commit_tx_group().await?;
+            let dev = Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&new_fs)));
+            let backing = Rc::new(
+                MountBacking::new(Rc::clone(&new_fs) as Rc<dyn Filesystem>, FsType::Cowfs)
+                    .with_ceilings(false, false)
+                    .with_volume_device(dev),
+            );
+            let sys_ns = self.vfs.system_namespace();
+            let mut root_cred = Cred::root();
+            root_cred.umask = 0;
+            self.vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    backing,
+                    None,
+                    &format!("volume:{vol_uuid}"),
+                    "/var",
+                    MountFlags {
+                        nosuid: true,
+                        nodev: true,
+                        ..MountFlags::default()
+                    },
+                    mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                    None,
                 )
                 .await
                 .map_err(abi::Error::from)?;
-                let cfg = CowFsConfig::local_native(Rc::clone(&self.clock));
-                let new_fs = Rc::new(
-                    CowFs::open(
-                        Rc::clone(&self.head_store),
-                        Rc::clone(&self.pack_store),
-                        vid,
-                        CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
-                        cfg,
-                    )
-                    .await
-                    .map_err(abi::Error::from)?,
-                );
-                let _ = new_fs.set_repart_type("var").await;
-                let _ = new_fs.set_repart_factory_reset(true).await;
-                let _ = new_fs.commit_tx_group().await;
-                let dev = Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&new_fs)));
-                let backing = Rc::new(
-                    MountBacking::new(Rc::clone(&new_fs) as Rc<dyn Filesystem>, FsType::Cowfs)
-                        .with_ceilings(false, false)
-                        .with_volume_device(dev),
-                );
-                let sys_ns = self.vfs.system_namespace();
-                let mut root_cred = Cred::root();
-                root_cred.umask = 0;
-                self.vfs
-                    .mount_on_namespace(
-                        &sys_ns,
-                        &root_cred,
-                        backing,
-                        None,
-                        &format!("volume:{vol_uuid}"),
-                        "/var",
-                        MountFlags {
-                            nosuid: true,
-                            nodev: true,
-                            ..MountFlags::default()
-                        },
-                        mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
-                        None,
-                    )
-                    .await
-                    .map_err(abi::Error::from)?;
-                self.cowfs_mounts.borrow_mut().push(new_fs);
-                self.seed_blank_var_dirs_on_vfs().await;
-                active_var_vol_id = Some(vol_uuid.to_string());
-                re_provisioned_var = true;
-            }
+            self.cowfs_mounts.borrow_mut().push(new_fs);
+            self.seed_blank_var_dirs_on_vfs().await;
+            active_var_vol_id = Some(vol_uuid.to_string());
+        } else {
+            return Err(abi::Error::because(
+                Errno::ENODEV,
+                "unverified persistent /var backing",
+            ));
+        }
+
+        // Best-effort unlink of early-boot PQC host credential keypair on ESP (while strictly
+        // preserving `security-state.json` and `boot-state.json`!).
+        if let Some(ref esp) = self.boot_ctl.esp_fs
+            && !esp.is_read_only()
+            && !self.boot_volatile_mode
+        {
+            let esp_fs = esp.as_fs();
+            let _ =
+                native_fs_unlink_file(esp_fs.as_ref(), &["os", "credstore"], "host.mlkem1024.key")
+                    .await;
+            let _ =
+                native_fs_unlink_file(esp_fs.as_ref(), &["os", "credstore"], "host.mlkem1024.pub")
+                    .await;
+            let _ = esp.commit().await;
         }
 
         // Wipe any other unmounted local `os-cowfs` volumes marked `role=var` or
@@ -483,10 +531,6 @@ impl KernelActor {
                     .await;
                 }
             }
-        }
-
-        if !re_provisioned_var {
-            self.mount_blank_tmpfs_at_var().await?;
         }
 
         // Security state and `boot_state.next_attempt_id` MUST remain untouched outside `/var`!
@@ -570,7 +614,8 @@ impl KernelActor {
             .esp_fs
             .as_ref()
             .ok_or_else(|| abi::Error::because(Errno::ENOENT, "ESP not mounted"))?;
-        let raw = native_cowfs_read_file(esp, &["loader", "entries", &entry_id])
+        let esp_fs = esp.as_fs();
+        let raw = native_fs_read_file(esp_fs.as_ref(), &["loader", "entries", &entry_id])
             .await
             .map_err(abi::Error::from)?;
         let text = std::str::from_utf8(&raw)
@@ -579,7 +624,7 @@ impl KernelActor {
             .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
         let eff_trust = self.effective_trust_for_boot_ctl();
         let kdesc = verify_native_esp_entry_kernel_and_initrds(
-            esp,
+            esp_fs.as_ref(),
             &entry,
             eff_trust.as_ref(),
             None,

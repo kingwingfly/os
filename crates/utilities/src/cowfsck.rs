@@ -109,31 +109,120 @@ impl OsCowfsckBackend {
         crate::cowfs::open_fd(path, flags, 0).map(TargetFd)
     }
 
-    /// Scan `/dev/vd0`..`/dev/vd15` via `COWFS_IOC_INFO` to locate a device attached to `uuid`,
-    /// also remembering the first accessible `/dev/vdN` device so unmounted volumes in the same
-    /// store can still be verified via `COWFS_IOC_FSCK { volume: Some(uuid) }`.
+    /// Scan `/dev/mapper/*`, `/dev/vdNpM`, and `/dev/vd0`..`/dev/vd15` via `COWFS_IOC_INFO` to
+    /// locate a device attached to `uuid`, also remembering the first accessible `/dev/vdN` device
+    /// so unmounted volumes in the same SQLite store can still be verified via
+    /// `COWFS_IOC_FSCK { volume: Some(uuid) }`.
     fn find_vblk_for_volume(uuid: &str) -> io::Result<(TargetFd, bool)> {
+        // 1. Check active `/dev/mapper/*` dm-crypt devices first (e.g. Stage 1 `rd.luks.name` root)
+        //    strictly via the OS ABI (`Lstat` + `Getdents`, never host `std::fs::read_dir`).
+        let mapper_is_dir = crate::cowfs::call_one(abi::Call::Lstat {
+            path: "/dev/mapper".into(),
+        })
+        .and_then(|v| serde_json::from_value::<abi::Stat>(v).map_err(Into::into))
+        .is_ok_and(|st| st.is_dir());
+        if mapper_is_dir {
+            if let Ok(entries) = crate::cowfs::call_one(abi::Call::Getdents {
+                path: "/dev/mapper".into(),
+                cookie: 0,
+                count: None,
+            })
+            .and_then(|v| serde_json::from_value::<Vec<abi::Dirent>>(v).map_err(Into::into))
+            {
+                let mut names: Vec<String> = entries
+                    .into_iter()
+                    .map(|e| e.name)
+                    .filter(|n| n != "control" && n != "." && n != "..")
+                    .collect();
+                names.sort();
+                for name in names {
+                    let path = format!("/dev/mapper/{name}");
+                    let Ok(fd) = Self::open_fd(&path, abi::O_RDONLY | abi::O_NOFOLLOW) else {
+                        continue;
+                    };
+                    match fd.ioctl::<CowfsInfoResp>(cowfs_ioctl::COWFS_IOC_INFO, ()) {
+                        Ok(info) if info.volume == uuid => return Ok((fd, true)),
+                        Err(err) if os_posix::errno_of(&err) == Some(Errno::EPROTONOSUPPORT) => {
+                            return Err(err);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // 2. Check `/dev/vdN` and GPT partition slices `/dev/vdNpM`.
+        // A populated /dev can span several VFS directory pages (16 disks × 128 slices).
+        const PAGE: u64 = 256;
+        let mut names = std::collections::BTreeSet::new();
+        let mut cookie = 0;
+        loop {
+            let nodes: Vec<abi::Dirent> =
+                serde_json::from_value(crate::cowfs::call_one(abi::Call::Getdents {
+                    path: "/dev".into(),
+                    cookie,
+                    count: Some(PAGE),
+                })?)?;
+            let len = nodes.len() as u64;
+            names.extend(
+                nodes
+                    .into_iter()
+                    .map(|e| e.name)
+                    .filter(|n| n.starts_with("vd")),
+            );
+            if len < PAGE {
+                break;
+            }
+            cookie += len;
+        }
         let mut first_dev = None;
         for idx in 0..MAX_VBLK_SCAN {
-            let path = format!("/dev/vd{idx}");
-            let Ok(st) = crate::cowfs::call_one(abi::Call::Lstat { path: path.clone() })
-                .and_then(|value| serde_json::from_value::<abi::Stat>(value).map_err(Into::into))
-            else {
+            let disk_path = format!("/dev/vd{idx}");
+            let Ok(st) = crate::cowfs::call_one(abi::Call::Lstat {
+                path: disk_path.clone(),
+            })
+            .and_then(|value| serde_json::from_value::<abi::Stat>(value).map_err(Into::into)) else {
                 continue;
             };
             if !st.is_device() || !st.rdev.as_deref().is_some_and(|r| r.starts_with("vblk:")) {
                 continue;
             }
-            let Ok(fd) = Self::open_fd(&path, abi::O_RDONLY | abi::O_NOFOLLOW) else {
-                continue;
-            };
-            match fd.ioctl::<CowfsInfoResp>(cowfs_ioctl::COWFS_IOC_INFO, ()) {
-                Ok(info) if info.volume == uuid => return Ok((fd, true)),
-                Err(err) if os_posix::errno_of(&err) == Some(Errno::EPROTONOSUPPORT) => {
-                    return Err(err);
+            if let Ok(fd) = Self::open_fd(&disk_path, abi::O_RDONLY | abi::O_NOFOLLOW) {
+                match fd.ioctl::<CowfsInfoResp>(cowfs_ioctl::COWFS_IOC_INFO, ()) {
+                    Ok(info) if info.volume == uuid => return Ok((fd, true)),
+                    Err(err) if os_posix::errno_of(&err) == Some(Errno::EPROTONOSUPPORT) => {
+                        return Err(err);
+                    }
+                    _ => {
+                        first_dev.get_or_insert(fd);
+                    }
                 }
-                _ => {
-                    first_dev.get_or_insert(fd);
+            }
+            for pnum in 1..=cowfs::GPT_ENTRY_COUNT {
+                let name = format!("vd{idx}p{pnum}");
+                if !names.contains(&name) {
+                    continue;
+                }
+                let part_path = format!("/dev/{name}");
+                let Ok(pst) = crate::cowfs::call_one(abi::Call::Lstat {
+                    path: part_path.clone(),
+                })
+                .and_then(|value| serde_json::from_value::<abi::Stat>(value).map_err(Into::into)) else {
+                    continue;
+                };
+                if !pst.is_device() || !pst.rdev.as_deref().is_some_and(|r| r.starts_with("vblk:"))
+                {
+                    continue;
+                }
+                let Ok(pfd) = Self::open_fd(&part_path, abi::O_RDONLY | abi::O_NOFOLLOW) else {
+                    continue;
+                };
+                match pfd.ioctl::<CowfsInfoResp>(cowfs_ioctl::COWFS_IOC_INFO, ()) {
+                    Ok(info) if info.volume == uuid => return Ok((pfd, true)),
+                    Err(err) if os_posix::errno_of(&err) == Some(Errno::EPROTONOSUPPORT) => {
+                        return Err(err);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -964,6 +1053,25 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("pack trailer verification failed"))
         );
+    }
+
+    #[test]
+    fn discovers_partition_128_without_probing_absent_slices() {
+        let ((), calls) = crate::cowfs::tests::trace_devices(|| {
+            let (fd, attached) = OsCowfsckBackend::find_vblk_for_volume("last-partition").unwrap();
+            assert!(attached);
+            assert_eq!(fd.0, 9);
+        });
+        let partitions: Vec<_> = calls
+            .iter()
+            .filter_map(|call| match call {
+                abi::Call::Lstat { path } if path.starts_with("/dev/vd") && path.contains('p') => {
+                    Some(path.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(partitions, ["/dev/vd8p128"]);
     }
 
     #[test]

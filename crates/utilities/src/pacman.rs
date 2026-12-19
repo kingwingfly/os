@@ -93,6 +93,7 @@ Operations:
   -Q                     list installed DDI packages and active OS slot
   -Qi <PKG...>           inspect detailed installed DDI metadata and SHA-384 digests
   -Ql <PKG...>           list files contained in installed DDI package(s)
+  --run <APP> [-- ARGS]  verify and execute an installed DdiKind::App in private RO nodev,nosuid ns
 
 Options:
   --user                 operate on user-scoped App DDIs (~/.local/share/os/apps)
@@ -102,6 +103,7 @@ Options:
   --user-home DIR        override home directory for --user mode
   --trust FILE           override pinned os.trust JSON anchor
   --pin FILE             override pinned publisher-pins JSON
+  --entrypoint NAME      select a specific entrypoint when invoking --run <APP>
   --manifest FILE        companion manifest JSON for single-file -U
   --sig FILE             companion dual-signature JSON for single-file -U
   --delegation FILE      optional cold-root delegation JSON for single-file -U
@@ -120,12 +122,15 @@ pub enum PacmanOp {
     QueryList,
     QueryInfo,
     QueryFiles,
+    RunApp,
 }
 
 #[derive(Clone, Debug)]
 pub struct PacmanOptions {
     pub op: PacmanOp,
     pub targets: Vec<String>,
+    pub run_entrypoint: Option<String>,
+    pub run_args: Vec<String>,
     pub scope: InstallScope,
     pub config_path: PathBuf,
     pub root_dir: PathBuf,
@@ -282,8 +287,11 @@ fn current_unix_secs() -> u64 {
 pub fn parse_args(args: &[String]) -> Result<PacmanAction, (String, i32)> {
     const PROG: &str = "pacman";
     let mut targets: Vec<String> = Vec::new();
+    let mut run_entrypoint: Option<String> = None;
+    let mut run_args: Vec<String> = Vec::new();
+    let mut after_double_dash = false;
     let mut scope = InstallScope::System;
-    let mut config_path = PathBuf::from("/etc/pacman.conf");
+    let mut config_path: Option<PathBuf> = None;
     let mut root_dir = PathBuf::from("/");
     let mut esp_dir: Option<PathBuf> = None;
     let mut user_home: Option<PathBuf> = None;
@@ -305,6 +313,21 @@ pub fn parse_args(args: &[String]) -> Result<PacmanAction, (String, i32)> {
     let mut idx = 0;
     while idx < args.len() {
         let arg = &args[idx];
+        if after_double_dash {
+            run_args.push(arg.clone());
+            idx += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            idx += 1;
+            continue;
+        }
+        if op_mode == Some('X') && !targets.is_empty() {
+            run_args.push(arg.clone());
+            idx += 1;
+            continue;
+        }
         if matches!(arg.as_str(), "-h" | "--help" | "help") {
             return Ok(PacmanAction::Help(USAGE.to_string()));
         }
@@ -334,7 +357,7 @@ pub fn parse_args(args: &[String]) -> Result<PacmanAction, (String, i32)> {
         if flag.starts_with("--") {
             match flag {
                 "--user" => scope = InstallScope::User,
-                "--config" => config_path = PathBuf::from(take_val(&mut idx, inline, flag)?),
+                "--config" => config_path = Some(PathBuf::from(take_val(&mut idx, inline, flag)?)),
                 "--root" => root_dir = PathBuf::from(take_val(&mut idx, inline, flag)?),
                 "--esp" | "--esp-path" => esp_dir = Some(PathBuf::from(take_val(&mut idx, inline, flag)?)),
                 "--user-home" => user_home = Some(PathBuf::from(take_val(&mut idx, inline, flag)?)),
@@ -396,6 +419,16 @@ pub fn parse_args(args: &[String]) -> Result<PacmanAction, (String, i32)> {
                 }
                 "--info" => flag_i = true,
                 "--list" => flag_l = true,
+                "--entrypoint" => run_entrypoint = Some(take_val(&mut idx, inline, flag)?),
+                "--run" => {
+                    if op_mode.is_some() && op_mode != Some('X') {
+                        return Err((format!("{PROG}: only one primary operation may be specified"), 2));
+                    }
+                    op_mode = Some('X');
+                    if let Some(v) = inline {
+                        targets.push(v.to_string());
+                    }
+                }
                 other => return Err((format!("{PROG}: unsupported option '{other}'"), 2)),
             }
         } else if flag.starts_with('-') && flag.len() > 1 {
@@ -457,14 +490,18 @@ pub fn parse_args(args: &[String]) -> Result<PacmanAction, (String, i32)> {
                 PacmanOp::QueryList
             }
         }
+        Some('X') => PacmanOp::RunApp,
         _ => {
             return Err((format!("{PROG}: no operation specified\n{USAGE}"), 2));
         }
     };
 
+    let config_path = config_path.unwrap_or_else(|| root_dir.join("etc/pacman.conf"));
     Ok(PacmanAction::Run(Box::new(PacmanOptions {
         op,
         targets,
+        run_entrypoint,
+        run_args,
         scope,
         config_path,
         root_dir,
@@ -1295,7 +1332,21 @@ fn execute_install_plan(
                 dst.raw.display().to_string()
             };
 
-            // Write isolated RO `nodev,nosuid` launcher descriptor for `DdiKind::App`.
+            // Discover / preserve `DdiKind::App` entrypoints and write isolated RO `nodev,nosuid`
+            // launcher descriptor.
+            let app_entrypoints = if d.ddi_kind == DdiKind::App {
+                if d.entrypoints.is_empty() {
+                    crate::deployment::discover_app_entrypoints_from_raw(
+                        &item.artifact.raw_bytes,
+                        &d.name,
+                        &d.name,
+                    )?
+                } else {
+                    d.entrypoints.clone()
+                }
+            } else {
+                Vec::new()
+            };
             let launcher_path = if d.ddi_kind == DdiKind::App {
                 let lp = launchers_dir.join(format!("{}.json", d.name));
                 let app_desc = AppLaunchDescriptor {
@@ -1307,7 +1358,7 @@ fn execute_install_plan(
                     manifest_sha384: item.artifact.manifest_sha384.clone(),
                     root_sha384: item.artifact.archive_root_hex.clone(),
                     mount_policy: AppMountPolicy::strict_isolated(),
-                    entrypoints: d.entrypoints.clone(),
+                    entrypoints: app_entrypoints.clone(),
                     declared_grants: d.declared_grants.clone(),
                 };
                 app_desc.validate().map_err(|e| e.to_string())?;
@@ -1371,6 +1422,8 @@ fn execute_install_plan(
                 } else {
                     d.files.clone()
                 },
+                entrypoints: app_entrypoints,
+                declared_grants: d.declared_grants.clone(),
             };
 
             let desc_path = local_db_desc_path(&local_db, &rec.name, &rec.version);
@@ -1648,6 +1701,73 @@ pub fn run_with(
         Ok(PacmanAction::Run(o)) => o,
         Err((msg, code)) => return (None, Some(msg), code),
     };
+    if opts.op == PacmanOp::RunApp {
+        let Some(app_name) = opts.targets.first() else {
+            return (
+                None,
+                Some("pacman: --run requires an installed <APP> name".into()),
+                2,
+            );
+        };
+        let mut app_args = vec!["run".to_string()];
+        if opts.scope == InstallScope::User {
+            app_args.push("--user".into());
+        }
+        if opts.root_dir != Path::new("/") {
+            app_args.push("--root".into());
+            app_args.push(opts.root_dir.to_string_lossy().into_owned());
+        }
+        if let Some(ref home) = opts.user_home {
+            app_args.push("--user-home".into());
+            app_args.push(home.to_string_lossy().into_owned());
+        }
+        if let Some(ref tp) = opts.trust_override {
+            app_args.push("--trust".into());
+            app_args.push(tp.to_string_lossy().into_owned());
+        }
+        if let Some(ref pp) = opts.pins_override {
+            app_args.push("--pin".into());
+            app_args.push(pp.to_string_lossy().into_owned());
+        }
+        if let Some(ref ep) = opts.run_entrypoint {
+            app_args.push("--entrypoint".into());
+            app_args.push(ep.clone());
+        }
+        app_args.push(app_name.clone());
+        if !opts.run_args.is_empty() {
+            app_args.push("--".into());
+            app_args.extend(opts.run_args.iter().cloned());
+        }
+        struct PacmanAppAdapter<'a, B: PacmanBackend> {
+            pacman: &'a mut B,
+            os: crate::appctl::OsAppExecBackend,
+        }
+        impl<B: PacmanBackend> crate::appctl::AppExecBackend for PacmanAppAdapter<'_, B> {
+            fn get_security_state(&mut self) -> io::Result<SecurityStateRecord> {
+                self.pacman.get_security_state()
+            }
+            fn now_unix_secs(&self) -> u64 {
+                self.pacman.now_unix_secs()
+            }
+            fn open_and_read_raw_ddi(
+                &mut self,
+                path: &Path,
+            ) -> Result<(crate::appctl::OpenedRawDdi, Vec<u8>), String> {
+                self.os.open_and_read_raw_ddi(path)
+            }
+            fn exec_mounted_app(
+                &mut self,
+                req: crate::appctl::AppLaunchRequest,
+            ) -> Result<i32, String> {
+                self.os.exec_mounted_app(req)
+            }
+        }
+        let mut adapter = PacmanAppAdapter {
+            pacman: backend,
+            os: crate::appctl::OsAppExecBackend::new(),
+        };
+        return crate::appctl::run_with_backend(&app_args, &mut adapter);
+    }
     match execute_pacman(&opts, backend) {
         Ok((text, val)) => {
             let out = match opts.json {
@@ -2020,6 +2140,15 @@ fn execute_pacman(
                 }
                 let role = PackageTargetRole::from_ddi_kind(artifact.manifest.kind)
                     .map_err(|e| e.to_string())?;
+                let discovered_entrypoints = if artifact.manifest.kind == DdiKind::App {
+                    crate::deployment::discover_app_entrypoints_from_raw(
+                        &artifact.raw_bytes,
+                        &artifact.manifest.slug,
+                        &artifact.manifest.slug,
+                    )?
+                } else {
+                    Vec::new()
+                };
                 let desc = PackageDescriptor {
                     name: artifact.manifest.slug.clone(),
                     version: artifact.manifest.version.clone(),
@@ -2036,7 +2165,7 @@ fn execute_pacman(
                     provides: Vec::new(),
                     conflicts: Vec::new(),
                     replaces: Vec::new(),
-                    entrypoints: Vec::new(),
+                    entrypoints: discovered_entrypoints,
                     declared_grants: Vec::new(),
                     files: artifact.files.clone(),
                     raw_file: None,
@@ -2359,6 +2488,8 @@ fn execute_pacman(
                 }),
             ))
         }
+
+        PacmanOp::RunApp => Err("internal error: --run is dispatched directly via run_with".into()),
     }
 }
 

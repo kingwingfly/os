@@ -1568,11 +1568,14 @@ async fn r6_b1_and_r6_h8_kernel_cmd_mount_enforces_pin_pre_move_and_subvol_hygie
                 head_store: Rc::clone(&hs),
                 pack_store: Rc::clone(&ps),
                 cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
+                raw_cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
                 dm_cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
                 detached_dm_cowfs_to_close: Rc::new(RefCell::new(Vec::new())),
                 #[cfg(test)]
                 fail_detached_dm_close_clean: Cell::new(None),
                 root_cowfs: Rc::new(RefCell::new(None)),
+                root_block_fs: Rc::new(RefCell::new(None)),
+                esp_volume: Rc::new(RefCell::new(None)),
                 root_volume_uuid: Rc::new(RefCell::new(None)),
                 sysroot_pin_ctx: sysroot_pin_ctx.clone(),
                 ext: crate::ext_ctl::NativeExtController::default(),
@@ -2235,7 +2238,7 @@ fn phase4_classify_sidecar_kind_and_extra_ordering_before_oneshot() {
         assert_eq!(resolved.locked_policy.homed_signer_pins.len(), 1);
         assert_eq!(resolved.verified_homed_keys.len(), 1);
         assert!(
-            native_cowfs_read_file(&resolved.esp, &["loader", "oneshot"])
+            esp::native_fs_read_file(&*resolved.esp.as_fs(), &["loader", "oneshot"])
                 .await
                 .is_err(),
             "loader/oneshot must be consumed after policy validation succeeds"
@@ -3133,11 +3136,14 @@ mod phase4_r2_tests {
             head_store: Rc::clone(&hs),
             pack_store: Rc::clone(&ps),
             cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
+            raw_cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
             dm_cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
             detached_dm_cowfs_to_close: Rc::new(RefCell::new(Vec::new())),
             #[cfg(test)]
             fail_detached_dm_close_clean: Cell::new(None),
             root_cowfs: Rc::new(RefCell::new(None)),
+            root_block_fs: Rc::new(RefCell::new(None)),
+            esp_volume: Rc::new(RefCell::new(None)),
             root_volume_uuid: Rc::new(RefCell::new(None)),
             sysroot_pin_ctx: NativeSysrootPinContext::default(),
             ext: crate::ext_ctl::NativeExtController::default(),
@@ -4195,7 +4201,7 @@ mod phase4_r2_tests {
             .await
             .unwrap();
             assert!(esp_ro.is_read_only());
-            homed_ctl.esp_fs = Some(Rc::clone(&esp_ro));
+            homed_ctl.esp_fs = Some(Rc::clone(&esp_ro).into());
             assert_eq!(
                 homed_ctl
                     .handle_ioctl(
@@ -4231,7 +4237,7 @@ mod phase4_r2_tests {
             )
             .await
             .unwrap();
-            homed_ctl.esp_fs = Some(Rc::clone(&esp_rw2));
+            homed_ctl.esp_fs = Some(Rc::clone(&esp_rw2).into());
             homed_ctl
                 .handle_ioctl(
                     &vfs,
@@ -6529,9 +6535,10 @@ mod phase4_r2_tests {
             assert!(res_vol.esp_ro, "volatile boot must reopen ESP strictly RO");
             assert!(res_vol.active.oneshot_used);
             // `loader/oneshot` MUST still exist on ESP (zero persistent ESP commit in volatile mode)!
-            let still_present = native_cowfs_read_file(&res_vol.esp, &["loader", "oneshot"])
-                .await
-                .expect("R2-M16: volatile boot must NOT unlink or commit loader/oneshot");
+            let still_present =
+                esp::native_fs_read_file(&*res_vol.esp.as_fs(), &["loader", "oneshot"])
+                    .await
+                    .expect("R2-M16: volatile boot must NOT unlink or commit loader/oneshot");
             assert_eq!(String::from_utf8_lossy(&still_present).trim(), "os-vol.conf");
             res_vol.esp.close_clean().await.unwrap();
         }));
@@ -9505,11 +9512,14 @@ mod phase5_native_tests {
             head_store: Rc::clone(&hs),
             pack_store: Rc::clone(&ps),
             cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
+            raw_cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
             dm_cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
             detached_dm_cowfs_to_close: Rc::new(RefCell::new(Vec::new())),
             #[cfg(test)]
             fail_detached_dm_close_clean: std::cell::Cell::new(None),
             root_cowfs: Rc::new(RefCell::new(None)),
+            root_block_fs: Rc::new(RefCell::new(None)),
+            esp_volume: Rc::new(RefCell::new(None)),
             root_volume_uuid: Rc::new(RefCell::new(None)),
             sysroot_pin_ctx: Default::default(),
             ext: crate::ext_ctl::NativeExtController::default(),
@@ -9630,7 +9640,7 @@ mod phase5_native_tests {
                     "title {title}\nversion {ver}\nlinux /vmlinuz-os-wasm\noptions root=cowfs:UUID=auto ro os.release_seq={seq}\n"
                 );
                 native_cowfs_write_file(
-                    &esp_rw,
+                    esp_rw.as_sqlite_cowfs().unwrap(),
                     &["loader", "entries"],
                     fname,
                     text.as_bytes(),
@@ -9640,7 +9650,7 @@ mod phase5_native_tests {
                 .unwrap();
             }
             native_cowfs_write_file(
-                &esp_rw,
+                esp_rw.as_sqlite_cowfs().unwrap(),
                 &["loader"],
                 "loader.conf",
                 b"default os-v3.conf\ntimeout 0\n",
@@ -9648,7 +9658,7 @@ mod phase5_native_tests {
             )
             .await
             .unwrap();
-            esp_rw.commit_tx_group().await.unwrap();
+            esp_rw.commit().await.unwrap();
 
             // Persist security floor (`min_release_seq = 2`) and initial boot state:
             // os-v3.conf has 3 tries left; os-v2.conf & os-v1.conf are blessed Good.
@@ -10268,6 +10278,67 @@ mod phase5_native_tests {
                 .await
                 .unwrap(),
             );
+            // First exercise a shared encrypted root. Only @var may be replaced,
+            // even when the mapper itself happens to be named "var".
+            var_fs.create_subvol("@var", 0o755).await.unwrap();
+            var_fs.create_subvol("@home", 0o755).await.unwrap();
+            let previous_uuid = actor
+                .root_volume_uuid
+                .replace(Some(var_fs.volume_id().0.clone()));
+            let previous_root = actor
+                .root_block_fs
+                .replace(Some(Rc::clone(&var_fs) as Rc<dyn Filesystem>));
+            actor.dm_cowfs_mounts.borrow_mut().push(Rc::clone(&var_fs));
+            let view = var_fs.open_subvol_view("@var").unwrap();
+            let dev = cowfs_volume_device_for_subvol(Rc::clone(&var_fs), "@var");
+            let backing = MountBacking::new(view, FsType::Cowfs).with_volume_device(Rc::new(dev));
+            actor
+                .vfs
+                .mount_on_namespace(
+                    &actor.vfs.system_namespace(),
+                    &rcred,
+                    Rc::new(backing),
+                    None,
+                    "/dev/mapper/var",
+                    "/var",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            write_vfs_file(&actor.vfs, "/var/old", b"old state", 0o600).await;
+            let reset = actor
+                .handle_boot_factory_reset(&json!({
+                    "confirm": FACTORY_RESET_CONFIRM, "scope": "local_var_only", "reboot": false,
+                }))
+                .await
+                .unwrap();
+            assert!(reset.local_var_shredded);
+            assert!(dm_reg.get_device("var").is_some());
+            assert!(var_fs.has_subvol("@home"));
+            assert_eq!(
+                actor
+                    .vfs
+                    .statat(1, StartAnchor::Root, "/var/old", false)
+                    .await
+                    .unwrap_err(),
+                Errno::ENOENT
+            );
+            actor
+                .vfs
+                .statat(1, StartAnchor::Root, "/var/lib/os", false)
+                .await
+                .unwrap();
+            actor.vfs.umount2(1, "/var", 0).await.unwrap();
+            actor
+                .dm_cowfs_mounts
+                .borrow_mut()
+                .retain(|fs| !Rc::ptr_eq(fs, &var_fs));
+            actor.root_block_fs.replace(previous_root);
+            actor.root_volume_uuid.replace(previous_uuid);
+
+            // Now exercise the dedicated encrypted volume path.
             let var_backing = build_dm_cowfs_mount_backing(
                 &actor.dm_cowfs_mounts,
                 &actor.detached_dm_cowfs_to_close,
@@ -10389,6 +10460,17 @@ mod phase5_native_tests {
             assert!(sec_after.is_delegation_revoked("revoked-del-1"));
             let boot_after = crate::boot_ctl::load_host_boot_state(&dir).unwrap();
             assert_eq!(boot_after.next_attempt_id, 12);
+
+            // The temporary replacement is not evidence of a persistent reset.
+            let err = actor
+                .handle_boot_factory_reset(&json!({
+                    "confirm": FACTORY_RESET_CONFIRM,
+                    "scope": "local_var_only",
+                    "reboot": false,
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.errno, Errno::ENODEV);
 
             // 5. Also verify dedicated local `os-cowfs` `var` volume factory reset!
             let _ = actor.vfs.umount2(1, "/var", 2).await;

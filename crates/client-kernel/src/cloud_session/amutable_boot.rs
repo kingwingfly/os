@@ -401,6 +401,51 @@ impl Kernel {
         allow_ddi_usr: bool,
         attempt: &mut Stage1BootAttempt,
     ) -> Result<Option<Rc<CowFs<JsCowfsStore, JsCowfsStore>>>, Error> {
+        if let Some(root) = attempt.dm_root.clone() {
+            return self
+                .mount_local_state_for_root(
+                    vfs,
+                    js_store,
+                    Some(&root.fs),
+                    false,
+                    root_source,
+                    root_uuid,
+                    writer_mode,
+                    volatile_mode,
+                    allow_ddi_usr,
+                    attempt,
+                )
+                .await;
+        }
+        self.mount_local_state_for_root(
+            vfs,
+            js_store,
+            root_cowfs,
+            is_snapshot,
+            root_source,
+            root_uuid,
+            writer_mode,
+            volatile_mode,
+            allow_ddi_usr,
+            attempt,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn mount_local_state_for_root<H: HeadStore + 'static, P: cowtree::PackStore + 'static>(
+        &self,
+        vfs: &Vfs,
+        js_store: &Rc<JsCowfsStore>,
+        root_cowfs: Option<&Rc<CowFs<H, P>>>,
+        is_snapshot: bool,
+        root_source: &str,
+        root_uuid: &str,
+        writer_mode: BootWriterMode,
+        volatile_mode: bool,
+        allow_ddi_usr: bool,
+        attempt: &mut Stage1BootAttempt,
+    ) -> Result<Option<Rc<CowFs<JsCowfsStore, JsCowfsStore>>>, Error> {
         let sys_ns = vfs.system_namespace();
         let mut root_cred = Cred::root();
         root_cred.umask = 0;
@@ -1201,7 +1246,7 @@ impl Kernel {
                     "boot_reset_root_volume is only permitted for AmutableLegacyEtcResetRequired recovery",
                 )));
             }
-            if rt.root_cowfs.is_some() {
+            if rt.root_cowfs.is_some() || rt.cowfs_ctx.borrow().dm_root.is_some() {
                 return Err(fail(Error::because(
                     Errno::EBUSY,
                     "root volume is currently mounted",
@@ -1442,6 +1487,16 @@ impl Kernel {
         let ctx = Rc::clone(&self.vfs_rt.borrow().cowfs_ctx);
         let dm_reg = self.vfs_rt.borrow().dm_reg.clone();
         let outcome = crate::remote_volume_bridge::close_for_shutdown(&ctx, async |finish| {
+            let dm_root = ctx.borrow().dm_root.clone();
+            let mut dm_outcome = None;
+            if let Some(root) = dm_root {
+                if !finish {
+                    root.fs.flush_for_suspend().await?;
+                    return Ok(None);
+                }
+                dm_outcome = Some(close_clean_with_prune_fs(&root.fs, base_epoch).await?);
+                ctx.borrow_mut().dm_root = None;
+            }
             if finish {
                 let root_cred = Cred::root();
                 for dev in dm_reg.list_devices().into_iter().rev() {
@@ -1450,6 +1505,9 @@ impl Kernel {
                         Err(e) => return Err(e),
                     }
                 }
+            }
+            if dm_outcome.is_some() {
+                return Ok(dm_outcome);
             }
             let Some(fs) = cowfs else {
                 return Ok(Some(crate::cowfs_bridge::CloseCleanPruneOutcome {
@@ -1529,14 +1587,18 @@ impl Kernel {
                 .await
                 .map_err(crate::vfs_engine::map_errno)?;
         }
-        let Some(fs) = cowfs else {
+        let dm_root = self.vfs_rt.borrow().cowfs_ctx.borrow().dm_root.clone();
+        let (before_epoch, head) = if let Some(root) = dm_root {
+            (
+                root.fs.current_head().epoch,
+                root.fs.flush_for_suspend().await,
+            )
+        } else if let Some(fs) = cowfs {
+            (fs.current_head().epoch, fs.flush_for_suspend().await)
+        } else {
             return Ok(json!({ "flushed": false }).to_string());
         };
-        let before_epoch = fs.current_head().epoch;
-        let head = fs
-            .flush_for_suspend()
-            .await
-            .map_err(|e| fail(Error::from(e)))?;
+        let head = head.map_err(|e| fail(Error::from(e)))?;
         Ok(json!({
             "flushed": head.epoch != before_epoch,
             "epoch": head.epoch,

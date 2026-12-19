@@ -610,10 +610,21 @@ impl KernelActor {
         for dev in dm_reg.list_devices().into_iter().rev() {
             let _ = dm_reg.remove_mapping(&root_cred, &dev.name).await;
         }
+        close_mounts(&self.raw_cowfs_mounts, async |fs| fs.close_clean().await)
+            .await
+            .map_err(|e| format!("raw cowfs close_clean: {e:?}"))?;
+        if let Some(esp) = self.esp_volume.borrow_mut().take()
+            && esp.as_sqlite_cowfs().is_none()
+        {
+            esp.close_clean()
+                .await
+                .map_err(|e| format!("esp close_clean: {e:?}"))?;
+        }
         close_mounts(&self.cowfs_mounts, async |fs| fs.close_clean().await)
             .await
             .map_err(|e| format!("cowfs close_clean: {e:?}"))?;
         *self.root_cowfs.borrow_mut() = None;
+        *self.root_block_fs.borrow_mut() = None;
         self.closed = true;
         Ok(true)
     }
@@ -649,11 +660,28 @@ impl KernelActor {
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .and_then(|v| v.get("clean").and_then(|c| c.as_bool()));
+        let root_uuid = self.root_volume_uuid.borrow().clone();
         let root_epoch = self
             .root_cowfs
             .borrow()
             .as_ref()
             .map(|fs| fs.current_head().epoch)
+            .or_else(|| {
+                let u = root_uuid.as_deref()?;
+                self.dm_cowfs_mounts
+                    .borrow()
+                    .iter()
+                    .find(|fs| fs.volume_id().0 == u)
+                    .map(|fs| fs.current_head().epoch)
+            })
+            .or_else(|| {
+                let u = root_uuid.as_deref()?;
+                self.raw_cowfs_mounts
+                    .borrow()
+                    .iter()
+                    .find(|fs| fs.volume_id().0 == u)
+                    .map(|fs| fs.current_head().epoch)
+            })
             .unwrap_or(0);
         HostInspect {
             instance_id: self.instance_id.clone(),
@@ -664,7 +692,7 @@ impl KernelActor {
                 .unwrap_or_else(|| "sandbox".to_string()),
             stage,
             boot_healthy,
-            root_volume: self.root_volume_uuid.borrow().clone(),
+            root_volume: root_uuid,
             root_epoch,
             pids: self.proc_table.borrow().all_pids(),
             pty_numbers: self.ptys.list_numbers(),

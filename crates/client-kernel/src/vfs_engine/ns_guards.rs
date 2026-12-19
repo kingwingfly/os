@@ -422,6 +422,38 @@ pub(super) fn register_cowfs_mounter(
                 });
             }
 
+            // fstab UUID= resolves to volume:<uuid>. Both forms must reuse the
+            // verified boot writer instead of reopening the mapper or the JS store.
+            let dm_root = cowfs_ctx.borrow().dm_root.clone();
+            if let Some(group) = dm_root.filter(|root| {
+                vfs::dmcrypt::parse_dm_device_path(&source) == Some(root.name.as_str())
+                    || source.strip_prefix("volume:") == Some(root.fs.volume_id().0.as_str())
+            }) {
+                if group.fs.is_closed() || (!ro && opts.excl) {
+                    return Err(Errno::EBUSY);
+                }
+                if !ro && group.fs.is_read_only() {
+                    return Err(Errno::EROFS);
+                }
+                let subvol = cowfs::resolve_mount_subvol_name(&group.fs, &opts)?;
+                let view = group.fs.open_subvol_view(&subvol)?;
+                let root = view.root();
+                let dev = crate::boot_stage::cowfs_volume_device_for_subvol(
+                    Rc::clone(&group.fs),
+                    &subvol,
+                );
+                let readonly =
+                    ro || group.fs.is_subvol_read_only(&subvol) || subvol == group.fs.subvol();
+                let backing = MountBacking::new(view, vfs::FsType::Cowfs)
+                    .with_volume_device(Rc::new(dev))
+                    .with_ceilings(readonly, false);
+                return Ok(vfs::MountedFs {
+                    backing: Rc::new(backing),
+                    root,
+                    root_in_fs: format!("/{subvol}"),
+                });
+            }
+
             // 1b. dm-crypt `/dev/mapper/<name>` mount: supports BOTH RW/RO `OSCOWB1\0`
             // `DmCryptBlockBacking` `BlockStore` volumes (Phase 4 #135, including simultaneous
             // multi-subvolume reuse `-o subvol=@`, `-o subvol=@home`, `-o subvol=@var`) AND

@@ -469,6 +469,22 @@ pub(crate) struct RawGptHeader {
     pub(crate) array_crc32: u32,
 }
 
+impl RawGptHeader {
+    /// Use identical bounds for normal and recovery reads, before allocating either array.
+    pub(crate) fn checked_array_bytes(&self) -> Result<u64> {
+        if !(1..=GPT_ENTRY_COUNT).contains(&self.num_entries)
+            || !(GPT_ENTRY_SIZE..=512).contains(&self.entry_size)
+            || !self.entry_size.is_multiple_of(8)
+        {
+            return Err(Errno::EIO);
+        }
+        u64::from(self.num_entries)
+            .checked_mul(u64::from(self.entry_size))
+            .filter(|&bytes| bytes <= 128 * 1024)
+            .ok_or(Errno::EIO)
+    }
+}
+
 /// Diagnostic outcome when inspecting Primary and Backup GPT headers on a disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GptDiagnostic {
@@ -548,18 +564,10 @@ impl GptDisk {
         let mut primary_sec = [0u8; GPT_SECTOR_SIZE as usize];
         read_lba_exact(reader, 1, &mut primary_sec)?;
         let primary = decode_gpt_header(&primary_sec)?;
-        if primary.my_lba != 1
-            || primary.disk_guid.is_zero()
-            || primary.num_entries == 0
-            || primary.num_entries > 1024
-            || primary.entry_size < GPT_ENTRY_SIZE
-            || !primary.entry_size.is_multiple_of(8)
-        {
+        if primary.my_lba != 1 || primary.disk_guid.is_zero() {
             return Err(Errno::EIO);
         }
-        let array_bytes_u64 = u64::from(primary.num_entries)
-            .checked_mul(u64::from(primary.entry_size))
-            .ok_or(Errno::EIO)?;
+        let array_bytes_u64 = primary.checked_array_bytes()?;
         let array_lbas = array_bytes_u64.div_ceil(GPT_SECTOR_SIZE);
         let primary_array_end = primary
             .partition_entry_lba
@@ -797,23 +805,10 @@ impl GptDisk {
 
         let decode_side = |hdr_sec: &[u8; GPT_SECTOR_SIZE as usize], expected_my_lba: u64, reader: &mut R| -> Option<GptDisk> {
             let hdr = decode_gpt_header(hdr_sec).ok()?;
-            // Strict upper bounds before allocating `num_entries * entry_size` to prevent DoS/OOM.
-            const MAX_DIAGNOSE_ENTRY_SIZE: u32 = 512;
-            const MAX_DIAGNOSE_ARRAY_BYTES: u64 = 128 * 1024;
-            if hdr.my_lba != expected_my_lba
-                || hdr.disk_guid.is_zero()
-                || hdr.num_entries == 0
-                || hdr.num_entries > GPT_ENTRY_COUNT
-                || hdr.entry_size < GPT_ENTRY_SIZE
-                || hdr.entry_size > MAX_DIAGNOSE_ENTRY_SIZE
-                || !hdr.entry_size.is_multiple_of(8)
-            {
+            if hdr.my_lba != expected_my_lba || hdr.disk_guid.is_zero() {
                 return None;
             }
-            let array_bytes = u64::from(hdr.num_entries).checked_mul(u64::from(hdr.entry_size))?;
-            if array_bytes > MAX_DIAGNOSE_ARRAY_BYTES {
-                return None;
-            }
+            let array_bytes = hdr.checked_array_bytes().ok()?;
             let array_offset = hdr.partition_entry_lba.checked_mul(GPT_SECTOR_SIZE)?;
             let array_end = array_offset.checked_add(array_bytes)?;
             if hdr.partition_entry_lba < 2 || array_end > disk_bytes {

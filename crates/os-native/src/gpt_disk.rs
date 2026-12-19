@@ -20,9 +20,10 @@ use os_cowfs::{
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use vfs::vblk::VolumeDevice;
 
 /// Type alias for a `CowFs` mounted directly over a bounded GPT partition slice.
 pub type GptPartitionCowFs =
@@ -67,6 +68,181 @@ fn open_regular_host_file(path: &Path, writable: bool) -> Result<File, abi::Erro
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .map_err(|e| abi::Error::from(io_err_to_abi(&e)))
+}
+
+/// Host regular-file backed raw block [`VolumeDevice`] for attaching a partitioned GPT disk image
+/// directly as `/dev/vd0` via [`os_cowfs::PartitionableBlockDevice`].
+pub struct FileRawBlockDevice {
+    id: String,
+    file: File,
+    size_bytes: u64,
+    read_only: bool,
+}
+
+impl FileRawBlockDevice {
+    /// Open a regular host disk image file (`O_NOFOLLOW | O_CLOEXEC`) as a 512-byte-sector raw
+    /// block device. Rejects symlinks, non-regular files, and empty/unaligned sizes.
+    pub fn open(path: impl AsRef<Path>, read_only: bool) -> Result<Self, abi::Error> {
+        let path = path.as_ref();
+        let file = open_regular_host_file(path, !read_only)?;
+        let meta = file
+            .metadata()
+            .map_err(|e| abi::Error::from(io_err_to_abi(&e)))?;
+        let size_bytes = meta.len();
+        if size_bytes < GPT_SECTOR_SIZE * 68 || !size_bytes.is_multiple_of(GPT_SECTOR_SIZE) {
+            return Err(abi::Error::because(
+                Errno::EINVAL,
+                format!(
+                    "disk image '{}' size {size_bytes} must be >= {} bytes and 512-byte aligned",
+                    path.display(),
+                    GPT_SECTOR_SIZE * 68
+                ),
+            ));
+        }
+        let id = format!(
+            "disk-image:{}",
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("raw.img")
+        );
+        Ok(Self {
+            id,
+            file,
+            size_bytes,
+            read_only,
+        })
+    }
+
+    pub fn size_bytes_u64(&self) -> u64 {
+        self.size_bytes
+    }
+}
+
+impl VolumeDevice for FileRawBlockDevice {
+    fn volume_id(&self) -> &str {
+        &self.id
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn is_raw_block(&self) -> bool {
+        true
+    }
+
+    fn logical_block_size(&self) -> u32 {
+        GPT_SECTOR_SIZE as u32
+    }
+
+    fn physical_block_size(&self) -> u32 {
+        GPT_SECTOR_SIZE as u32
+    }
+
+    fn size_bytes(&self) -> Option<u64> {
+        Some(self.size_bytes)
+    }
+
+    fn read_raw<'a>(&'a self, buf: &'a mut [u8], offset: u64) -> vfs::BoxFuture<'a, usize> {
+        Box::pin(async move {
+            if buf.is_empty() || offset >= self.size_bytes {
+                return Ok(0);
+            }
+            let want = buf
+                .len()
+                .min(usize::try_from(self.size_bytes - offset).unwrap_or(usize::MAX));
+            self.file
+                .read_at(&mut buf[..want], offset)
+                .map_err(|e| io_err_to_abi(&e))
+        })
+    }
+
+    fn write_raw<'a>(&'a self, buf: &'a [u8], offset: u64) -> vfs::BoxFuture<'a, usize> {
+        Box::pin(async move {
+            if self.read_only {
+                return Err(Errno::EROFS);
+            }
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let end = offset.checked_add(buf.len() as u64).ok_or(Errno::ENOSPC)?;
+            if end > self.size_bytes {
+                return Err(Errno::ENOSPC);
+            }
+            self.file
+                .write_at(buf, offset)
+                .map_err(|e| io_err_to_abi(&e))
+        })
+    }
+
+    fn sync_raw(&self) -> vfs::BoxFuture<'_, ()> {
+        Box::pin(async move { self.file.sync_all().map_err(|e| io_err_to_abi(&e)) })
+    }
+
+    fn trim_raw(&self, offset: u64, len: u64) -> vfs::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if self.read_only {
+                return Err(Errno::EROFS);
+            }
+            if offset.checked_add(len).is_none_or(|end| end > self.size_bytes) {
+                return Err(Errno::ENOSPC);
+            }
+            Ok(())
+        })
+    }
+
+    fn blk_info<'a>(&'a self, dev_name: &'a str) -> vfs::BoxFuture<'a, abi::volume::BlkInfoResp> {
+        Box::pin(async move {
+            Ok(abi::volume::BlkInfoResp {
+                device: format!("/dev/{dev_name}"),
+                volume: self.id.clone(),
+                size: self.size_bytes,
+                sector: GPT_SECTOR_SIZE as u32,
+                writer_model: abi::contract::WriterModel::Local,
+                durability: abi::contract::Durability::HostFsync,
+                read_only: self.read_only,
+                formatted: false,
+            })
+        })
+    }
+
+    fn blk_lease(&self) -> vfs::BoxFuture<'_, abi::volume::BlkLeaseResp> {
+        Box::pin(async move {
+            Ok(abi::volume::BlkLeaseResp {
+                volume: self.id.clone(),
+                held: false,
+                fenced: false,
+                expired: false,
+                lease_expires_at: None,
+                incarnation: 1,
+                fence: 0,
+                epoch: 0,
+                read_only: self.read_only,
+            })
+        })
+    }
+
+    fn cowfs_info(&self) -> vfs::BoxFuture<'_, abi::volume::CowfsInfoResp> {
+        Box::pin(async { Err(Errno::ENOTTY) })
+    }
+
+    fn cowfs_snapshot<'a>(
+        &'a self,
+        _req: &'a abi::volume::CowfsSnapshotReq,
+    ) -> vfs::BoxFuture<'a, abi::volume::CowfsSnapshotResp> {
+        Box::pin(async { Err(Errno::ENOTTY) })
+    }
+
+    fn cowfs_fork<'a>(
+        &'a self,
+        _req: &'a abi::volume::CowfsForkReq,
+    ) -> vfs::BoxFuture<'a, abi::volume::CowfsForkResp> {
+        Box::pin(async { Err(Errno::ENOTTY) })
+    }
+
+    fn mkfs(&self, _force: bool) -> vfs::BoxFuture<'_, abi::volume::CowfsInfoResp> {
+        Box::pin(async { Err(Errno::ENOTTY) })
+    }
 }
 
 impl NativeGptImage {

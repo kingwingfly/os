@@ -298,9 +298,13 @@ impl LockCancel {
 
 impl CowfsMountContext {
     pub(crate) fn has_mounted_volume(&self, volume_id: &str) -> bool {
-        self.active_volumes
-            .get(volume_id)
-            .is_some_and(|fs| !fs.is_closed())
+        self.dm_root
+            .as_ref()
+            .is_some_and(|root| !root.fs.is_closed() && root.fs.volume_id().0 == volume_id)
+            || self
+                .active_volumes
+                .get(volume_id)
+                .is_some_and(|fs| !fs.is_closed())
             || self
                 .mounted_secondary
                 .values()

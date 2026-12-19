@@ -499,6 +499,8 @@ impl KernelActor {
             if matches!(
                 request,
                 cowfs_ioctl::COWFS_IOC_MKFS
+                    | cowfs_ioctl::COWFS_IOC_INFO
+                    | cowfs_ioctl::COWFS_IOC_FSCK
                     | cowfs_ioctl::BLK_PROBE
                     | cowfs_ioctl::BLK_GET_GEOMETRY
             ) && stat
@@ -569,6 +571,117 @@ impl KernelActor {
                             return match serde_json::to_value(os_cowfs::dm_geometry(
                                 &dm_dev, dm_name,
                             )) {
+                                Ok(val) => ret_ok(val),
+                                Err(_) => ret_err(Errno::EIO),
+                            };
+                        }
+                        if request == cowfs_ioctl::COWFS_IOC_INFO {
+                            if !file.access().reads() && cred.identity.id != 0 {
+                                return ret_err(Errno::EBADF);
+                            }
+                            let Some(dm_dev) = dm_reg.get_device(dm_name) else {
+                                return ret_err(Errno::ENODEV);
+                            };
+                            let backing =
+                                Rc::new(os_cowfs::DmCryptBlockBacking(Arc::clone(&dm_dev)));
+                            let store = match os_cowfs::open_block_store(backing).await {
+                                Ok(s) => s,
+                                Err(e) => return ret_err(e),
+                            };
+                            let vid = store.volume_id();
+                            let head = match cowtree::HeadStore::read_head(&store, &vid).await {
+                                Ok(h) => h,
+                                Err(e) => return ret_err(e),
+                            };
+                            let resp = abi::volume::CowfsInfoResp {
+                                snapshot: None,
+                                format_version: head.format_version,
+                                volume: head.volume.0,
+                                root: cowtree::digest_to_hex(&head.root),
+                                incarnation: head.incarnation,
+                                fence: head.fence,
+                                epoch: head.epoch,
+                                writer_model: abi::contract::WriterModel::Local,
+                                durability: abi::contract::Durability::TreeCommit,
+                                read_only: dm_dev.read_only(),
+                                parent_volume: head.parent_volume.map(|v| v.0),
+                            };
+                            return match serde_json::to_value(resp) {
+                                Ok(val) => ret_ok(val),
+                                Err(_) => ret_err(Errno::EIO),
+                            };
+                        }
+                        if request == cowfs_ioctl::COWFS_IOC_FSCK {
+                            if !file.access().reads() && cred.identity.id != 0 {
+                                return ret_err(Errno::EBADF);
+                            }
+                            let fsck_req: abi::volume::CowfsFsckReq = if payload.is_empty()
+                                || payload == b"null"
+                            {
+                                abi::volume::CowfsFsckReq::default()
+                            } else {
+                                match serde_json::from_slice(&payload) {
+                                    Ok(r) => r,
+                                    Err(_) => return ret_err(Errno::EINVAL),
+                                }
+                            };
+                            let Some(dm_dev) = dm_reg.get_device(dm_name) else {
+                                return ret_err(Errno::ENODEV);
+                            };
+                            let backing =
+                                Rc::new(os_cowfs::DmCryptBlockBacking(Arc::clone(&dm_dev)));
+                            let store = match os_cowfs::open_block_store(backing).await {
+                                Ok(s) => s,
+                                Err(e) => return ret_err(e),
+                            };
+                            let vid = store.volume_id();
+                            if let Some(ref wanted) = fsck_req.volume
+                                && wanted != &vid.0
+                            {
+                                return ret_err(Errno::ENOENT);
+                            }
+                            let (head_root, format_version, report) = match fsck_req.snapshot.as_deref() {
+                                Some(snap) => {
+                                    match os_cowfs::fsck::verify_snapshot(&store, &store, &vid, snap)
+                                        .await
+                                    {
+                                        Ok((root, r)) => (
+                                            cowtree::digest_to_hex(&root),
+                                            cowtree::COWFS_FORMAT_VERSION,
+                                            r,
+                                        ),
+                                        Err(e) => return ret_err(e),
+                                    }
+                                }
+                                None => {
+                                    let head = match cowtree::HeadStore::read_head(&store, &vid).await {
+                                        Ok(h) => h,
+                                        Err(e) => return ret_err(e),
+                                    };
+                                    match os_cowfs::fsck::verify_volume(&store, &store, &vid).await {
+                                        Ok(r) => (
+                                            cowtree::digest_to_hex(&head.root),
+                                            head.format_version,
+                                            r,
+                                        ),
+                                        Err(e) => return ret_err(e),
+                                    }
+                                }
+                            };
+                            let resp = abi::volume::CowfsFsckResp {
+                                ok: report.ok,
+                                volume: report.volume,
+                                format_version,
+                                epoch: report.epoch,
+                                root: head_root,
+                                subvols_checked: report.subvols_checked,
+                                nodes_verified: report.nodes_verified,
+                                extents_verified: report.extents_verified,
+                                packs_verified: report.packs_verified,
+                                orphan_inodes: report.orphan_inodes,
+                                errors: report.errors,
+                            };
+                            return match serde_json::to_value(resp) {
                                 Ok(val) => ret_ok(val),
                                 Err(_) => ret_err(Errno::EIO),
                             };

@@ -173,10 +173,105 @@ pub fn now_secs() -> u64 {
 }
 
 pub type NativeCowFs = Rc<CowFs<NativeSqliteHeadStore, NativePackStore>>;
+pub type NativeRawBlockCowFs = Rc<
+    CowFs<
+        os_cowfs::BlockStore<os_cowfs::VolumeDeviceBlockBacking>,
+        os_cowfs::BlockStore<os_cowfs::VolumeDeviceBlockBacking>,
+    >,
+>;
+pub type NativeVfatFs = Rc<os_cowfs::VfatFs<os_cowfs::VolumeDeviceBlockBacking>>;
 type CowFsMountList = Rc<RefCell<Vec<NativeCowFs>>>;
 type RootCowFsCell = Rc<RefCell<Option<NativeCowFs>>>;
 type WeakNativeCowFsCell =
     Rc<RefCell<Option<std::rc::Weak<CowFs<NativeSqliteHeadStore, NativePackStore>>>>>;
+
+/// Unified Stage 0/1/2 EFI System Partition handle supporting SQLite `os-cowfs` ESPs, raw GPT
+/// `os-cowfs` ESP partitions, and pure-Rust FAT32 (`vfat`) ESP partitions created by `mkfs.fat`.
+#[derive(Clone)]
+pub enum NativeEspVolume {
+    SqliteCowfs(NativeCowFs),
+    RawCowfs(NativeRawBlockCowFs),
+    Vfat(NativeVfatFs),
+}
+
+impl From<NativeCowFs> for NativeEspVolume {
+    fn from(fs: NativeCowFs) -> Self {
+        Self::SqliteCowfs(fs)
+    }
+}
+
+impl NativeEspVolume {
+    pub fn as_fs(&self) -> Rc<dyn Filesystem> {
+        match self {
+            Self::SqliteCowfs(fs) => Rc::clone(fs) as Rc<dyn Filesystem>,
+            Self::RawCowfs(fs) => Rc::clone(fs) as Rc<dyn Filesystem>,
+            Self::Vfat(fs) => Rc::clone(fs) as Rc<dyn Filesystem>,
+        }
+    }
+
+    pub fn fstype(&self) -> FsType {
+        match self {
+            Self::SqliteCowfs(_) | Self::RawCowfs(_) => FsType::Cowfs,
+            Self::Vfat(_) => FsType::Vfat,
+        }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            Self::SqliteCowfs(fs) => fs.is_read_only(),
+            Self::RawCowfs(fs) => fs.is_read_only(),
+            Self::Vfat(fs) => fs.is_read_only(),
+        }
+    }
+
+    pub fn as_sqlite_cowfs(&self) -> Option<&NativeCowFs> {
+        match self {
+            Self::SqliteCowfs(fs) => Some(fs),
+            _ => None,
+        }
+    }
+
+    pub fn as_vfat(&self) -> Option<&NativeVfatFs> {
+        match self {
+            Self::Vfat(fs) => Some(fs),
+            _ => None,
+        }
+    }
+
+    pub fn volume_device(&self) -> Option<Rc<dyn vfs::vblk::VolumeDevice>> {
+        match self {
+            Self::SqliteCowfs(fs) => {
+                Some(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(fs))))
+            }
+            Self::RawCowfs(fs) => Some(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(fs)))),
+            Self::Vfat(_) => None,
+        }
+    }
+
+    pub async fn commit(&self) -> vfs::Result<()> {
+        match self {
+            Self::SqliteCowfs(fs) => fs.commit_tx_group().await.map(|_| ()),
+            Self::RawCowfs(fs) => fs.commit_tx_group().await.map(|_| ()),
+            Self::Vfat(fs) => fs.flush_all().await,
+        }
+    }
+
+    pub async fn close_clean(&self) -> vfs::Result<()> {
+        match self {
+            Self::SqliteCowfs(fs) => fs.close_clean().await,
+            Self::RawCowfs(fs) => fs.close_clean().await,
+            Self::Vfat(fs) => fs.close_clean().await,
+        }
+    }
+
+    pub async fn abort_close(&self) -> vfs::Result<()> {
+        match self {
+            Self::SqliteCowfs(fs) => fs.abort_close().await,
+            Self::RawCowfs(fs) => fs.abort_close().await,
+            Self::Vfat(fs) => fs.close_clean().await,
+        }
+    }
+}
 
 /// Identity, mounted subvolume, pre-reap Merkle root digest, and exact attached [`vfs::MountId`]
 /// of the verified Stage 1 `/sysroot` CowFS mount (`#134` R4-H17 / R5-H12).
@@ -526,6 +621,7 @@ pub struct KernelActor {
     pub head_store: Rc<NativeSqliteHeadStore>,
     pub pack_store: Rc<NativePackStore>,
     pub cowfs_mounts: CowFsMountList,
+    pub raw_cowfs_mounts: Rc<RefCell<Vec<NativeRawBlockCowFs>>>,
     pub dm_cowfs_mounts: Rc<RefCell<Vec<crate::homed_ctl::DmCowFs>>>,
     /// Detached dirty `DmCowFs` mounts whose final `MountBacking` dropped while uncommitted
     /// (e.g., `MNT_DETACH` lazy unmount or final FD close after lazy detach); drained via async
@@ -534,6 +630,10 @@ pub struct KernelActor {
     #[cfg(test)]
     pub(crate) fail_detached_dm_close_clean: Cell<Option<Errno>>,
     pub root_cowfs: RootCowFsCell,
+    /// Root filesystem handle when `/` is backed by a `dm-crypt` or raw GPT partition `CowFs`.
+    pub root_block_fs: Rc<RefCell<Option<Rc<dyn Filesystem>>>>,
+    /// Active Stage 0/1/2 ESP handle (SQLite `os-cowfs`, raw GPT `os-cowfs`, or FAT32 `vfat`).
+    pub esp_volume: Rc<RefCell<Option<NativeEspVolume>>>,
     pub root_volume_uuid: Rc<RefCell<Option<String>>>,
     pub(crate) sysroot_pin_ctx: NativeSysrootPinContext,
     pub ext: crate::ext_ctl::NativeExtController,
