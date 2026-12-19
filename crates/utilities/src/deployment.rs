@@ -439,6 +439,170 @@ pub fn audit_and_list_cowpack_ddi(
     Ok((fsck.root, files))
 }
 
+/// Inspect a verified read-only `DdiKind::App` OSCOWA2 archive to discover executable WASI
+/// (`\0asm`) regular files under `/app/bin/*`, returning sorted [`os_package::index::AppEntrypoint`]
+/// entries with any entrypoint matching `app_name` placed first.
+pub fn discover_app_entrypoints_from_raw(
+    raw_bytes: &[u8],
+    app_name: &str,
+    label: &str,
+) -> Result<Vec<os_package::index::AppEntrypoint>, String> {
+    let reader = Rc::new(SliceArchiveReader(Rc::new(raw_bytes.to_vec())));
+    let clock = Rc::new(|| Timespec { sec: 0, nsec: 0 });
+    let cfg = CowFsConfig::local_native(clock);
+    futures::executor::block_on(async {
+        let archive = open_archive_cowfs(reader, format!("ep:{label}"), cfg)
+            .await
+            .map_err(|e| format!("{label}: open verified app archive: {e:?}"))?;
+        let cred = Cred::root();
+        let Ok(app_ent) = archive.lookup(&cred, &archive.root(), "app").await else {
+            return Ok(Vec::new());
+        };
+        if app_ent.metadata.file_type != FileType::Dir {
+            return Ok(Vec::new());
+        }
+        let Ok(bin_ent) = archive.lookup(&cred, &app_ent.handle, "bin").await else {
+            return Ok(Vec::new());
+        };
+        if bin_ent.metadata.file_type != FileType::Dir {
+            return Ok(Vec::new());
+        }
+        let mut entries = archive
+            .read_dir(&cred, &bin_ent.handle)
+            .await
+            .map_err(|e| format!("{label}: read_dir /app/bin: {e:?}"))?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut eps = Vec::new();
+        for de in entries {
+            if de.name == "." || de.name == ".." {
+                continue;
+            }
+            let child = archive
+                .lookup(&cred, &bin_ent.handle, &de.name)
+                .await
+                .map_err(|e| format!("{label}: lookup /app/bin/{}: {e:?}", de.name))?;
+            if child.metadata.file_type != FileType::File {
+                continue;
+            }
+            if child.metadata.mode & 0o6000 != 0 {
+                return Err(format!(
+                    "{label}: app entrypoint '/app/bin/{}' carries forbidden setuid/setgid mode {:o}",
+                    de.name, child.metadata.mode
+                ));
+            }
+            let mut ro = vfs::OpenOptions::new();
+            ro.read(true);
+            let open = archive
+                .open(&cred, &child.handle, &ro)
+                .await
+                .map_err(|e| format!("{label}: open /app/bin/{}: {e:?}", de.name))?;
+            let mut magic = [0u8; 4];
+            let read_res = archive.read_at(&open, &mut magic, 0).await;
+            let _ = archive.release(&open).await;
+            let n = read_res.map_err(|e| format!("{label}: read /app/bin/{}: {e:?}", de.name))?;
+            if n < 4 || &magic != b"\0asm" {
+                continue;
+            }
+            let stem = de
+                .name
+                .strip_suffix(".wasm")
+                .unwrap_or(&de.name)
+                .to_string();
+            let ep = os_package::index::AppEntrypoint {
+                name: stem,
+                path: format!("/app/bin/{}", de.name),
+                args: Vec::new(),
+            };
+            if ep.validate().is_ok() {
+                eps.push(ep);
+            }
+        }
+        // Place primary entrypoint matching `app_name` first if present.
+        if let Some(pos) = eps.iter().position(|e| e.name == app_name) {
+            let primary = eps.remove(pos);
+            eps.insert(0, primary);
+        }
+        Ok(eps)
+    })
+}
+
+/// Verify that a specific declared entrypoint path inside a verified `DdiKind::App` OSCOWA2
+/// archive exists as a non-setuid regular WASI (`\0asm`) file without traversing symlinks.
+pub fn verify_app_entrypoint_in_raw(
+    raw_bytes: &[u8],
+    exec_path: &str,
+    label: &str,
+) -> Result<(), String> {
+    if !exec_path.starts_with("/app/")
+        || exec_path.contains('\0')
+        || exec_path.contains("..")
+        || exec_path.ends_with('/')
+    {
+        return Err(format!(
+            "{label}: invalid app entrypoint path '{exec_path}' (must stay strictly under /app/)"
+        ));
+    }
+    let reader = Rc::new(SliceArchiveReader(Rc::new(raw_bytes.to_vec())));
+    let clock = Rc::new(|| Timespec { sec: 0, nsec: 0 });
+    let cfg = CowFsConfig::local_native(clock);
+    futures::executor::block_on(async {
+        let archive = open_archive_cowfs(reader, format!("verify-ep:{label}"), cfg)
+            .await
+            .map_err(|e| format!("{label}: open verified app archive: {e:?}"))?;
+        let cred = Cred::root();
+        let mut cur = archive.root();
+        let parts: Vec<&str> = exec_path
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() < 2 {
+            return Err(format!("{label}: invalid app entrypoint path '{exec_path}'"));
+        }
+        for (idx, seg) in parts.iter().enumerate() {
+            let ent = archive
+                .lookup(&cred, &cur, seg)
+                .await
+                .map_err(|e| format!("{label}: entrypoint '{exec_path}' missing segment '{seg}': {e:?}"))?;
+            if idx + 1 == parts.len() {
+                if ent.metadata.file_type != FileType::File {
+                    return Err(format!(
+                        "{label}: entrypoint '{exec_path}' is not a regular file"
+                    ));
+                }
+                if ent.metadata.mode & 0o6000 != 0 {
+                    return Err(format!(
+                        "{label}: entrypoint '{exec_path}' has forbidden setuid/setgid bit"
+                    ));
+                }
+                let mut ro = vfs::OpenOptions::new();
+                ro.read(true);
+                let open = archive
+                    .open(&cred, &ent.handle, &ro)
+                    .await
+                    .map_err(|e| format!("{label}: open entrypoint '{exec_path}': {e:?}"))?;
+                let mut magic = [0u8; 4];
+                let r = archive.read_at(&open, &mut magic, 0).await;
+                let _ = archive.release(&open).await;
+                let n = r.map_err(|e| format!("{label}: read entrypoint '{exec_path}': {e:?}"))?;
+                if n < 4 || &magic != b"\0asm" {
+                    return Err(format!(
+                        "{label}: entrypoint '{exec_path}' is not a valid WASI executable (missing \\0asm header)"
+                    ));
+                }
+                return Ok(());
+            } else if ent.metadata.file_type != FileType::Dir {
+                return Err(format!(
+                    "{label}: entrypoint '{exec_path}' traverses non-directory segment '{seg}'"
+                ));
+            }
+            cur = ent.handle;
+        }
+        Err(format!("{label}: entrypoint '{exec_path}' not found"))
+    })
+}
+
 /// Strictly verify a dual-PQC-signed DDI artifact (`manifest.json`, `sig.json`, optional
 /// `delegation.json`, and `OSCOWA2` `.raw` archive) against pinned trust/publisher pins and
 /// out-of-`/var` [`SecurityStateRecord`] BEFORE touching any target directory!

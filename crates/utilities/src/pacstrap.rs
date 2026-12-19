@@ -84,6 +84,7 @@ Options:
   --hostname NAME        initial /etc/hostname (default os)
   --boot-entry ID        BLS entry filename (default os-local.conf)
   --title TITLE          BLS entry title (default OS)
+  --seal                 recompute & stamp trusted.cowfs.{role,layout_version,etc_sha384} on <TARGET_ROOT>
   --json[=pretty|short]  emit structured JSON including VerifiedBootPlan
   -h, --help             display this help and exit
 
@@ -115,6 +116,10 @@ pub struct PacstrapOptions {
 pub enum PacstrapAction {
     Help(String),
     Run(Box<PacstrapOptions>),
+    Seal {
+        target_root: PathBuf,
+        json: JsonMode,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +130,8 @@ pub struct PacstrapReport {
     pub bls_entry_path: String,
     pub verified_boot_plan: VerifiedBootPlan,
     pub root_only_etc_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etc_sha384: Option<String>,
 }
 
 /// Optional host environment hooks allowing deterministic tests without real `/proc/self/mountinfo`.
@@ -186,6 +193,7 @@ pub fn parse_args(args: &[String]) -> Result<PacstrapAction, (String, i32)> {
     let mut hostname = "os".to_string();
     let mut boot_entry_id = abi::boot::BOOT_DEFAULT_ENTRY_ID.to_string();
     let mut title = "OS".to_string();
+    let mut seal_only = false;
     let mut json = JsonMode::Off;
     let mut positional: Vec<String> = Vec::new();
 
@@ -280,6 +288,9 @@ pub fn parse_args(args: &[String]) -> Result<PacstrapAction, (String, i32)> {
                     return Err((format!("{PROG}: invalid BLS title"), 2));
                 }
             }
+            "--seal" => {
+                seal_only = true;
+            }
             "--json" => {
                 json = match inline.unwrap_or("pretty") {
                     "pretty" => JsonMode::Pretty,
@@ -305,6 +316,15 @@ pub fn parse_args(args: &[String]) -> Result<PacstrapAction, (String, i32)> {
         return Err((format!("{PROG}: missing required <TARGET_ROOT>\n{USAGE}"), 2));
     }
     let target_root = PathBuf::from(positional.remove(0));
+    if seal_only {
+        if !positional.is_empty() {
+            return Err((
+                format!("{PROG}: --seal expects only <TARGET_ROOT>"),
+                2,
+            ));
+        }
+        return Ok(PacstrapAction::Seal { target_root, json });
+    }
     let packages = if positional.is_empty() {
         vec!["base".to_string()]
     } else {
@@ -338,13 +358,23 @@ struct VerifiedBootArtifacts {
     initramfs_sig_bytes: Option<Vec<u8>>,
 }
 
-/// Detect root UUID, subvolume, ESP UUID, and optional cryptroot mapping from `/proc/self/mountinfo`
-/// and `GenfstabProbe` when not explicitly passed on the CLI.
+struct DetectedTopology {
+    root_uuid: Option<String>,
+    subvol: String,
+    esp_uuid: Option<String>,
+    esp_fstype: String,
+    cryptroot: Option<(String, String)>,
+    home_subvol: Option<String>,
+    var_subvol: Option<String>,
+}
+
+/// Detect root UUID, subvolume, ESP UUID/fstype, companion `@home`/`@var` subvolumes, and optional
+/// cryptroot mapping from `/proc/self/mountinfo` and `GenfstabProbe` when not explicitly passed.
 fn autodetect_target_topology(
     opts: &PacstrapOptions,
     esp_dir: &Path,
     env: &PacstrapHostEnv<'_>,
-) -> (Option<String>, String, Option<String>, Option<(String, String)>) {
+) -> DetectedTopology {
     let mut root_uuid: Option<String> = opts
         .root_spec
         .as_deref()
@@ -353,7 +383,10 @@ fn autodetect_target_topology(
         .map(str::to_string);
     let mut subvol = opts.subvol.clone();
     let mut esp_uuid = opts.esp_uuid.clone();
+    let mut esp_fstype = "cowfs".to_string();
     let mut cryptroot = opts.cryptroot.clone();
+    let mut home_subvol: Option<String> = None;
+    let mut var_subvol: Option<String> = None;
 
     let mountinfo_text = env
         .mountinfo
@@ -363,6 +396,8 @@ fn autodetect_target_topology(
     if let (Some(mi), Some(probe)) = (mountinfo_text.as_deref(), env.probe) {
         let target_norm = opts.target_root.to_string_lossy().trim_end_matches('/').to_string();
         let esp_norm = esp_dir.to_string_lossy().trim_end_matches('/').to_string();
+        let home_norm = format!("{target_norm}/home");
+        let var_norm = format!("{target_norm}/var");
         for line in mi.lines() {
             let Some((left, right)) = line.split_once(" - ") else {
                 continue;
@@ -374,11 +409,17 @@ fn autodetect_target_topology(
             }
             let root_field = lcols[3];
             let mp = lcols[4].trim_end_matches('/');
+            let fstype = rcols[0];
             let source = rcols[1];
+            let super_opts = rcols.get(2).copied().unwrap_or("");
+            let opt_subvol = super_opts
+                .split(',')
+                .find_map(|tok| tok.trim().strip_prefix("subvol="))
+                .map(|sv| sv.trim_start_matches('/'))
+                .filter(|sv| !sv.is_empty());
 
             if mp == target_norm {
-                if let Some(sv) = root_field.strip_prefix('/')
-                    && !sv.is_empty()
+                if let Some(sv) = opt_subvol.or_else(|| root_field.strip_prefix('/').filter(|s| !s.is_empty()))
                     && opts.subvol == "@"
                 {
                     subvol = sv.to_string();
@@ -401,12 +442,28 @@ fn autodetect_target_topology(
                         cryptroot = Some((mapper.to_string(), luks_uuid));
                     }
                 }
-            } else if mp == esp_norm
-                && esp_uuid.is_none()
-                && let Some(p) = probe.probe_block(source)
-                && let Some(u) = p.uuid
-            {
-                esp_uuid = Some(u);
+            } else if mp == esp_norm {
+                if fstype == "vfat" {
+                    esp_fstype = "vfat".to_string();
+                }
+                if let Some(p) = probe.probe_block(source) {
+                    if p.fstype.as_deref() == Some("vfat") {
+                        esp_fstype = "vfat".to_string();
+                    }
+                    if esp_uuid.is_none()
+                        && let Some(u) = p.uuid
+                    {
+                        esp_uuid = Some(u);
+                    }
+                }
+            } else if mp == home_norm && fstype == "cowfs" {
+                if let Some(sv) = opt_subvol.or_else(|| root_field.strip_prefix('/').filter(|s| !s.is_empty())) {
+                    home_subvol = Some(sv.to_string());
+                }
+            } else if mp == var_norm && fstype == "cowfs" {
+                if let Some(sv) = opt_subvol.or_else(|| root_field.strip_prefix('/').filter(|s| !s.is_empty())) {
+                    var_subvol = Some(sv.to_string());
+                }
             }
         }
     }
@@ -423,7 +480,263 @@ fn autodetect_target_topology(
         }
     }
 
-    (root_uuid, subvol, esp_uuid, cryptroot)
+    DetectedTopology {
+        root_uuid,
+        subvol,
+        esp_uuid,
+        esp_fstype,
+        cryptroot,
+        home_subvol,
+        var_subvol,
+    }
+}
+
+/// Compute the deterministic `os.amutable.etc.v1` SHA-384 digest over `<target_root>/etc`,
+/// matching `os-native`'s `compute_cowfs_etc_sha384` and `client-kernel`'s
+/// `compute_canonical_etc_sha384` byte-for-byte.
+pub fn compute_dir_etc_sha384(target_root: &Path) -> Result<String, String> {
+    let etc_fs_path = target_root.join("etc");
+    match fs::symlink_metadata(&etc_fs_path) {
+        Ok(m) if m.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "{} is not a directory",
+                etc_fs_path.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut h = os_sha256::ResumableSha384::new();
+            h.update(b"os.amutable.etc.v1\0empty\0");
+            return Ok(h.finalize_hex());
+        }
+        Err(e) => return Err(format!("stat {}: {e}", etc_fs_path.display())),
+    }
+
+    let mut hasher = os_sha256::ResumableSha384::new();
+    hasher.update(b"os.amutable.etc.v1\0");
+    let mut stack: Vec<(String, PathBuf, usize)> =
+        vec![("/etc".to_string(), etc_fs_path, 0)];
+    let mut visited = 0usize;
+    while let Some((virt_dir, real_dir, depth)) = stack.pop() {
+        if depth > 64 {
+            return Err(format!(
+                "etc directory recursion exceeded max depth at {virt_dir}"
+            ));
+        }
+        let rd = fs::read_dir(&real_dir)
+            .map_err(|e| format!("read_dir {}: {e}", real_dir.display()))?;
+        let mut names: Vec<String> = Vec::new();
+        for ent in rd {
+            let ent = ent.map_err(|e| format!("read_dir entry {}: {e}", real_dir.display()))?;
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if name != "." && name != ".." {
+                names.push(name);
+            }
+        }
+        names.sort();
+        let mut subdirs = Vec::new();
+        for name in names {
+            visited += 1;
+            if visited > 65_536 {
+                return Err("etc tree exceeds maximum 65536 entries".into());
+            }
+            let child_virt = format!("{virt_dir}/{name}");
+            let child_real = real_dir.join(&name);
+            let (mode_bits, uid, gid, kind_tag, size, link_target, rdev) =
+                inspect_etc_entry(&child_real)?;
+            hasher.update(&(child_virt.len() as u32).to_be_bytes());
+            hasher.update(child_virt.as_bytes());
+            hasher.update(&mode_bits.to_be_bytes());
+            hasher.update(&uid.to_be_bytes());
+            hasher.update(&gid.to_be_bytes());
+            hasher.update(&[kind_tag]);
+            match kind_tag {
+                b'D' => {
+                    subdirs.push((child_virt, child_real, depth + 1));
+                }
+                b'F' => {
+                    hasher.update(&size.to_be_bytes());
+                    let data = fs::read(&child_real)
+                        .map_err(|e| format!("read {}: {e}", child_real.display()))?;
+                    hasher.update(&data);
+                }
+                b'L' => {
+                    let target = link_target.unwrap_or_default();
+                    hasher.update(&(target.len() as u32).to_be_bytes());
+                    hasher.update(target.as_bytes());
+                }
+                b'C' => {
+                    let dev = rdev.unwrap_or_default();
+                    hasher.update(&(dev.len() as u32).to_be_bytes());
+                    hasher.update(dev.as_bytes());
+                }
+                b'S' | b'P' => {}
+                _ => {}
+            }
+        }
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+    Ok(hasher.finalize_hex())
+}
+
+fn inspect_etc_entry(
+    path: &Path,
+) -> Result<(u16, u32, u32, u8, u64, Option<String>, Option<String>), String> {
+    #[cfg(target_os = "wasi")]
+    {
+        let st = os_posix::statat(None, path, false)
+            .map_err(|e| format!("lstat {}: {e}", path.display()))?;
+        let mode_bits = (st.mode & 0o7777) as u16;
+        let ftype = st.mode & 0o170000;
+        let kind_tag = match ftype {
+            0o040000 => b'D',
+            0o100000 => b'F',
+            0o120000 => b'L',
+            0o020000 => b'C',
+            0o140000 => b'S',
+            0o010000 => b'P',
+            _ => b'F',
+        };
+        let link = if kind_tag == b'L' {
+            match st.link {
+                Some(l) => Some(l),
+                None => Some(
+                    fs::read_link(path)
+                        .map_err(|e| format!("readlink {}: {e}", path.display()))?
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            }
+        } else {
+            None
+        };
+        Ok((mode_bits, st.uid, st.gid, kind_tag, st.size, link, st.rdev))
+    }
+    #[cfg(all(unix, not(target_os = "wasi")))]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let m = fs::symlink_metadata(path)
+            .map_err(|e| format!("lstat {}: {e}", path.display()))?;
+        let ft = m.file_type();
+        let kind_tag = if ft.is_dir() {
+            b'D'
+        } else if ft.is_file() {
+            b'F'
+        } else if ft.is_symlink() {
+            b'L'
+        } else if ft.is_char_device() {
+            b'C'
+        } else if ft.is_socket() {
+            b'S'
+        } else if ft.is_fifo() {
+            b'P'
+        } else {
+            b'F'
+        };
+        let link = if kind_tag == b'L' {
+            Some(
+                fs::read_link(path)
+                    .map_err(|e| format!("readlink {}: {e}", path.display()))?
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        } else {
+            None
+        };
+        Ok((
+            (m.mode() & 0o7777) as u16,
+            m.uid(),
+            m.gid(),
+            kind_tag,
+            m.len(),
+            link,
+            None,
+        ))
+    }
+    #[cfg(not(any(unix, target_os = "wasi")))]
+    {
+        let m = fs::symlink_metadata(path)
+            .map_err(|e| format!("lstat {}: {e}", path.display()))?;
+        let kind_tag = if m.is_dir() { b'D' } else { b'F' };
+        Ok((0o644, 0, 0, kind_tag, m.len(), None, None))
+    }
+}
+
+/// Compute `os.amutable.etc.v1` SHA-384 over `<target_root>/etc` and stamp the Amutable root
+/// xattrs (`trusted.cowfs.role=root`, `trusted.cowfs.layout_version=amutable-v1`,
+/// `trusted.cowfs.etc_sha384=<hex>`) on `<target_root>` so Stage 1 verifies the sealed root.
+pub fn seal_amutable_root_etc(target_root: &Path) -> Result<String, String> {
+    let target_meta = fs::symlink_metadata(target_root)
+        .map_err(|e| format!("target root {} unavailable: {e}", target_root.display()))?;
+    if target_meta.file_type().is_symlink() || !target_meta.file_type().is_dir() {
+        return Err(format!(
+            "target root {} must be a real directory (not a symlink)",
+            target_root.display()
+        ));
+    }
+    let canonical_target =
+        fs::canonicalize(target_root).unwrap_or_else(|_| target_root.to_path_buf());
+    if canonical_target == Path::new("/") {
+        return Err("refusing to seal live active '/' (EBUSY)".into());
+    }
+
+    let etc_sha384 = compute_dir_etc_sha384(target_root)?;
+    let path_str = target_root.to_string_lossy().into_owned();
+    let calls = [
+        abi::Call::Setxattr {
+            path: path_str.clone(),
+            name: cowfs::XATTR_COWFS_ROLE.to_string(),
+            value: abi::Bytes(b"root".to_vec()),
+            flags: 0,
+            nofollow: true,
+        },
+        abi::Call::Setxattr {
+            path: path_str.clone(),
+            name: cowfs::XATTR_COWFS_LAYOUT_VERSION.to_string(),
+            value: abi::Bytes(cowfs::AMUTABLE_LAYOUT_VERSION.as_bytes().to_vec()),
+            flags: 0,
+            nofollow: true,
+        },
+        abi::Call::Setxattr {
+            path: path_str,
+            name: cowfs::XATTR_COWFS_ETC_SHA384.to_string(),
+            value: abi::Bytes(etc_sha384.as_bytes().to_vec()),
+            flags: 0,
+            nofollow: true,
+        },
+    ];
+    match os_posix::batch(&calls) {
+        Ok(reply) => {
+            for res in reply.results {
+                if let Err(err) = res.into_result() {
+                    #[cfg(not(target_os = "wasi"))]
+                    if matches!(err.errno, abi::Errno::EOPNOTSUPP | abi::Errno::ENOSYS) {
+                        continue;
+                    }
+                    return Err(format!(
+                        "stamp Amutable root xattrs on {}: {err}",
+                        target_root.display()
+                    ));
+                }
+            }
+        }
+        Err(err) => {
+            #[cfg(not(target_os = "wasi"))]
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::NotFound
+            ) {
+                return Ok(etc_sha384);
+            }
+            return Err(format!(
+                "stamp Amutable root xattrs on {}: {err}",
+                target_root.display()
+            ));
+        }
+    }
+    Ok(etc_sha384)
 }
 
 fn load_trust_anchor_bytes(
@@ -829,9 +1142,17 @@ pub fn execute_pacstrap(
             .to_string()
     })?;
 
-    // 7. Autodetect root UUID, subvolume, ESP UUID, and optional LUKS2 cryptroot, and verify
+    // 7. Autodetect root UUID, subvolume, ESP UUID/fstype, and optional LUKS2 cryptroot, and verify
     //    target BLS cmdline compatibility with any signed UKI BEFORE writing a single byte!
-    let (root_uuid, subvol, esp_uuid, cryptroot) = autodetect_target_topology(opts, &esp_dir, env);
+    let DetectedTopology {
+        root_uuid,
+        subvol,
+        esp_uuid,
+        esp_fstype,
+        cryptroot,
+        home_subvol,
+        var_subvol,
+    } = autodetect_target_topology(opts, &esp_dir, env);
     let root_spec = opts.root_spec.clone().unwrap_or_else(|| match &root_uuid {
         Some(u) => format!("cowfs:UUID={u}"),
         None => "cowfs:UUID=auto".to_string(),
@@ -885,10 +1206,12 @@ pub fn execute_pacstrap(
             .map_err(|e| format!("root-bound UKI conflict: {e}"))?;
         abi::boot::verify_uki_cmdline_authority(&boot_arts.kernel_desc, &effective_cmdline)
             .map_err(|e| format!("UKI cmdline authority check failed: {e}"))?;
-        if let (Some(desc_root), Some(base_sha)) = (
-            boot_arts.kernel_desc.expected_root_sha384.as_deref(),
-            base_usr_sha384.as_deref(),
-        ) && desc_root != base_sha
+        if boot_arts.kernel_desc.expected_root_kind.is_none()
+            && let (Some(desc_root), Some(base_sha)) = (
+                boot_arts.kernel_desc.expected_root_sha384.as_deref(),
+                base_usr_sha384.as_deref(),
+            )
+            && desc_root != base_sha
         {
             return Err(format!(
                 "root-bound UKI expected_root_sha384 '{desc_root}' mismatches verified base root '{base_sha}'"
@@ -1089,6 +1412,20 @@ pub fn execute_pacstrap(
                 now_unix_s,
             )?;
 
+            let app_entrypoints = if planned.descriptor.ddi_kind == DdiKind::App {
+                if planned.descriptor.entrypoints.is_empty() {
+                    crate::deployment::discover_app_entrypoints_from_raw(
+                        &artifact.raw_bytes,
+                        &planned.descriptor.name,
+                        &planned.descriptor.name,
+                    )?
+                } else {
+                    planned.descriptor.entrypoints.clone()
+                }
+            } else {
+                Vec::new()
+            };
+
             let launcher_path = if planned.descriptor.ddi_kind == DdiKind::App {
                 let lp = opts
                     .target_root
@@ -1108,7 +1445,7 @@ pub fn execute_pacstrap(
                     manifest_sha384: artifact.manifest_sha384.clone(),
                     root_sha384: artifact.archive_root_hex.clone(),
                     mount_policy: AppMountPolicy::strict_isolated(),
-                    entrypoints: planned.descriptor.entrypoints.clone(),
+                    entrypoints: app_entrypoints.clone(),
                     declared_grants: planned.descriptor.declared_grants.clone(),
                 };
                 desc.validate().map_err(|e| e.to_string())?;
@@ -1172,6 +1509,8 @@ pub fn execute_pacstrap(
                 } else {
                     planned.descriptor.files.clone()
                 },
+                entrypoints: app_entrypoints,
+                declared_grants: planned.descriptor.declared_grants.clone(),
             };
             let rec_dir = local_db_dir.join(format!("{}-{}", rec.name, rec.version));
             journal_write_mode_file(
@@ -1300,12 +1639,13 @@ pub fn execute_pacstrap(
         // Write default `/etc/fstab` only if not already generated (e.g., via `genfstab -U`).
         let fstab_path = etc_dir.join("fstab");
         if !fstab_path.exists() {
-            let fstab_entries = vec![
+            let root_fstab_spec = match &root_uuid {
+                Some(u) => format!("UUID={u}"),
+                None => "UUID=auto".into(),
+            };
+            let mut fstab_entries = vec![
                 FstabEntry {
-                    spec: match &root_uuid {
-                        Some(u) => format!("UUID={u}"),
-                        None => "UUID=auto".into(),
-                    },
+                    spec: root_fstab_spec.clone(),
                     file: "/".into(),
                     vfstype: "cowfs".into(),
                     options: format!("ro,relatime,subvol={subvol}"),
@@ -1318,28 +1658,52 @@ pub fn execute_pacstrap(
                         esp_uuid.as_deref().unwrap_or(ESP_VOLUME_ID)
                     ),
                     file: "/boot".into(),
-                    vfstype: "cowfs".into(),
-                    options: "rw,relatime,subvol=@".into(),
+                    vfstype: esp_fstype.clone(),
+                    options: if esp_fstype == "vfat" {
+                        "rw,relatime".into()
+                    } else {
+                        "rw,relatime,subvol=@".into()
+                    },
                     freq: 0,
                     passno: 2,
                 },
-                FstabEntry {
-                    spec: "os-base".into(),
-                    file: "/usr".into(),
-                    vfstype: "image".into(),
-                    options: format!("ro,os.usr={usr_spec}"),
-                    freq: 0,
-                    passno: 0,
-                },
-                FstabEntry {
-                    spec: "tmpfs".into(),
-                    file: "/tmp".into(),
-                    vfstype: "tmpfs".into(),
-                    options: "rw,nosuid,nodev,mode=1777".into(),
-                    freq: 0,
-                    passno: 0,
-                },
             ];
+            if let Some(ref hsv) = home_subvol {
+                fstab_entries.push(FstabEntry {
+                    spec: root_fstab_spec.clone(),
+                    file: "/home".into(),
+                    vfstype: "cowfs".into(),
+                    options: format!("rw,relatime,nosuid,nodev,subvol={hsv}"),
+                    freq: 0,
+                    passno: 0,
+                });
+            }
+            if let Some(ref vsv) = var_subvol {
+                fstab_entries.push(FstabEntry {
+                    spec: root_fstab_spec,
+                    file: "/var".into(),
+                    vfstype: "cowfs".into(),
+                    options: format!("rw,relatime,nosuid,nodev,subvol={vsv}"),
+                    freq: 0,
+                    passno: 0,
+                });
+            }
+            fstab_entries.push(FstabEntry {
+                spec: "os-base".into(),
+                file: "/usr".into(),
+                vfstype: "image".into(),
+                options: format!("ro,os.usr={usr_spec}"),
+                freq: 0,
+                passno: 0,
+            });
+            fstab_entries.push(FstabEntry {
+                spec: "tmpfs".into(),
+                file: "/tmp".into(),
+                vfstype: "tmpfs".into(),
+                options: "rw,nosuid,nodev,mode=1777".into(),
+                freq: 0,
+                passno: 0,
+            });
             journal_write_mode_file(
                 &journal,
                 &mut tx,
@@ -1406,7 +1770,11 @@ pub fn execute_pacstrap(
             root_target: parsed_root,
             root_volume_uuid: root_uuid,
             subvol,
-            expected_root_digest: base_usr_sha384.clone(),
+            expected_root_digest: if written_kernel.expected_root_kind.is_some() {
+                written_kernel.expected_root_sha384.clone()
+            } else {
+                base_usr_sha384.clone()
+            },
             esp_uuid,
             release_manifest_sha384: Some(verified_index.index_sha384),
             base_usr_sha384,
@@ -1437,6 +1805,10 @@ pub fn execute_pacstrap(
             now_unix_s,
         )?;
 
+        // Stamp Amutable root xattrs (`trusted.cowfs.{role,layout_version,etc_sha384}`) so
+        // Stage 1's fail-closed `verify_amutable_root_fs_errno` accepts the newly bootstrapped root.
+        let etc_sha384 = seal_amutable_root_etc(&opts.target_root)?;
+
         journal
             .finalize_committed(&mut tx, DeploymentState::Activated, now_unix_s)
             .map_err(|e| e.to_string())?;
@@ -1448,6 +1820,7 @@ pub fn execute_pacstrap(
             bls_entry_path: entry_path.display().to_string(),
             verified_boot_plan: boot_plan,
             root_only_etc_verified: seeded_fresh_accounts,
+            etc_sha384: Some(etc_sha384),
         })
     })();
 
@@ -1467,6 +1840,29 @@ pub fn run_with(
 ) -> (Option<String>, Option<String>, i32) {
     let opts = match parse_args(args) {
         Ok(PacstrapAction::Help(h)) => return (Some(h), None, 0),
+        Ok(PacstrapAction::Seal { target_root, json }) => {
+            return match seal_amutable_root_etc(&target_root) {
+                Ok(etc_sha384) => {
+                    let payload = serde_json::json!({
+                        "target_root": target_root.display().to_string(),
+                        "layout_version": cowfs::AMUTABLE_LAYOUT_VERSION,
+                        "etc_sha384": etc_sha384,
+                    });
+                    let text = match json {
+                        JsonMode::Pretty => serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                        JsonMode::Short => serde_json::to_string(&payload).unwrap_or_default(),
+                        JsonMode::Off => format!(
+                            "pacstrap: sealed {} (layout={}, etc_sha384={})",
+                            target_root.display(),
+                            cowfs::AMUTABLE_LAYOUT_VERSION,
+                            etc_sha384
+                        ),
+                    };
+                    (Some(text), None, 0)
+                }
+                Err(err) => (None, Some(format!("pacstrap: {err}")), 1),
+            };
+        }
         Ok(PacstrapAction::Run(o)) => o,
         Err((msg, code)) => return (None, Some(msg), code),
     };
@@ -1505,9 +1901,10 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let probe = crate::genfstab::OsGenfstabProbe;
     let env = PacstrapHostEnv {
         mountinfo: None,
-        probe: None,
+        probe: Some(&probe),
         security_state,
         now_override: None,
     };

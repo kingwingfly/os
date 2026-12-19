@@ -61,3 +61,6 @@ webpki-roots.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 aws-lc-rs.workspace = true
+os-image = { path = "../image", features = ["signing"] }
+os-package = { path = "../package", features = ["signing"] }
+os-utilities = { path = "../utilities" }

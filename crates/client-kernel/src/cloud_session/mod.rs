@@ -579,6 +579,7 @@ struct Stage1BootAttempt {
     /// under `/sysroot`, refuse to detach `/sysroot` AND retain all backing handles open.
     preserve_sysroot_on_cleanup: bool,
     crypt_mappers: Vec<String>,
+    dm_root: Option<Rc<crate::linux_boot::DmBootRoot>>,
     root: Option<Rc<CowFs<JsCowfsStore, JsCowfsStore>>>,
     root_dirty: Option<DirtyFlushGuard>,
     dps: Vec<Rc<CowFs<JsCowfsStore, JsCowfsStore>>>,
@@ -614,6 +615,64 @@ async fn finalize_root_cowfs_on_cleanup<
 }
 
 impl Stage1BootAttempt {
+    async fn prepare_dm_root(
+        &mut self,
+        kernel: &Kernel,
+        policy: &abi::boot::LockedBootPolicy,
+        volume_uuid: Option<&str>,
+        pin: Option<cowtree::CasDigest>,
+    ) -> Result<
+        (
+            Rc<dyn Filesystem>,
+            String,
+            crate::boot_stage::MountedRootInfo,
+            Option<cowfs::FsckReport>,
+        ),
+        Error,
+    > {
+        let (dm, ctx, vfs) = {
+            let rt = kernel.vfs_rt.borrow();
+            (rt.dm_reg.clone(), rt.cowfs_ctx.clone(), rt.vfs.clone())
+        };
+        if ctx.borrow().dm_root.is_some() {
+            return Err(Errno::EBUSY.into());
+        }
+        let (root, report) = crate::linux_boot::open_stage1_dm_root(
+            &dm,
+            policy,
+            volume_uuid,
+            pin,
+            Rc::new(crate::cowfs_bridge::now_timespec),
+        )
+        .await?;
+        let root = Rc::new(root);
+        let source = format!("/dev/mapper/{}", root.name);
+        let info = crate::boot_stage::MountedRootInfo {
+            fstype: "cowfs".into(),
+            volume_uuid: root.fs.volume_id().0.clone(),
+            forked_from: None,
+            base_epoch: root.fs.current_head().epoch,
+            ephemeral_if_unmodified: false,
+            first_boot_seeded: false,
+            writer_mode: crate::boot_stage::BootWriterMode::Exclusive,
+            mounted_at: crate::now_secs(),
+        };
+        self.dm_root = Some(Rc::clone(&root));
+        ctx.borrow_mut().dm_root = Some(Rc::clone(&root));
+        if let Some(ref rep) = report
+            && let Ok(bytes) = serde_json::to_vec_pretty(rep)
+        {
+            let _ =
+                write_file_vfs(&vfs, crate::boot_stage::COWFSCK_REPORT_PATH, &bytes, 0o444).await;
+        }
+        Ok((
+            Rc::clone(&root.fs) as Rc<dyn Filesystem>,
+            source,
+            info,
+            report,
+        ))
+    }
+
     fn record_sysroot(&mut self, id: vfs::MountId) {
         self.sysroot = Some(id);
         self.owned_mount_ids.insert(id);
@@ -692,6 +751,19 @@ impl Stage1BootAttempt {
             drop(self.cloud_esp);
             rt.last_shutdown = Some(json!({"clean":false,"errno":Errno::EBUSY}));
         } else {
+            if let Some(root) = self.dm_root.take() {
+                let ctx = kernel.vfs_rt.borrow().cowfs_ctx.clone();
+                match root.fs.close_clean().await {
+                    Ok(()) => {
+                        ctx.borrow_mut().dm_root = None;
+                    }
+                    Err(e) => {
+                        kernel.vfs_rt.borrow_mut().last_shutdown =
+                            Some(json!({"clean":false,"errno":e}));
+                        result = result.and(Err(e));
+                    }
+                }
+            }
             if !self.crypt_mappers.is_empty() {
                 let dm_reg = kernel.vfs_rt.borrow().dm_reg.clone();
                 let root_cred = Cred::root();

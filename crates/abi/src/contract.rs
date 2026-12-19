@@ -124,6 +124,8 @@ pub enum FsType {
     Cloud,
     /// MIT pure-Rust single-map Merkle CoW B+tree filesystem (default `/` root and volumes).
     Cowfs,
+    /// Pure-Rust FAT32 (`vfat`) filesystem (EFI System Partitions created by `mkfs.fat`).
+    Vfat,
     /// Browser profile OPFS tree (`os-workspace`).
     Opfs,
     /// Host folder mounted via browser directory handle.
@@ -184,6 +186,7 @@ impl FsType {
         Self::NsFs,
         Self::AnonInodeFs,
         Self::Cowfs,
+        Self::Vfat,
         Self::Image,
         Self::Overlay,
         Self::Cloud,
@@ -200,6 +203,7 @@ impl FsType {
         match name {
             "cloud" => Ok(Self::Cloud),
             "cowfs" => Ok(Self::Cowfs),
+            "vfat" => Ok(Self::Vfat),
             "opfs" => Ok(Self::Opfs),
             "hostfs" => Ok(Self::HostFs),
             "helperfs" => Ok(Self::HelperFs),
@@ -224,6 +228,7 @@ impl FsType {
         match self {
             Self::Cloud => "cloud",
             Self::Cowfs => "cowfs",
+            Self::Vfat => "vfat",
             Self::Opfs => "opfs",
             Self::HostFs => "hostfs",
             Self::HelperFs => "helperfs",
@@ -251,6 +256,7 @@ impl FsType {
         match self {
             Self::Cloud => fs_magic::OS_CLOUD_MAGIC,
             Self::Cowfs => fs_magic::OS_COWFS_MAGIC,
+            Self::Vfat => fs_magic::MSDOS_SUPER_MAGIC,
             Self::Opfs | Self::HostFs | Self::HelperFs | Self::ShareFs => {
                 fs_magic::FUSE_SUPER_MAGIC
             }
@@ -276,7 +282,7 @@ impl FsType {
     /// Whether this filesystem requires no backing block device (rendered with `nodev\t` prefix
     /// in Linux `/proc/filesystems`).
     pub const fn is_nodev(self) -> bool {
-        !matches!(self, Self::Cowfs | Self::Image)
+        !matches!(self, Self::Cowfs | Self::Vfat | Self::Image)
     }
 
     /// Whether this filesystem is a kernel-internal (`kern_mount`) pseudo-filesystem that never
@@ -605,6 +611,8 @@ pub mod fs_magic {
     pub const OS_CLOUD_MAGIC: u64 = 0x4f53_434c;
     /// `"OSCW"`: MIT pure-Rust `os-cowfs` Merkle CoW B+tree volume.
     pub const OS_COWFS_MAGIC: u64 = 0x4f53_4357;
+    /// Linux `MSDOS_SUPER_MAGIC` (`vfat` / FAT32).
+    pub const MSDOS_SUPER_MAGIC: u64 = 0x0000_4d44;
 }
 
 /// ioctl(2) request numbers defined by Contract v2 for `cowfs` volumes and `/dev/vdN` devices
@@ -826,6 +834,7 @@ mod tests {
         for (name, fstype, magic, user_ok) in [
             ("cloud", FsType::Cloud, fs_magic::OS_CLOUD_MAGIC, false),
             ("cowfs", FsType::Cowfs, fs_magic::OS_COWFS_MAGIC, false),
+            ("vfat", FsType::Vfat, fs_magic::MSDOS_SUPER_MAGIC, false),
             ("opfs", FsType::Opfs, fs_magic::FUSE_SUPER_MAGIC, true),
             ("hostfs", FsType::HostFs, fs_magic::FUSE_SUPER_MAGIC, true),
             (

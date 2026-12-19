@@ -121,7 +121,7 @@ pub struct NativeHomedController {
     pub signers: TrustedHomedSignerStore,
     pub registry: HomedRegistry,
     pub active_mounts: BTreeMap<String, ActiveHomedMount>,
-    pub esp_fs: Option<crate::kernel_actor::NativeCowFs>,
+    pub esp_fs: Option<crate::kernel_actor::NativeEspVolume>,
     /// Explicitly recorded stale LUKS2 keyslot IDs bound to `(user_name, luks_uuid)` from an
     /// actual failed `HOMED_IOC_PASSWD` Phase 3 `kill_keyslot_and_put_token` (or failed Phase 2
     /// unaccepted-slot cleanup after durable old-identity rollback). Pruned exclusively on
@@ -4176,13 +4176,14 @@ impl NativeHomedController {
         let rel_path = format!("/boot/homed-keys/{key_id}.json");
         let fname = format!("{key_id}.json");
 
-        if let Some(ref esp) = self.esp_fs {
-            if esp.is_read_only() {
+        if let Some(ref esp_vol) = self.esp_fs {
+            if esp_vol.is_read_only() {
                 return Err(abi::Error::because(
                     Errno::EROFS,
                     "ESP is read-only; cannot enroll homed signer",
                 ));
             }
+            let esp = esp_vol.as_fs();
             let mut rcred = Cred::root();
             rcred.umask = 0;
             let keys_dir = match esp.lookup(&rcred, &esp.root(), "homed-keys").await {
@@ -4269,7 +4270,7 @@ impl NativeHomedController {
                 let _ = esp.unlink(&rcred, &keys_dir, &tmp_name).await;
                 return Err(abi::Error::from(e));
             }
-            esp.commit_tx_group().await.map_err(abi::Error::from)?;
+            esp_vol.commit().await.map_err(abi::Error::from)?;
         } else {
             ensure_dir_0755_root_no_symlink(vfs, "/boot/homed-keys").await?;
             let existing = vfs

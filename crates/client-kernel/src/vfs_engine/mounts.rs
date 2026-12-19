@@ -55,6 +55,7 @@ impl Kernel {
                 ("/sysroot", Some("tmpfs")) => Some(vfs::FsType::TmpFs),
                 ("/sysroot", Some("cloud")) => Some(vfs::FsType::Cloud),
                 ("/sysroot/boot", Some("cowfs")) => Some(vfs::FsType::Cowfs),
+                ("/sysroot/boot", Some("vfat")) => Some(vfs::FsType::Vfat),
                 ("/sysroot/home", Some("cowfs")) => Some(vfs::FsType::Cowfs),
                 ("/sysroot/usr", Some("image")) => Some(vfs::FsType::Image),
                 ("/sysroot/tmp", Some("tmpfs")) => Some(vfs::FsType::TmpFs),
@@ -132,6 +133,9 @@ impl Kernel {
                             vfs::FsType::TmpFs => sf.f_type == abi::contract::fs_magic::TMPFS_MAGIC,
                             vfs::FsType::Cloud => {
                                 sf.f_type == abi::contract::fs_magic::OS_CLOUD_MAGIC
+                            }
+                            vfs::FsType::Vfat => {
+                                sf.f_type == abi::contract::fs_magic::MSDOS_SUPER_MAGIC
                             }
                             _ => false,
                         })

@@ -78,6 +78,7 @@ pub const FHS_BOOTSTRAP_DIRS: &[(&str, u16)] = &[
     ("mnt/sysroots", 0o755),
     ("opt", 0o755),
     ("opt/private", 0o755),
+    (".extra", 0o755),
 ];
 
 /// Standard usr-merge compatibility symlinks created at the target root.

@@ -11,11 +11,69 @@ use vfs::memfs::MemFs;
 use vfs::{Cred, FileType, Filesystem, FsId, FsType, MountBacking, MountFlags, StartAnchor};
 
 impl KernelActor {
+    /// Open a subvolume view (`@var`, `@home`, `@root`) from the active root CowFS — whether
+    /// backed by SQLite `root_cowfs`, an unlocked LUKS2 `dm-crypt` root (`dm_cowfs_mounts`), or
+    /// a raw GPT partition root (`raw_cowfs_mounts`).
+    fn open_root_subvol_backing(&self, subvol: &str) -> Option<(Rc<MountBacking>, String, bool)> {
+        if let Some(ref root_cf) = *self.root_cowfs.borrow()
+            && root_cf.has_subvol(subvol)
+            && let Ok(view) = root_cf.open_subvol_view(subvol)
+        {
+            let dev = Rc::new(cowfs_volume_device_for_subvol(Rc::clone(root_cf), subvol));
+            let ro_sub = root_cf.is_read_only();
+            let backing = Rc::new(
+                MountBacking::new(view, FsType::Cowfs)
+                    .with_ceilings(ro_sub, false)
+                    .with_volume_device(dev),
+            );
+            return Some((backing, format!("volume:{}", root_cf.volume_id().0), ro_sub));
+        }
+        let target_uuid = self.root_volume_uuid.borrow().clone()?;
+        if let Some(dm_cf) = self
+            .dm_cowfs_mounts
+            .borrow()
+            .iter()
+            .find(|cf| cf.volume_id().0 == target_uuid)
+            .cloned()
+            && dm_cf.has_subvol(subvol)
+            && let Ok(view) = dm_cf.open_subvol_view(subvol)
+        {
+            let dev = Rc::new(cowfs_volume_device_for_subvol(Rc::clone(&dm_cf), subvol));
+            let ro_sub = dm_cf.is_read_only();
+            let backing = Rc::new(
+                MountBacking::new(view, FsType::Cowfs)
+                    .with_ceilings(ro_sub, false)
+                    .with_volume_device(dev),
+            );
+            return Some((backing, format!("volume:{}", dm_cf.volume_id().0), ro_sub));
+        }
+        if let Some(raw_cf) = self
+            .raw_cowfs_mounts
+            .borrow()
+            .iter()
+            .find(|cf| cf.volume_id().0 == target_uuid)
+            .cloned()
+            && raw_cf.has_subvol(subvol)
+            && let Ok(view) = raw_cf.open_subvol_view(subvol)
+        {
+            let dev = Rc::new(cowfs_volume_device_for_subvol(Rc::clone(&raw_cf), subvol));
+            let ro_sub = raw_cf.is_read_only();
+            let backing = Rc::new(
+                MountBacking::new(view, FsType::Cowfs)
+                    .with_ceilings(ro_sub, false)
+                    .with_volume_device(dev),
+            );
+            return Some((backing, format!("volume:{}", raw_cf.volume_id().0), ro_sub));
+        }
+        None
+    }
+
     pub(super) async fn apply_stage2_amutable_layout(&mut self) -> vfs::Result<()> {
         // Synthetic unit tests (e.g. `r6-b1-test`) construct bare `KernelActor` with no release,
         // no root `CowFs`, and no captured base `/etc`; skip Amutable Stage 2 layout mounts there.
         if self.release.is_none()
             && self.root_cowfs.borrow().is_none()
+            && self.root_block_fs.borrow().is_none()
             && self.ext.base_etc.is_none()
         {
             return Ok(());
@@ -25,27 +83,32 @@ impl KernelActor {
         let mut root_cred = Cred::root();
         root_cred.umask = 0;
         let root_cf_opt = self.root_cowfs.borrow().clone();
+        let root_block_opt = self.root_block_fs.borrow().clone();
         let root_uuid_opt = self.root_volume_uuid.borrow().clone();
 
         // 1. Capture raw immutable base `/etc`, `/opt`, and `/usr` layers BEFORE any Stage 2
-        //    overlay or extension mounts. Prefer raw `root_cowfs` handles for `/etc` and `/opt`
-        //    so even if Stage 1 `early_init` already mounted an `/etc` `OverlayFs` (e.g. volatile
-        //    mode), `base_etc` stays the genuine unlayered RO base layer (depth 0)!
-        if let Some(ref root_cf) = root_cf_opt {
+        //    overlay or extension mounts. Prefer raw root handles (`root_cowfs` or `root_block_fs`)
+        //    for `/etc` and `/opt` so even if Stage 1 `early_init` already mounted an `/etc`
+        //    `OverlayFs` (e.g. volatile mode), `base_etc` stays the genuine unlayered RO base layer!
+        let base_root_fs: Option<Rc<dyn Filesystem>> = root_cf_opt
+            .as_ref()
+            .map(|cf| Rc::clone(cf) as Rc<dyn Filesystem>)
+            .or(root_block_opt);
+        if let Some(ref root_fs) = base_root_fs {
             if self.ext.base_etc.is_none()
-                && let Ok(ent) = root_cf.lookup(&root_cred, &root_cf.root(), "etc").await
+                && let Ok(ent) = root_fs.lookup(&root_cred, &root_fs.root(), "etc").await
             {
                 self.ext.base_etc = Some(vfs::OverlayLayer {
-                    fs: Rc::clone(root_cf) as Rc<dyn Filesystem>,
+                    fs: Rc::clone(root_fs),
                     root: ent.handle,
                     label: "base:/etc".into(),
                 });
             }
             if self.ext.base_opt.is_none()
-                && let Ok(ent) = root_cf.lookup(&root_cred, &root_cf.root(), "opt").await
+                && let Ok(ent) = root_fs.lookup(&root_cred, &root_fs.root(), "opt").await
             {
                 self.ext.base_opt = Some(vfs::OverlayLayer {
-                    fs: Rc::clone(root_cf) as Rc<dyn Filesystem>,
+                    fs: Rc::clone(root_fs),
                     root: ent.handle,
                     label: "base:/opt".into(),
                 });
@@ -322,17 +385,9 @@ impl KernelActor {
                         )
                         .await?;
                     self.cowfs_mounts.borrow_mut().push(fs);
-                } else if let Some(ref root_cf) = root_cf_opt
-                    && root_cf.has_subvol("@var")
-                    && let Ok(view) = root_cf.open_subvol_view("@var")
+                } else if let Some((backing, source, ro_sub)) =
+                    self.open_root_subvol_backing("@var")
                 {
-                    let dev = Rc::new(cowfs_volume_device_for_subvol(Rc::clone(root_cf), "@var"));
-                    let ro_sub = root_cf.is_read_only();
-                    let backing = Rc::new(
-                        MountBacking::new(view, FsType::Cowfs)
-                            .with_ceilings(ro_sub, false)
-                            .with_volume_device(dev),
-                    );
                     let _ = self
                         .vfs
                         .mount_on_namespace(
@@ -340,7 +395,7 @@ impl KernelActor {
                             &root_cred,
                             backing,
                             None,
-                            &format!("volume:{}", root_cf.volume_id().0),
+                            &source,
                             "/var",
                             MountFlags {
                                 rdonly: ro_sub,
@@ -408,18 +463,9 @@ impl KernelActor {
                         .await
                         .is_ok_and(|s| s.dev != root_dev);
                     if !home_mounted
-                        && let Some(ref root_cf) = root_cf_opt
-                        && root_cf.has_subvol("@home")
-                        && let Ok(view) = root_cf.open_subvol_view("@home")
+                        && let Some((backing, source, ro_sub)) =
+                            self.open_root_subvol_backing("@home")
                     {
-                        let dev =
-                            Rc::new(cowfs_volume_device_for_subvol(Rc::clone(root_cf), "@home"));
-                        let ro_sub = root_cf.is_read_only();
-                        let backing = Rc::new(
-                            MountBacking::new(view, FsType::Cowfs)
-                                .with_ceilings(ro_sub, false)
-                                .with_volume_device(dev),
-                        );
                         let _ = self
                             .vfs
                             .mount_on_namespace(
@@ -427,7 +473,7 @@ impl KernelActor {
                                 &root_cred,
                                 backing,
                                 None,
-                                &format!("volume:{}", root_cf.volume_id().0),
+                                &source,
                                 "/home",
                                 MountFlags {
                                     rdonly: ro_sub,
@@ -457,17 +503,8 @@ impl KernelActor {
                     .statat(1, StartAnchor::Root, "/root", false)
                     .await
                     .is_ok()
-                && let Some(ref root_cf) = root_cf_opt
-                && root_cf.has_subvol("@root")
-                && let Ok(view) = root_cf.open_subvol_view("@root")
+                && let Some((backing, source, ro_sub)) = self.open_root_subvol_backing("@root")
             {
-                let dev = Rc::new(cowfs_volume_device_for_subvol(Rc::clone(root_cf), "@root"));
-                let ro_sub = root_cf.is_read_only();
-                let backing = Rc::new(
-                    MountBacking::new(view, FsType::Cowfs)
-                        .with_ceilings(ro_sub, false)
-                        .with_volume_device(dev),
-                );
                 let _ = self
                     .vfs
                     .mount_on_namespace(
@@ -475,7 +512,7 @@ impl KernelActor {
                         &root_cred,
                         backing,
                         None,
-                        &format!("volume:{}", root_cf.volume_id().0),
+                        &source,
                         "/root",
                         MountFlags {
                             rdonly: ro_sub,
@@ -875,21 +912,25 @@ impl KernelActor {
 
         // 1. Capture unlayered base `/sysroot/etc` & `/sysroot/opt` directly before any overlay!
         let root_cf_opt = self.root_cowfs.borrow().clone();
-        if let Some(ref root_cf) = root_cf_opt {
+        let base_root_fs: Option<Rc<dyn Filesystem>> = root_cf_opt
+            .as_ref()
+            .map(|cf| Rc::clone(cf) as Rc<dyn Filesystem>)
+            .or_else(|| self.root_block_fs.borrow().clone());
+        if let Some(ref root_fs) = base_root_fs {
             if self.ext.base_etc.is_none()
-                && let Ok(ent) = root_cf.lookup(&root_cred, &root_cf.root(), "etc").await
+                && let Ok(ent) = root_fs.lookup(&root_cred, &root_fs.root(), "etc").await
             {
                 self.ext.base_etc = Some(vfs::OverlayLayer {
-                    fs: Rc::clone(root_cf) as Rc<dyn Filesystem>,
+                    fs: Rc::clone(root_fs),
                     root: ent.handle,
                     label: "base:/etc".into(),
                 });
             }
             if self.ext.base_opt.is_none()
-                && let Ok(ent) = root_cf.lookup(&root_cred, &root_cf.root(), "opt").await
+                && let Ok(ent) = root_fs.lookup(&root_cred, &root_fs.root(), "opt").await
             {
                 self.ext.base_opt = Some(vfs::OverlayLayer {
-                    fs: Rc::clone(root_cf) as Rc<dyn Filesystem>,
+                    fs: Rc::clone(root_fs),
                     root: ent.handle,
                     label: "base:/opt".into(),
                 });

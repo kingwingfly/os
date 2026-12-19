@@ -27,6 +27,7 @@ pub use remote::{
     RemoteVolumeTransport,
 };
 pub mod send_recv;
+pub mod vfat;
 
 pub use archive_pack::{
     ArchiveHeadStore, ArchivePackStore, CowPackEntry, CowPackEntryKind, CowPackLimits,
@@ -132,3 +133,4 @@ pub use send_recv::{
     FileRefSink, FileRefSource, ReceiveTarget, SliceSource, StreamSink, StreamSource, VecSink,
     receive_snapshot, send_snapshot, send_snapshot_with_crypto,
 };
+pub use vfat::{FAT32_MAX_CLUSTERS, FAT32_MIN_CLUSTERS, VfatBpb, VfatFs};

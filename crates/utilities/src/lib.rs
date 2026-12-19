@@ -11,6 +11,7 @@ use std::io::{self, BufRead, Read as _, Write};
 use std::path::Path;
 use zeroize::Zeroizing;
 
+pub mod appctl;
 pub mod bless_boot;
 pub mod btrfs;
 pub mod cfdisk;

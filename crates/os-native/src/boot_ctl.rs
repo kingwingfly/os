@@ -5,7 +5,7 @@
 
 use crate::dev_backend::{atomic_replace, fill_os_random};
 use crate::errno::io_err_to_abi;
-use crate::kernel_actor::NativeCowFs;
+use crate::kernel_actor::{NativeCowFs, NativeEspVolume};
 use abi::Errno;
 use abi::boot::{
     ACTIVE_BOOT_ENTRY_PATH, ActiveBootEntry, BOOT_POLICY_PATH, BlsEntrySource, LockedBootPolicy,
@@ -346,7 +346,7 @@ pub fn merge_boot_state_with_esp(host: &mut BootStateStore, esp: &BootStateStore
 // ============================================================================
 
 async fn read_esp_file_bounded(
-    esp: &NativeCowFs,
+    esp: &dyn Filesystem,
     rel_parts: &[&str],
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
@@ -387,14 +387,15 @@ async fn read_esp_file_bounded(
 }
 
 async fn write_esp_file_best_effort(
-    esp: &NativeCowFs,
+    esp_vol: &NativeEspVolume,
     parent_parts: &[&str],
     name: &str,
     bytes: &[u8],
 ) {
-    if esp.is_read_only() {
+    if esp_vol.is_read_only() {
         return;
     }
+    let esp = esp_vol.as_fs();
     let mut cred = Cred::root();
     cred.umask = 0;
     let mut dir = esp.root();
@@ -439,7 +440,7 @@ async fn write_esp_file_best_effort(
             .await
             .is_ok()
     {
-        let _ = esp.commit_tx_group().await;
+        let _ = esp_vol.commit().await;
         return;
     }
     let _ = esp.unlink(&cred, &dir, &tmp).await;
@@ -447,7 +448,7 @@ async fn write_esp_file_best_effort(
 
 /// Best-effort read of `/boot/loader/boot-state.json` from the native ESP (returns `None` if
 /// absent or invalid).
-pub async fn read_esp_boot_state(esp: &NativeCowFs) -> Option<BootStateStore> {
+pub async fn read_esp_boot_state(esp: &dyn Filesystem) -> Option<BootStateStore> {
     let raw = read_esp_file_bounded(esp, &["loader", "boot-state.json"], MAX_BOOT_CTL_IOCTL_BYTES)
         .await?;
     let store: BootStateStore = serde_json::from_slice(&raw).ok()?;
@@ -457,7 +458,7 @@ pub async fn read_esp_boot_state(esp: &NativeCowFs) -> Option<BootStateStore> {
 
 /// Best-effort read of `/boot/os-security-state.json` from the native ESP (returns `None` if
 /// absent or invalid).
-pub async fn read_esp_security_state(esp: &NativeCowFs) -> Option<SecurityStateRecord> {
+pub async fn read_esp_security_state(esp: &dyn Filesystem) -> Option<SecurityStateRecord> {
     let raw =
         read_esp_file_bounded(esp, &["os-security-state.json"], MAX_BOOT_CTL_IOCTL_BYTES).await?;
     let rec: SecurityStateRecord = serde_json::from_slice(&raw).ok()?;
@@ -468,7 +469,7 @@ pub async fn read_esp_security_state(esp: &NativeCowFs) -> Option<SecurityStateR
 /// Best-effort write-through of `BootStateStore` to `/boot/loader/boot-state.json` when local ESP
 /// is writable and not in volatile mode (`EROFS` / `EBUSY` strictly non-fatal).
 pub async fn try_write_esp_boot_state(
-    esp: &NativeCowFs,
+    esp: &NativeEspVolume,
     store: &BootStateStore,
     volatile_mode: bool,
 ) {
@@ -483,7 +484,7 @@ pub async fn try_write_esp_boot_state(
 /// Best-effort write-through of `SecurityStateRecord` to `/boot/os-security-state.json` when local
 /// ESP is writable and not in volatile mode (`EROFS` / `EBUSY` strictly non-fatal).
 pub async fn try_write_esp_security_state(
-    esp: &NativeCowFs,
+    esp: &NativeEspVolume,
     rec: &SecurityStateRecord,
     volatile_mode: bool,
 ) {
@@ -877,7 +878,7 @@ pub struct NativeBootCtlController {
     pub security_state: SecurityStateRecord,
     pub trusted_anchor: Option<Trust>,
     pub trusted_anchor_raw: Option<Vec<u8>>,
-    pub esp_fs: Option<NativeCowFs>,
+    pub esp_fs: Option<NativeEspVolume>,
     pub soft_reboot_count: u64,
     pub factory_reset_pending: bool,
     pub soft_reboot_plan: Option<NativeSoftRebootPlan>,

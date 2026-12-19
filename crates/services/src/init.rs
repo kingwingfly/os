@@ -2686,6 +2686,7 @@ mod helpers {
         norm_target: &str,
         entry: &abi::boot::FstabEntry,
         opts: &abi::boot::FstabOptions,
+        mounted_fstypes: &BTreeMap<String, String>,
     ) -> bool {
         let is_bind = (opts.mount_flags & abi::mount_flags::MS_BIND) != 0;
         let is_remount = (opts.mount_flags & abi::mount_flags::MS_REMOUNT) != 0;
@@ -2695,8 +2696,13 @@ mod helpers {
         match norm_target {
             "/" => matches!(entry.vfstype.as_str(), "cowfs" | "cloudfs" | "tmpfs"),
             "/boot" => {
-                entry.vfstype == "cowfs"
-                    && entry.spec == format!("UUID={}", abi::boot::ESP_VOLUME_ID)
+                (entry.vfstype == "cowfs"
+                    && entry.spec == format!("UUID={}", abi::boot::ESP_VOLUME_ID))
+                    || (matches!(entry.vfstype.as_str(), "vfat" | "cowfs")
+                        && mounted_fstypes.get("/boot").map(String::as_str)
+                            == Some(entry.vfstype.as_str())
+                        && (entry.spec.starts_with("UUID=")
+                            || entry.spec.starts_with("PARTUUID=")))
             }
             "/usr" => {
                 entry.vfstype == "image" && (opts.mount_flags & abi::mount_flags::MS_RDONLY) != 0
@@ -2823,7 +2829,8 @@ mod helpers {
             if is_remount {
                 return Err("EPERM: remounting locked system path is forbidden");
             }
-            let is_canonical = is_canonical_default_system_fstab_entry(&norm_target, entry, opts);
+            let is_canonical =
+                is_canonical_default_system_fstab_entry(&norm_target, entry, opts, mounted_fstypes);
             let allowed_existing = already_mounted.contains(&norm_target) && is_canonical;
             let allowed_embedded_esp = norm_target == abi::boot::BOOT_DIR
                 && is_canonical

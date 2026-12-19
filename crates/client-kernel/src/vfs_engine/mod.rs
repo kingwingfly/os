@@ -758,6 +758,7 @@ pub(crate) struct CowfsMountTrack {
 
 #[derive(Default)]
 pub(crate) struct CowfsMountContext {
+    pub(crate) dm_root: Option<Rc<crate::linux_boot::DmBootRoot>>,
     pub(crate) store: Option<Rc<crate::cowfs_bridge::JsCowfsStore>>,
     pub(crate) active_volumes: HashMap<
         String,

@@ -31,7 +31,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 fn usage() -> &'static str {
     "os-native — Standalone headless native OS host (Contract v2 / HostAdapter v2)\n\n\
      USAGE:\n\
-       os-native run --bundle <DIR> --state <DIR> [--trust <EXTERNAL_FILE> | --allow-unsigned-dev] [--tpm2-device <auto|/dev/tpmrm0|swtpm:...|sim|sim:FILE>] [--varlink-tls-listen <ADDR> --varlink-tls-cert <PEM> --varlink-tls-key <PEM> --varlink-iam-config <JSON>] [--net-policy <JSON|FILE>] [--net-allow-loopback-test <ADDR,...>] [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [OPTIONS]\n\
+       os-native run --bundle <DIR> --state <DIR> [--disk-image <RAW_GPT_IMG>] [--luks-key-file <FILE>] [--trust <EXTERNAL_FILE> | --allow-unsigned-dev] [--tpm2-device <auto|/dev/tpmrm0|swtpm:...|sim|sim:FILE>] [--varlink-tls-listen <ADDR> --varlink-tls-cert <PEM> --varlink-tls-key <PEM> --varlink-iam-config <JSON>] [--net-policy <JSON|FILE>] [--net-allow-loopback-test <ADDR,...>] [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [OPTIONS]\n\
        os-native attach --target <unix://...|tcp://...|ws://...> (--token <TOK> | --token-file <FILE>) [--host-key-pin <96-HEX>] [--known-hosts <FILE>] [--seat <N>] [--spawn]\n\
        os-native exec --target <...> (--token <TOK> | --token-file <FILE>) [--host-key-pin <96-HEX>] [--known-hosts <FILE>] [--cwd <DIR>] -- <CMD> [ARGS...]\n\
        os-native token create --state <DIR> [--uid <N>] [--label <STR>] [--seats <0,1>] [--no-exec] [--ttl <SECS>] [--json]\n\
@@ -118,6 +118,8 @@ async fn async_main(args: Vec<String>) -> i32 {
 async fn cmd_run(args: &[String]) -> Result<i32, String> {
     let mut bundle_dir: Option<PathBuf> = None;
     let mut state_dir: Option<PathBuf> = None;
+    let mut disk_image: Option<PathBuf> = None;
+    let mut luks_key_files: Vec<PathBuf> = Vec::new();
     let mut trust_path: Option<PathBuf> = None;
     let mut allow_unsigned_dev = false;
     let mut listen: Option<SocketAddr> = None;
@@ -158,6 +160,12 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         match args[i].as_str() {
             "--bundle" => bundle_dir = Some(PathBuf::from(next_arg(args, &mut i, "--bundle")?)),
             "--state" => state_dir = Some(PathBuf::from(next_arg(args, &mut i, "--state")?)),
+            "--disk-image" => {
+                disk_image = Some(PathBuf::from(next_arg(args, &mut i, "--disk-image")?));
+            }
+            "--luks-key-file" => {
+                luks_key_files.push(PathBuf::from(next_arg(args, &mut i, "--luks-key-file")?));
+            }
             "--trust" => trust_path = Some(PathBuf::from(next_arg(args, &mut i, "--trust")?)),
             "--allow-unsigned-dev" => allow_unsigned_dev = true,
             "--listen" => {
@@ -331,6 +339,26 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     };
 
     let mut boot_cfg = NativeBootConfig::new(bundle_dir, state_dir.clone());
+    boot_cfg.disk_image = disk_image;
+    for key_path in luks_key_files {
+        let meta = std::fs::symlink_metadata(&key_path)
+            .map_err(|e| format!("stat --luks-key-file {}: {e}", key_path.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "--luks-key-file {} must be a regular file",
+                key_path.display()
+            ));
+        }
+        if meta.len() == 0 || meta.len() > 64 * 1024 {
+            return Err(format!(
+                "--luks-key-file {} size must be 1..=65536 bytes",
+                key_path.display()
+            ));
+        }
+        let raw = std::fs::read(&key_path)
+            .map_err(|e| format!("read --luks-key-file {}: {e}", key_path.display()))?;
+        boot_cfg = boot_cfg.with_luks_passphrase(raw);
+    }
     boot_cfg.tpm2_device = resolve_tpm2_device_spec(tpm2_device_flag.as_deref());
     boot_cfg.trust_path = trust_path;
     boot_cfg.allow_unsigned_dev = allow_unsigned_dev;
