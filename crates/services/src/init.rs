@@ -2180,13 +2180,13 @@ mod helpers {
     }
 
     /// Compute `(parent_cgroup, unit_cgroup)` for system PID 1 (`/services/<unit>`) or per-user
-    /// managers (`/user/services-<uid>/<unit>`).
+    /// managers (`/user/slice-<uid>/services/<unit>`).
     pub fn service_cgroup_paths(is_system: bool, manager_uid: u32, unit: &str) -> (String, String) {
         let seg = sanitize_cgroup_unit_name(unit);
         if is_system {
             ("/services".into(), format!("/services/{seg}"))
         } else {
-            let parent = format!("/user/services-{manager_uid}");
+            let parent = format!("/user/slice-{manager_uid}/services");
             let child = format!("{parent}/{seg}");
             (parent, child)
         }
@@ -2228,6 +2228,146 @@ mod helpers {
         fn create(&mut self, path: &str, process_lifetime: bool) -> Result<(), abi::Error>;
         fn set(&mut self, path: &str, key: &str, value: &str) -> Result<(), abi::Error>;
         fn remove(&mut self, path: &str) -> Result<(), abi::Error>;
+        fn chown_cgroup(&mut self, _path: &str, _uid: u32, _gid: u32) -> Result<(), abi::Error> {
+            Ok(())
+        }
+        fn owner_uid(&mut self, _path: &str) -> Result<Option<u32>, abi::Error> {
+            Ok(None)
+        }
+    }
+
+    /// Compute `(root_slice, delegated_services, init_scope)` for a per-user
+    /// `user-session@<uid>.service` manager (`init --user <uid>`).
+    ///
+    /// Session-wide `ResourceLimits` live strictly on the **root-owned** ancestor
+    /// `/user/slice-<uid>` (never `chown`ed to `<uid>`) so neither `init --user <uid>` nor any
+    /// sibling user service under `/user/slice-<uid>/services/<unit>` can weaken or escape the
+    /// session's hierarchical limits. Only `/user/slice-<uid>/services` and
+    /// `/user/slice-<uid>/services/init.scope` are delegated (`chown`ed) to `<uid>:<gid>`.
+    pub fn delegated_user_session_cgroup_paths(target_uid: u32) -> (String, String, String) {
+        let slice = format!("/user/slice-{target_uid}");
+        let services = format!("{slice}/services");
+        let scope = format!("{services}/init.scope");
+        (slice, services, scope)
+    }
+
+    /// Create the root-controlled `/user/slice-<uid>` session slice (applying `limits` there) and
+    /// delegate `/user/slice-<uid>/services` + `/user/slice-<uid>/services/init.scope` to
+    /// `target_uid:target_gid` for PID 1 spawning `user-session@<uid>.service` (`target_uid != 0`).
+    /// Fails closed if `/user/slice-<uid>` is owned by any non-root UID or if the delegated subtree
+    /// is owned by another non-root UID.
+    pub fn setup_delegated_user_session_cgroup(
+        ops: &mut impl CgroupOps,
+        target_uid: u32,
+        target_gid: u32,
+        limits: &ResourceLimits,
+    ) -> Result<String, String> {
+        let (slice, services, scope) = delegated_user_session_cgroup_paths(target_uid);
+        let created_slice = match ops.create(&slice, false) {
+            Ok(()) => true,
+            Err(err) if err.errno == Errno::EEXIST => {
+                if let Some(existing_owner) = ops
+                    .owner_uid(&slice)
+                    .map_err(|e| format!("cgroup stat {slice}: {e}"))?
+                    && existing_owner != 0
+                {
+                    return Err(format!(
+                        "cgroup {slice} owned by non-root uid {existing_owner} (expected 0)"
+                    ));
+                }
+                false
+            }
+            Err(err) => return Err(format!("cgroup create {slice}: {err}")),
+        };
+        let _ = ops.set(
+            &slice,
+            "cgroup.subtree_control",
+            "+cpu +io +memory +pids +devices",
+        );
+        for (key, value) in resource_limit_controls(limits) {
+            if let Err(err) = ops.set(&slice, key, &value) {
+                if created_slice {
+                    let _ = ops.remove(&slice);
+                }
+                return Err(format!("cgroup set {slice} {key}={value}: {err}"));
+            }
+        }
+
+        let created_services = match ops.create(&services, false) {
+            Ok(()) => true,
+            Err(err) if err.errno == Errno::EEXIST => {
+                if let Some(existing_owner) = ops
+                    .owner_uid(&services)
+                    .map_err(|e| format!("cgroup stat {services}: {e}"))?
+                    && existing_owner != 0
+                    && existing_owner != target_uid
+                {
+                    return Err(format!(
+                        "cgroup {services} owned by unexpected uid {existing_owner} (expected {target_uid})"
+                    ));
+                }
+                false
+            }
+            Err(err) => {
+                if created_slice {
+                    let _ = ops.remove(&slice);
+                }
+                return Err(format!("cgroup create {services}: {err}"));
+            }
+        };
+        let _ = ops.set(
+            &services,
+            "cgroup.subtree_control",
+            "+cpu +io +memory +pids +devices",
+        );
+        if let Err(err) = ops.chown_cgroup(&services, target_uid, target_gid) {
+            if created_services {
+                let _ = ops.remove(&services);
+            }
+            if created_slice {
+                let _ = ops.remove(&slice);
+            }
+            return Err(format!("cgroup chown {services}: {err}"));
+        }
+
+        let created_scope = match ops.create(&scope, false) {
+            Ok(()) => true,
+            Err(err) if err.errno == Errno::EEXIST => {
+                if let Some(existing_owner) = ops
+                    .owner_uid(&scope)
+                    .map_err(|e| format!("cgroup stat {scope}: {e}"))?
+                    && existing_owner != 0
+                    && existing_owner != target_uid
+                {
+                    return Err(format!(
+                        "cgroup {scope} owned by unexpected uid {existing_owner} (expected {target_uid})"
+                    ));
+                }
+                false
+            }
+            Err(err) => {
+                if created_services {
+                    let _ = ops.remove(&services);
+                }
+                if created_slice {
+                    let _ = ops.remove(&slice);
+                }
+                return Err(format!("cgroup create {scope}: {err}"));
+            }
+        };
+        if let Err(err) = ops.chown_cgroup(&scope, target_uid, target_gid) {
+            if created_scope {
+                let _ = ops.remove(&scope);
+            }
+            if created_services {
+                let _ = ops.remove(&services);
+            }
+            if created_slice {
+                let _ = ops.remove(&slice);
+            }
+            return Err(format!("cgroup chown {scope}: {err}"));
+        }
+        Ok(scope)
     }
 
     /// Create and configure the cgroup for a service with declared `ResourceLimits`.
@@ -2240,10 +2380,30 @@ mod helpers {
         limits: &ResourceLimits,
     ) -> Result<String, String> {
         let (parent, cg_path) = service_cgroup_paths(is_system, manager_uid, unit);
-        if let Err(err) = ops.create(&parent, false)
-            && err.errno != Errno::EEXIST
-        {
-            return Err(format!("cgroup create {parent}: {err}"));
+        match ops.create(&parent, false) {
+            Ok(()) => {}
+            Err(err) if err.errno == Errno::EEXIST => {}
+            Err(err) if !is_system && err.errno == Errno::ENOENT => {
+                // Standalone `init --user <uid>` started outside PID 1 delegation: bootstrap the
+                // intermediate `/user/slice-<uid>` parent before creating `/user/slice-<uid>/services`.
+                let slice = format!("/user/slice-{manager_uid}");
+                if let Err(slice_err) = ops.create(&slice, false)
+                    && slice_err.errno != Errno::EEXIST
+                {
+                    return Err(format!("cgroup create {slice}: {slice_err}"));
+                }
+                let _ = ops.set(
+                    &slice,
+                    "cgroup.subtree_control",
+                    "+cpu +io +memory +pids +devices",
+                );
+                if let Err(retry_err) = ops.create(&parent, false)
+                    && retry_err.errno != Errno::EEXIST
+                {
+                    return Err(format!("cgroup create {parent}: {retry_err}"));
+                }
+            }
+            Err(err) => return Err(format!("cgroup create {parent}: {err}")),
         }
         // Best-effort enable controllers on the service slice parent so nested limits apply.
         let _ = ops.set(
@@ -3156,8 +3316,8 @@ mod runtime {
         load_units_from_dir, lookup_passwd_uid_gid, prepare_user_runtime_dir,
         read_enabled_overrides, read_to_string_bounded, repair_existing_system_enabled_dir,
         resolve_service_uid_gid, run_stage2_auto_merge_after_local_fstab,
-        run_stage2_auto_merge_after_netdev_fstab, service_control_clients, setup_service_cgroup,
-        unmount_shutdown_targets,
+        run_stage2_auto_merge_after_netdev_fstab, service_control_clients,
+        setup_delegated_user_session_cgroup, setup_service_cgroup, unmount_shutdown_targets,
     };
     use crate::notify::{Notification, notify_socket_ready};
     use abi::{Call, CgroupLifetime, Creds, Errno};
@@ -3362,6 +3522,30 @@ mod runtime {
             .map_err(|e| abi::Error::because(Errno::EIO, e.to_string()))?;
             reply.results.remove(0).into_result().map(|_| ())
         }
+
+        fn chown_cgroup(&mut self, path: &str, uid: u32, gid: u32) -> Result<(), abi::Error> {
+            let fs_path = format!("/sys/fs/cgroup{}", path);
+            let mut reply = os_posix::batch(&[Call::Chown {
+                path: fs_path,
+                uid: Some(uid),
+                gid: Some(gid),
+                nofollow: true,
+            }])
+            .map_err(|e| abi::Error::because(Errno::EIO, e.to_string()))?;
+            reply.results.remove(0).into_result().map(|_| ())
+        }
+
+        fn owner_uid(&mut self, path: &str) -> Result<Option<u32>, abi::Error> {
+            let fs_path = format!("/sys/fs/cgroup{}", path);
+            match os_posix::stat(Path::new(&fs_path), false) {
+                Ok(st) => Ok(Some(st.uid)),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(abi::Error::because(
+                    os_posix::errno_of(&err).unwrap_or(Errno::EIO),
+                    err.to_string(),
+                )),
+            }
+        }
     }
 
     fn apply_enabled_file(path: &Path, graph: &mut UnitGraph, failed: &mut FailedUnits) {
@@ -3512,7 +3696,9 @@ mod runtime {
                     }
                     // Finding #17: Before PID 1 spawns `user-session@<uid>.service`, create and
                     // verify the UID-owned `0700` `/run/user/<uid>` directory so the per-user
-                    // manager can bind its sockets cleanly after dropping privileges.
+                    // manager can bind its sockets cleanly after dropping privileges, and capture
+                    // `(uid, gid)` so its cgroup subtree can be delegated to that UID.
+                    let mut delegated_user_session: Option<(u32, u32)> = None;
                     if scope.is_system
                         && unit.starts_with("user-session@")
                         && let Some(ref user_spec) = spec.grant.user
@@ -3522,22 +3708,34 @@ mod runtime {
                             .and_then(|passwd| lookup_passwd_uid_gid(&passwd, user_spec))
                             .and_then(|(uid, gid)| {
                                 let mut ops = OsRuntimeOps;
-                                prepare_user_runtime_dir(&mut ops, uid, gid)
+                                prepare_user_runtime_dir(&mut ops, uid, gid)?;
+                                Ok((uid, gid))
                             });
-                        if let Err(err) = prep {
-                            eprintln!("init: {unit}: prepare user runtime dir: {err}");
-                            let _ = manager.on_spawn_failed(
-                                &unit,
-                                &format!("prepare user runtime dir: {err}"),
-                                now_ms,
-                            );
-                            continue;
+                        match prep {
+                            Ok((uid, gid)) => {
+                                if uid != 0 {
+                                    delegated_user_session = Some((uid, gid));
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("init: {unit}: prepare user runtime dir: {err}");
+                                let _ = manager.on_spawn_failed(
+                                    &unit,
+                                    &format!("prepare user runtime dir: {err}"),
+                                    now_ms,
+                                );
+                                continue;
+                            }
                         }
                     }
 
                     // Place every managed service into its dedicated cgroup v2 subtree.
                     // Finding #19: Enforce declared cgroup v2 resource limits fail-closed
                     // instead of silently dropping limits if cgroup setup fails.
+                    // For `user-session@<uid>.service` (`uid != 0`), enforce session limits on the
+                    // root-owned `/user/slice-<uid>` ancestor and delegate `/user/slice-<uid>/services`
+                    // + `/user/slice-<uid>/services/init.scope` to `<uid>:<gid>` so `init --user <uid>`
+                    // can place its own services underneath without escaping or modifying session limits.
                     let cgroup_path = {
                         let mut ops = OsRuntimeOps;
                         let declared_limits = spec
@@ -3546,16 +3744,28 @@ mod runtime {
                             .as_ref()
                             .filter(|limits| !limits.is_empty());
                         let effective_limits = declared_limits.cloned().unwrap_or_default();
-                        match setup_service_cgroup(
-                            &mut ops,
-                            scope.is_system,
-                            manager.manager_uid(),
-                            &unit,
-                            &effective_limits,
-                        ) {
+                        let setup_res = if let Some((target_uid, target_gid)) =
+                            delegated_user_session
+                        {
+                            setup_delegated_user_session_cgroup(
+                                &mut ops,
+                                target_uid,
+                                target_gid,
+                                &effective_limits,
+                            )
+                        } else {
+                            setup_service_cgroup(
+                                &mut ops,
+                                scope.is_system,
+                                manager.manager_uid(),
+                                &unit,
+                                &effective_limits,
+                            )
+                        };
+                        match setup_res {
                             Ok(path) => Some(path),
                             Err(err) => {
-                                if declared_limits.is_some() {
+                                if declared_limits.is_some() || delegated_user_session.is_some() {
                                     let _ = manager.on_spawn_failed(&unit, &err, now_ms);
                                     continue;
                                 }
@@ -5126,6 +5336,72 @@ tmpfs /tmp tmpfs rw 0 0
         fn remove(&mut self, path: &str) -> Result<(), abi::Error> {
             self.calls.push(format!("remove:{path}"));
             Ok(())
+        }
+        fn chown_cgroup(&mut self, path: &str, uid: u32, gid: u32) -> Result<(), abi::Error> {
+            self.calls.push(format!("chown:{path}:{uid}:{gid}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn delegated_user_session_cgroup_creates_and_chowns_slice_and_init_scope() {
+        let mut ops = MockCgroupOps {
+            calls: Vec::new(),
+            fail_set_key: None,
+        };
+        let limits = ResourceLimits {
+            pids_max: Some(32),
+            memory_max: Some(128 * 1024 * 1024),
+            ..Default::default()
+        };
+        let cg = setup_delegated_user_session_cgroup(&mut ops, 60001, 60001, &limits).unwrap();
+        assert_eq!(cg, "/user/slice-60001/services/init.scope");
+        assert_eq!(
+            ops.calls,
+            vec![
+                "create:/user/slice-60001:proc=false".to_string(),
+                "set:/user/slice-60001:cgroup.subtree_control=+cpu +io +memory +pids +devices"
+                    .to_string(),
+                "set:/user/slice-60001:memory.max=134217728".to_string(),
+                "set:/user/slice-60001:pids.max=32".to_string(),
+                "create:/user/slice-60001/services:proc=false".to_string(),
+                "set:/user/slice-60001/services:cgroup.subtree_control=+cpu +io +memory +pids +devices"
+                    .to_string(),
+                "chown:/user/slice-60001/services:60001:60001".to_string(),
+                "create:/user/slice-60001/services/init.scope:proc=false".to_string(),
+                "chown:/user/slice-60001/services/init.scope:60001:60001".to_string(),
+            ]
+        );
+        assert!(
+            !ops.calls.iter().any(|c| c.starts_with("chown:/user/slice-60001:")),
+            "root-controlled session slice must never be chowned to the session user"
+        );
+
+        // Pre-existing slice owned by ANY non-root UID (even the target UID itself) must fail closed.
+        struct SquattedOps(u32);
+        impl CgroupOps for SquattedOps {
+            fn create(&mut self, _path: &str, _process_lifetime: bool) -> Result<(), abi::Error> {
+                Err(abi::Error::new(Errno::EEXIST))
+            }
+            fn set(&mut self, _path: &str, _key: &str, _value: &str) -> Result<(), abi::Error> {
+                Ok(())
+            }
+            fn remove(&mut self, _path: &str) -> Result<(), abi::Error> {
+                Ok(())
+            }
+            fn owner_uid(&mut self, _path: &str) -> Result<Option<u32>, abi::Error> {
+                Ok(Some(self.0))
+            }
+        }
+        for squatter in [60001, 60002] {
+            let err = setup_delegated_user_session_cgroup(
+                &mut SquattedOps(squatter),
+                60001,
+                60001,
+                &ResourceLimits::default(),
+            )
+            .unwrap_err();
+            assert!(err.contains(&format!("non-root uid {squatter}")));
         }
     }
 

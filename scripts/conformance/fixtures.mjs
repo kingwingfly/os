@@ -26,8 +26,8 @@ export function browserOptions(extra={}) {
     ...extra,
   };
 }
-export async function directoryProfile(profile) {
-  return writeDirectoryPermissionsPrefs(profile);
+export async function directoryProfile(profile,options=undefined) {
+  return writeDirectoryPermissionsPrefs(profile,options);
 }
 export async function mountHandle(page,dir) {
   await page.evaluate(captureDirectoryDrop);

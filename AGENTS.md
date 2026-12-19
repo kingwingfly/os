@@ -20,8 +20,8 @@ Read [docs/architecture/contract.md](docs/architecture/contract.md) before chang
 
 3. **Wayland-Style GUI & Portals** ([docs/architecture/gui-and-present.md](docs/architecture/gui-and-present.md))
    - All **8** built-in apps (`terminal`, `files`, `mounts`, `editor`, `preview`, `settings`, `present-app`, `sysmon`) run as unprivileged WASI processes talking to `/usr/bin/compositor` over `Boundary::Gui` (`crates/gui-proto`).
-   - UI bundles render inside opaque-origin `<iframe sandbox="allow-scripts">` (`Document`) or `OffscreenCanvas` (`Pixel`); `SurfaceKind::Host` is forbidden (`EPERM`) for ordinary apps. Privileged actions go through typed Portal IPC with user-activation checks; vault secret seeds never cross to the main page or untrusted iframes.
-   - Native Linux desktop windowing lives strictly in `crates/os-native-gui` (`--mode desktop|rootless`, `tao` + `wry` + `wgpu`/`Software2d`, native portals, offline `os-preview`) while headless `crates/os-native` stays zero-GUI-deps.
+   - UI bundles render inside opaque-origin `<iframe sandbox="allow-scripts">` (`Document`) or `OffscreenCanvas` (`Pixel` with `pixel-scene-v1` bounded render-command frames and `Software2d` fallback); `SurfaceKind::Host` is forbidden (`EPERM`) for ordinary apps. Privileged actions go through typed Portal IPC with user-activation checks; vault secret seeds never cross to the main page or untrusted iframes.
+   - Native Linux desktop windowing lives strictly in `crates/os-native-gui` (`--mode desktop|rootless`, `tao` + `wry` + `wgpu`/`Software2d`, optional `os-shader-demo` under `--features winit-demo`, native portals, offline `os-preview`) while headless `crates/os-native` stays zero-GUI-deps.
 
 4. **Frozen ABI, Varlink Authz, & Honest TPM2 Boundary** ([docs/architecture/cluster-and-network.md](docs/architecture/cluster-and-network.md))
    - `abi::Call` is frozen at **74** variants (enforced by `scripts/conformance/check-abi.mjs`). Add new kernel control planes via typed JSON ioctls on `/dev/*-ctl` or local `AF_UNIX` Varlink sockets.
@@ -30,7 +30,8 @@ Read [docs/architecture/contract.md](docs/architecture/contract.md) before chang
 
 ## Crate & Build Boundaries
 
-- Keep pure protocol/policy logic in lightweight Rust crates (`os-abi`, `os-core`, `os-gui-proto`, `os-net-policy`, `os-oci`, `os-cloud-iam`, `os-varlink`, `pqc-*`) rather than duplicating rules in JS.
+- Keep pure protocol/policy logic in lightweight Rust crates (`os-abi`, `os-core`, `os-cli`, `os-text`, `os-ansi`, `os-preview-language`, `os-package`, `os-gui-proto`, `os-net-policy`, `os-oci`, `os-cloud-iam`, `os-varlink`, `pqc-*`) rather than duplicating rules in JS.
+- Cloudflare Worker configuration lives in `cloudflare.config.ts` (`cf@1.1.0`, `workersDev: false`, `previewUrls: false`, `durable-object`-scheduled `JobRunnerV2`/`ModuleCompilerV2` containers) and `wrangler.config.ts`.
 - Respect browser WASM isolation (`scripts/conformance/check-browser.mjs`): zero `aws-lc-sys`, native GUI (`os-native-gui`/`tao`/`wry`/`wgpu`/`softbuffer`), or TPM2 crates on `wasm32*`; zero native GUI crates in headless `os-native`; keep `ml-kem`, `pqc-auth`, `slh-dsa` signing, and `os-image/signing` out of `os-client-kernel` (they stay in lazy `<TARGET_DIR>/os/dist/pqc_*_bg.wasm`); keep every raw `*.wasm <= 25 MiB`.
 - Keep all build, Worker, Cloudflare `cf`, local dev secret/key, shell cache, and test-WASM outputs strictly under `<TARGET_DIR>/os/{dist,worker,cf,dev,cache/shell,test-wasm,abi-check}` resolved via Cargo (`xtask/src/paths.rs` & `scripts/paths.mjs`); never write `<repo>/dist`, `<repo>/crates/worker/build`, `<repo>/.wrangler`, `<repo>/.cloudflare`, `<repo>/.cf`, `<repo>/.dev.vars`, or `~/.cache/os/build`.
 - Keep `Kind::RootTemplate` path rules synchronized between `crates/image/src/lib.rs` and `web/kernel/offline-installer.js`.
@@ -48,6 +49,7 @@ cargo xtask deploy [--key-dir DIR | --offline-keys] [--dry-run]  # Verified buil
 cargo xtask clean [--all]                        # Remove <TARGET_DIR>/os/ (or entire <TARGET_DIR> with --all)
 cargo xtask paths --json                         # Print resolved <TARGET_DIR>/os/* paths
 cargo xtask check --require-dist                 # ABI compile gate + browser WASM isolation/size + target-dir isolation tests
+cargo xtask test-js [tests/...]                  # Run Node unit/integration tests directly
 npm test                                         # Node unit/integration tests + single-pass Rust workspace + os-preview tests
 cargo xtask e2e --dist <DIST> --filter <name>    # Targeted Chromium CDP E2E suite (or omit --dist to target live dev server)
 cargo xtask conformance --check --recorded       # Offline recorded Linux vs OS conformance check

@@ -82,7 +82,7 @@
     const action = rowActions.get(btn);
     if (!action) return;
     if (action.denied || btn.getAttribute('aria-disabled') === 'true') {
-      setNotice(action.title || `Permission denied: ${action.name || ''}`.trim());
+      setNotice(action.refusal || action.title || `Permission denied: ${action.name || ''}`.trim());
       return;
     }
     if (action.up) send({ t: 'up' });
@@ -208,6 +208,7 @@
         || (a.kind || 'text') !== (b.kind || 'text')
         || (a.link ?? null) !== (b.link ?? null)
         || Boolean(a.denied) !== Boolean(b.denied)
+        || (a.refusal || '') !== (b.refusal || '')
         || (a.title || '') !== (b.title || '')
         || (a.size_label || '') !== (b.size_label || '')
       ) {
@@ -283,6 +284,7 @@
         kind: e.kind || 'text',
         link: e.link ?? null,
         denied: Boolean(e.denied),
+        refusal: typeof e.refusal === 'string' ? e.refusal : '',
         title: e.title || '',
         size_label: e.size_label || '',
       })),
@@ -332,7 +334,13 @@
       sizeEl.textContent = formatEntrySize(entry);
 
       btn.append(iconWrap, nameWrap, sizeEl);
-      rowActions.set(btn, { up: false, name: entry.name, denied: Boolean(entry.denied), title: entry.title || '' });
+      rowActions.set(btn, {
+        up: false,
+        name: entry.name,
+        denied: Boolean(entry.denied),
+        refusal: typeof entry.refusal === 'string' ? entry.refusal : '',
+        title: entry.title || '',
+      });
       frag.appendChild(btn);
     }
 

@@ -6,7 +6,7 @@ Authoritative kernel, VFS, mount, IPC, GUI, boot, control-plane, and boundary in
 
 - **Instance**: One booted OS kernel with read-only system trees (`/`, `/usr`, `/opt`, `/etc`), writable `/var` and `/home`, local `/etc/{passwd,group,shadow,sudoers}` plus dynamic `/run/systemd/userdb/{passwd,group}` (`systemd-homed`), PID 1 `/usr/bin/init`, local process table, mount namespaces, and local cgroup v2.
 - **Host**: The environment providing storage, timers, networking, hardware attestation (native only), and presentation (`web/` in browsers; `crates/os-native` on native Linux).
-- **Evidence**: Verified by `npm test`, Chromium CDP E2E (`cargo xtask e2e`), offline conformance (`cargo xtask conformance --check --recorded` → [../compat/matrix.md](../compat/matrix.md)), `scripts/conformance/check-abi.mjs`, and `scripts/conformance/check-browser.mjs`.
+- **Evidence**: Verified by `npm test`, `cargo xtask test-js`, Chromium CDP E2E (`cargo xtask e2e`), offline conformance (`cargo xtask conformance --check --recorded` → [../compat/matrix.md](../compat/matrix.md)), and `cargo xtask check --require-dist` (`check-abi.mjs`, `check-browser.mjs`, and target-dir isolation tests).
 
 ## 2. Decisions
 
@@ -14,7 +14,7 @@ Authoritative kernel, VFS, mount, IPC, GUI, boot, control-plane, and boundary in
 Each browser tab or `os-native` process boots an independent offline instance backed by local `os-cowfs` volumes (DPS roles `esp`, `root`, `usr`, `var`, `home`) and dual-signed read-only `ImageFs` at `/usr` (`ML-DSA-87 + SLH-DSA-SHA2-256s`, SHA-384; single-signature manifests rejected). Multi-tab contention uses exclusive writer locks with O(1) `ForkOnBusy` forks. Fresh local boots seed a clean root-only `/etc/{passwd,group,shadow,sudoers}` (passwordless `root` strictly for trusted local TTY/seat bootstrap; no pre-seeded `user:1000`); human accounts (`60001..=60513`) live in `systemd-homed` (`$argon2id$v=19$`).
 
 ### 2.2 Where kernel code lives
-All portable kernel, storage, VFS, crypto, IAM, image, and Varlink logic lives in Rust; browser JS (`web/`) and `crates/os-native` are thin host adapters. Cryptographic primitives use Pure-PQC suites (`SHA-384`, `HKDF-SHA-384`, `HMAC-SHA-384`, `AES-256-GCM`, `Argon2id`, `ML-KEM-1024`, `ML-DSA-87`, `SLH-DSA-SHA2-256s`; zero `ed25519`). Heavy browser PQC modules stay lazy-loaded (`dist/pqc_{verify,auth,tunnel}_bg.wasm`), and `crates/os-tpm2` is strictly native-only (`compile_error!` on `wasm32`). See the `check-browser.mjs` isolation gate table in [cluster-and-network.md](cluster-and-network.md#7-scriptsconformancecheck-browsermjs-dependency--size-gates).
+All portable kernel, storage, VFS, crypto, IAM, image, package, and Varlink logic lives in Rust (with lightweight shared libraries split across `os-core`, `os-cli`, `os-text`, `os-ansi`, `os-preview-language`, and `os-package`); browser JS (`web/`) and `crates/os-native` are thin host adapters. Cryptographic primitives use Pure-PQC suites (`SHA-384`, `HKDF-SHA-384`, `HMAC-SHA-384`, `AES-256-GCM`, `Argon2id`, `ML-KEM-1024`, `ML-DSA-87`, `SLH-DSA-SHA2-256s`; zero `ed25519`). Heavy browser PQC modules stay lazy-loaded (`<TARGET_DIR>/os/dist/pqc_{verify,auth,tunnel}_bg.wasm`), and `crates/os-tpm2` is strictly native-only (`compile_error!` on `wasm32`). See the `check-browser.mjs` isolation gate table in [cluster-and-network.md](cluster-and-network.md#7-scriptsconformancecheck-browsermjs-dependency--size-gates).
 
 ### 2.3 Remote filesystem & control protocols
 - **`CloudFs`**: Handle-addressed `POST /api/fs` + `POST /api/fs/data` backed by `OsAuthority` DO + R2. `org:default` and `sr:default:default:default` are permanently retired; every `cloudfs` request requires explicit `X-OS-Sysroot` + monotonic `X-OS-Sysroot-Generation >= 1` (`409 stale_claim_generation` on mismatch).
@@ -46,7 +46,7 @@ Boot populates `system_namespace()` with Amutable read-only `/`, `/usr`, `/opt`,
 ### 2.9 GUI surfaces
 `Boundary::Gui` (`crates/gui-proto`) separates window authority (`/usr/bin/compositor` over `abi::gui::SOCKET` + `/dev/gui` ioctls `0x4755_0001..=0x4755_000e`) from DOM presentation (`HostPresentationAdapter`, `LocalLease` 60 FPS drag/resize):
 - **`SurfaceKind::Document`** (all **8** built-in apps: `terminal`, `files`, `mounts`, `editor`, `preview`, `settings`, `present-app`, `sysmon`): hash-pinned bundle in `<iframe sandbox="allow-scripts">` over dual `MessagePort`s + kernel-pinned range reads.
-- **`SurfaceKind::Pixel`**: transferred `OffscreenCanvas` (WebGPU with Software 2D fallback).
+- **`SurfaceKind::Pixel`**: transferred `OffscreenCanvas` (WebGPU with `Software2d` fallback) and native `wgpu`/`Software2d` surfaces supporting solid clears (`os.gui_paint`) and bounded `pixel-scene-v1` render-command frames (`os.gui_submit`, generation-pinned `os.gui_resize_gen` plus legacy `os.gui_resize`, host-owned WGSL pipelines).
 - **`SurfaceKind::Host`**: forbidden (`EPERM`) for ordinary apps; shell/greeter only.
 
 ### 2.10 Format validation
@@ -65,7 +65,7 @@ Syscalls execute through `abi::Call`, **frozen at 74 variants** (compile-enforce
 `os-cowfs` provides crash-safe Merkle B+tree volumes (SHA-384 CAS, default client-side ZK encryption, `32 MiB` wasm32 arena, `BlockStore::grow_to`, DPS roles) across browser, native, and cloud `StorageVolume` DOs ([storage.md](storage.md)). Boot proceeds offline through Stage 0 (dual-signed release verification, out-of-`/var` `security-state`, 3x auto-fallback, interactive menu) → Stage 1 (UKI, `/.extra/`, write-once `LockedBootPolicy`, interactive `crypttab`, Amutable RO layout, `switch_root`) → Stage 2 (PID 1 `/usr/bin/init`, extensions, encrypted credentials, boot blessing, `systemd-soft-reboot`) ([boot-and-roadmap.md](boot-and-roadmap.md)).
 
 ### 2.15 Virtual hardware, control planes, & cluster runtime
-Virtual devices (`/dev/vdN`, `/dev/loop-control`/`loopN`, `/dev/mapper/control`, `/dev/net/tun`, `/dev/gui`, remote `/dev/{archive,media,snd}`) and `/dev/{cloud,ext,homed,boot,tpm}-ctl` control planes expose typed JSON ioctls (Section 5). Execution enforces strict `\0asm` (`\x7fELF` → `ENOEXEC`) across browser, `os-native`, `kubelet`, and `containerd-shim-os-v1` ([cluster-and-network.md](cluster-and-network.md)).
+Virtual devices (`/dev/vdN`, `/dev/loop-control`/`loopN`, `/dev/mapper/control`, `/dev/net/tun`, `/dev/gui`, `/dev/io-uring`, remote `/dev/{archive,media,snd}`) and `/dev/{cloud,ext,homed,boot,tpm}-ctl` control planes expose typed JSON ioctls (Section 5). Execution enforces strict `\0asm` (`\x7fELF` → `ENOEXEC`) across browser, `os-native`, `kubelet`, and `containerd-shim-os-v1` ([cluster-and-network.md](cluster-and-network.md)).
 
 ## 3. Filesystem capability profiles
 
@@ -109,8 +109,9 @@ Virtual devices (`/dev/vdN`, `/dev/loop-control`/`loopN`, `/dev/mapper/control`,
 | `/dev/net/tun` | `0x5457_0301..=0x5457_0303` | L3 overlay TUN info, stats, MTU |
 | `/dev/ext-ctl` | `0x5457_0401..=0x5457_0406` | `systemd-sysext` / `systemd-confext` status/list/merge/unmerge/refresh/auto-merge |
 | `/dev/homed-ctl` | `0x5457_0501..=0x5457_050b` | `systemd-homed` account lifecycle, activation, export/import, signer enrollment |
-| `/dev/boot-ctl` | `0x5457_0601..=0x5457_0609` | Boot tries/blessing, `security-state`, factory reset, Stage 2 soft-reboot |
+| `/dev/boot-ctl` | `0x5457_0601..=0x5457_060a` | Boot tries/blessing, `security-state`, factory reset, Stage 2 soft-reboot, package repo anti-rollback (`BOOT_IOC_ADVANCE_REPO_GENERATION`) |
 | `/dev/tpm-ctl` | `0x5457_0801..=0x5457_0808` | Native TPM 2.0 status/PCRs/log/quote/measure/seal/unseal/pcrlock (`SoftwareVault` → `ENODEV`) |
+| `/dev/io-uring` | `0x5457_0901..=0x5457_0907` | Async submission/completion rings (`anon_inode:[io_uring]`, fixed files, `eventfd`, binary `os.uring_enter`) |
 
 ## 6. Protocol & storage boundaries
 
@@ -121,7 +122,8 @@ Virtual devices (`/dev/vdN`, `/dev/loop-control`/`loopN`, `/dev/mapper/control`,
 | `Export` (`exportd` / `ShareFs`) / `pqc-tunnel` | Peer sharing & Pure-PQC stream/datagram E2EE | `crates/abi/src/export_ctl.rs`, `crates/pqc-tunnel/src/primitives.rs` |
 | `Volume` (`StorageVolume` DO) | Fenced remote CoW volume storage | `crates/abi/src/{contract,remote_volume}.rs`, `crates/worker/src/storage_do.rs` |
 | `os-cowfs` & `BlockStore` | Merkle B+tree CoW packs, envelopes, block store | `crates/abi/src/contract.rs`, `crates/cowtree`, `crates/cowfs/src/block_store.rs` |
-| `Release` / `Image` / `Trust` / `Catalog DDI` / `Delegation` | Dual-signed manifests, trust rotation, delegations | `crates/abi/src/contract.rs`, `crates/image/src/lib.rs` |
+| `Release` / `Image` / `Trust` / `Catalog DDI` / `PackageIndex` | Dual-signed manifests, `DdiKind::App`, repo indexes, trust rotation, delegations | `crates/abi/src/contract.rs`, `crates/image/src/lib.rs`, `crates/package/src/lib.rs` |
+| `IoUring` & `Futex` | `/dev/io-uring` ring layout (`0x5457_0901..=0x5457_0907`), `os.uring_enter`, `FutexTable` | `crates/abi/src/io_uring.rs`, `crates/kernel/src/{io_uring,futex,reactor}.rs` |
 | `KernelBoot` (UKI + `LockedBootPolicy`) | Signed kernel/UKI descriptors & locked boot cmdline | `crates/abi/src/boot.rs` |
 | `BootState` / `SecurityState` | Out-of-`/var` rollback floor & boot attempt tries | `crates/abi/src/boot_ctl.rs`, `web/kernel/boot-profile.js` |
 | `HomedRecord` / `OSCR` / `OSTC1` | Signed portable homes & encrypted credentials | `crates/abi/src/homed.rs`, `crates/pqc-auth/src/creds.rs`, `crates/utilities/src/systemd_creds.rs` |

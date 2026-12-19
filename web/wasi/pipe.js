@@ -143,7 +143,7 @@ export class Pipe {
 
   // Read at most `count` bytes, waiting for some: none at the end, or where Ctrl+D ended a read.
   // `meanwhile`, if given, is called now and then as it waits (a stop to heed).
-  read(count, meanwhile, line = false, nonblock = false) {
+  read(count, meanwhile, line = false, nonblock = false, wait = Atomics.wait) {
     for (;;) {
       const seen = Atomics.load(this.state, CHANGES), queued = this.queued;
       if ((queued > 0 || this.ending || Atomics.load(this.state, FLUSH_PENDING)) && this.lock(READING)) {
@@ -164,7 +164,7 @@ export class Pipe {
       }
       if (queued === 0 && this.writerGone) return new Uint8Array(0);
       if (nonblock) return null;
-      if (Atomics.wait(this.state, CHANGES, seen, meanwhile ? 200 : Infinity) === 'timed-out') meanwhile?.();
+      if (wait(this.state, CHANGES, seen, meanwhile ? 200 : Infinity) === 'timed-out') meanwhile?.();
     }
   }
   // Whether a read would wait; whether one is to end with nothing (Ctrl+D) before more is read.
@@ -200,14 +200,14 @@ export class Pipe {
   // A write of at most
   // PIPE_ATOMIC bytes goes at once, not mixed with another writer's, as POSIX has it; a longer one
   // goes as room comes. `meanwhile`, if given, is called as it waits (a signal to heed).
-  write(bytes, meanwhile) {
+  write(bytes, meanwhile, wait = Atomics.wait) {
     let done = 0;
     while (done < bytes.length) {
       const seen = Atomics.load(this.state, CHANGES);
       if (this.readerGone) return { written: done, broken: true };
       const want = bytes.length <= PIPE_ATOMIC ? bytes.length : 1;
       if (this.room < want || !this.lock(WRITING)) {
-        if (Atomics.wait(this.state, CHANGES, seen, 200) === 'timed-out' && meanwhile?.(done) === false) return { written: done, broken: false };
+        if (wait(this.state, CHANGES, seen, 200) === 'timed-out' && meanwhile?.(done) === false) return { written: done, broken: false };
         continue;
       }
       try {
@@ -294,15 +294,15 @@ export class ArenaPipe {
   get writerGone() { return this.ring.wrClosed; }
   nonblock(end) { return this.ring.pipeNonblock(end); }
   setNonblock(end, enabled) { this.ring.setPipeNonblock(end, enabled); }
-  read(count, meanwhile, _line = false, nonblock = false) {
-    return this.ring.read(count, meanwhile, { nonblock });
+  read(count, meanwhile, _line = false, nonblock = false, wait = Atomics.wait) {
+    return this.ring.read(count, meanwhile, { nonblock, wait });
   }
   tryWrite(bytes) {
     const { written, broken } = this.ring.tryWrite(bytes, { atomicLimit: PIPE_ATOMIC });
     return { written, broken };
   }
-  write(bytes, meanwhile) {
-    const { written, broken } = this.ring.write(bytes, meanwhile, { atomicLimit: PIPE_ATOMIC });
+  write(bytes, meanwhile, wait = Atomics.wait) {
+    const { written, broken } = this.ring.write(bytes, meanwhile, { atomicLimit: PIPE_ATOMIC, wait });
     return { written, broken };
   }
   closeWriter() { this.ring.closeWriter(); }

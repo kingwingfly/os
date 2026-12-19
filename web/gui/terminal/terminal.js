@@ -27,6 +27,7 @@
   const SURROGATE_RE = /[\uD800-\uDFFF]/;
   let stickToBottom = true;
   let composing = false;
+  let pointerSelecting = false;
   const chunkBuckets = new Map();
   const outQueue = [];
   let flushTimer = null;
@@ -481,7 +482,7 @@
       return;
     }
     if (msg.t === 'focus') {
-      if (!(window.getSelection()?.toString())) focusInput();
+      if (!pointerSelecting && !(window.getSelection()?.toString())) focusInput();
       return;
     }
     if (msg.t === 'tabs') {
@@ -633,7 +634,16 @@
     stickToBottom = gap < 24;
   });
 
+  const clearPointerSelecting = () => { pointerSelecting = false; };
+  viewportEl.addEventListener('pointerdown', (e) => {
+    if (e.button === 0) pointerSelecting = true;
+  });
+  window.addEventListener('pointerup', clearPointerSelecting);
+  window.addEventListener('pointercancel', clearPointerSelecting);
+  window.addEventListener('blur', clearPointerSelecting);
+
   const focusViewportInput = () => {
+    pointerSelecting = false;
     const sel = window.getSelection()?.toString() || '';
     if (!sel) focusInput();
   };
@@ -666,7 +676,7 @@
   }
 
   window.addEventListener('focus', () => {
-    if (!(window.getSelection()?.toString())) focusInput();
+    if (!pointerSelecting && !(window.getSelection()?.toString())) focusInput();
   });
 
   let resizeTimer = null;
@@ -682,6 +692,6 @@
   // from another explicitly opened window (e.g. Mounts or Files).
   requestAnimationFrame(() => {
     reportSize(true);
-    if (document.hasFocus()) focusInput();
+    if (!pointerSelecting && document.hasFocus()) focusInput();
   });
 })();

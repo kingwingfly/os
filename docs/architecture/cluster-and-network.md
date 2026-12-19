@@ -36,7 +36,7 @@ Shared `AttestationBackend` (`crates/abi/src/tpm_ctl.rs`, `/dev/tpm-ctl` `0x5457
 
 - **`StorageVolume` DO**: Triple-fenced single-writer remote `os-cowfs` storage (`fence_epoch` CAS, `ESTALE` fencing), default client-side ZK encryption (`COWE`/`COWP`/`COWK`, `412 rekey_required`, `Op::Fork`, `Op::FactoryResetVolume`, `pending_volume_revocations`; wire details in [storage.md](storage.md)).
 - **OCI v1.1 Registry (`/v2/*`, `crates/oci`)**: Content-addressed blobs, manifests, dual-signed referrers, and Wasm/WASIX layers using wire-mandated `OciSha256([u8; 32])` at the OCI boundary and monotonic `ServiceAuth` scopes. Plaintext tar export from `Encrypted` mounts fails `EACCES`.
-- **`ClusterState` & `kubelet` (`crates/cluster-state`, `crates/task-sdk`)**: Tenant-prefixed (`/t/<tenant>/...`) transactional KV/watch/lease control plane reconciling Wasm/WASIX tasks into cgroup-bounded `SandboxKernel`s. Browser `KubeletAgent` verifies `ML-DSA-87` recipient DEK wrap signatures, refuses plaintext `dek_b64`, and chunks `key_custody > 200 KiB` with a SHA-384 manifest. Native `os-native kubelet` forwards `--tls-profile` and `--ca-cert`.
+- **`ClusterState`, `kubelet`, & Cloudflare Worker (`crates/cluster-state`, `crates/task-sdk`, `cloudflare.config.ts`)**: Tenant-prefixed (`/t/<tenant>/...`) transactional KV/watch/lease control plane reconciling Wasm/WASIX tasks into cgroup-bounded `SandboxKernel`s. Browser `KubeletAgent` verifies `ML-DSA-87` recipient DEK wrap signatures, refuses plaintext `dek_b64`, and chunks `key_custody > 200 KiB` with a SHA-384 manifest. Native `os-native kubelet` forwards `--tls-profile` and `--ca-cert`. The Cloudflare Worker builds with `cf@1.1.0` + `cloudflare.config.ts` (`workersDev: false`, `previewUrls: false`, `durable-object`-scheduled `JobRunnerV2` and `ModuleCompilerV2` containers) into `<TARGET_DIR>/os/{worker,cf}`.
 
 ## 5. CSI v1.9, NBD, & `containerd-shim-os-v1`
 
@@ -68,10 +68,10 @@ os-csi --mode all --endpoint unix:///run/os-csi/csi.sock --cluster-endpoint http
 | `aws-lc-sys` = 0 | `--workspace` on `wasm32-unknown-unknown` & `wasm32-wasip1` | Zero native TLS/C crypto enters any browser or WASI build. |
 | Native TPM2 = 0 | `--workspace` + all browser/WASI crates on `wasm32*` | Zero `os-tpm2`, `tss-esapi*`, `tpm2*`, `tpm-protocol*`, or `tcti*` edges in Wasm. |
 | Native GUI = 0 | `wasm32*` workspace & headless `os-native` | Zero `os-native-gui`, `tao`, `wry`, `wgpu`, `softbuffer`, or GTK/WebKit edges in Wasm or headless `os-native`. |
-| Slim kernel | `os-client-kernel` (`wasm32-unknown-unknown`) | `ml-kem` = 0, normal `pqc-auth` = 0, `os-image/signing` = 0; no dual publisher keygen/signing exports in `dist/client_kernel.js`. |
-| Lazy PQC signing | `pqc-auth` (`wasm32-unknown-unknown`) | `slh-dsa` dual publisher signing lives strictly in lazy `dist/pqc_auth_bg.wasm`. |
+| Slim kernel | `os-client-kernel` (`wasm32-unknown-unknown`) | `ml-kem` = 0, normal `pqc-auth` = 0, `os-image/signing` = 0; no dual publisher keygen/signing exports in `<TARGET_DIR>/os/dist/client_kernel.js`. |
+| Lazy PQC signing | `pqc-auth` (`wasm32-unknown-unknown`) | `slh-dsa` dual publisher signing lives strictly in lazy `<TARGET_DIR>/os/dist/pqc_auth_bg.wasm`. |
 | Pure-PQC lockfile | `Cargo.lock` | Zero `ed25519` crates anywhere in the graph. |
-| Raw WASM cap | All `dist/*.wasm` (`--profile size`) | Every raw `.wasm` file `<= 25 MiB` (`26,214,400` bytes). |
+| Raw WASM cap | All `<TARGET_DIR>/os/dist/*.wasm` (`--profile size`) | Every raw `.wasm` file `<= 25 MiB` (`26,214,400` bytes); enforced alongside target-dir isolation by `cargo xtask check --require-dist`. |
 
 ## 8. Planned Cluster Roadmap
 

@@ -678,7 +678,12 @@ fn serve(
         );
     }
 
-    let mut candidate = root.join(path);
+    let mut candidate = match path.to_str() {
+        Some("login") => root.join("login.html"),
+        Some("shell") => root.join("shell.html"),
+        Some("console") => root.join("console.html"),
+        _ => root.join(path),
+    };
     if candidate.is_dir() {
         candidate.push("index.html");
     }

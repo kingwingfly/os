@@ -724,7 +724,7 @@ function readTerminal(pipe, count) {
   if (ttyControl.hungup) return new Uint8Array(0);
   if (count) ttyAccess(21);
   if (ttyState.canonical) {
-    const data = pipe.read(count, () => pause(true), true);
+    const data = pipe.read(count, () => pause(true), true, false, waitAtomics);
     return ttyControl.hungup ? new Uint8Array(0) : data;
   }
   const minimum = Math.min(count, ttyState.cc(CC.VMIN)), timeout = ttyState.cc(CC.VTIME) * 100;
@@ -733,12 +733,12 @@ function readTerminal(pipe, count) {
     pause();
     if (ttyControl.hungup) return new Uint8Array(0);
     if (pipe.queued || pipe.ending || pipe.writerGone) {
-      const part = pipe.read(count - length, () => pause(true)); parts.push(part); length += part.length;
+      const part = pipe.read(count - length, () => pause(true), false, false, waitAtomics); parts.push(part); length += part.length;
       if (!part.length || length >= minimum || length >= count) break;
       if (timeout) until = performance.now() + timeout;
     }
     if ((!minimum && !timeout) || performance.now() >= until) break;
-    if (control) Atomics.wait(control, 0, 0, 10);
+    if (control) waitAtomics(control, 0, 0, 10);
     else break;
   }
   const out = new Uint8Array(length); let at = 0;
@@ -793,7 +793,7 @@ function waitSockNotify(seen, timeoutMs = 20) {
   flush();
   pause(true);
   if (sockNotify) {
-    if (Atomics.wait(sockNotify, 0, seen, timeoutMs) === 'timed-out') pause(true);
+    if (waitAtomics(sockNotify, 0, seen, timeoutMs) === 'timed-out') pause(true);
     return;
   }
   sleepUntil(performance.now() + timeoutMs);
@@ -990,7 +990,7 @@ function sockSendMsg(found, data, fdsList, addr, flags) {
         if (done && error instanceof Errno && error.errno === ERRNO.EINTR) return false;
         throw error;
       }
-    }, { atomicLimit: 1 });
+    }, { atomicLimit: 1, wait: waitAtomics });
     return broken ? brokenPipe(written, nosignal) : written;
   }
 
@@ -1007,7 +1007,7 @@ function sockSendMsg(found, data, fdsList, addr, flags) {
       if (ring.room === 0) {
         if (nonblock) throw new Errno(ERRNO.EAGAIN);
         flush();
-        if (Atomics.wait(ring.hdr, HDR_CHANGES, seen, 20) === 'timed-out') pause(true);
+        if (waitAtomics(ring.hdr, HDR_CHANGES, seen, 20) === 'timed-out') pause(true);
         continue;
       }
       try {
@@ -1021,7 +1021,7 @@ function sockSendMsg(found, data, fdsList, addr, flags) {
       } catch (err) {
         if (err instanceof Errno && err.errno === ERRNO.EPIPE) return brokenPipe(0, nosignal);
         if (err instanceof Errno && err.errno === ERRNO.EAGAIN && !nonblock) {
-          if (Atomics.wait(ring.hdr, HDR_CHANGES, seen, 20) === 'timed-out') pause(true);
+          if (waitAtomics(ring.hdr, HDR_CHANGES, seen, 20) === 'timed-out') pause(true);
           continue;
         }
         throw err;
@@ -1080,7 +1080,7 @@ function sockRecvStream(found, bufLen, maxFds, flags) {
           cmsgCloexec,
         });
         if (res.lockBusy) {
-          Atomics.wait(ring.hdr, HDR_CHANGES, seen, 2);
+          waitAtomics(ring.hdr, HDR_CHANGES, seen, 2);
           continue;
         }
         if (!res.wouldBlock) {
@@ -1113,7 +1113,7 @@ function sockRecvStream(found, bufLen, maxFds, flags) {
     }
     if (nonblock) throw new Errno(ERRNO.EAGAIN);
     flush();
-    if (Atomics.wait(ring.hdr, HDR_CHANGES, seen, 20) === 'timed-out') pause(true);
+    if (waitAtomics(ring.hdr, HDR_CHANGES, seen, 20) === 'timed-out') pause(true);
   }
 }
 
@@ -1180,7 +1180,7 @@ function* readFrom(found, at, count) {
     if (nonblock && found.tty) ttyAccess(21);
     if (found.pipe.empty) { flush(nonblock); if (found.tty) postMessage({ reading: true }); }
     const read = nonblock ? found.pipe.read(count, undefined, !!(found.tty && ttyState?.canonical), true)
-      : found.tty && ttyState ? readTerminal(found.pipe, count) : found.pipe.read(count, () => pause(true));
+      : found.tty && ttyState ? readTerminal(found.pipe, count) : found.pipe.read(count, () => pause(true), false, false, waitAtomics);
     if (read === null) throw new Errno(ERRNO.EAGAIN);
     pause();
     return read;
@@ -1248,7 +1248,7 @@ function* writeTo(found, at, data) {
         if (done && error instanceof Errno && error.errno === ERRNO.EINTR) return false;
         throw error;
       }
-    });
+    }, waitAtomics);
     return broken ? brokenPipe(written) : written;
   }
   throw new Errno(EBADF);
@@ -1312,7 +1312,7 @@ function flush(nonblock = false) {
         pause();
         const available = Atomics.load(outputCredit, 0);
         if (available > 0 && Atomics.compareExchange(outputCredit, 0, available, available - 1) === available) break;
-        Atomics.wait(outputCredit, 0, available, 50);
+        waitAtomics(outputCredit, 0, available, 50);
       }
     }
     const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
@@ -1775,7 +1775,7 @@ const wasi = {
               return;
             } catch (err) {
               if (err instanceof Errno && err.errno === EAGAIN && !nonblocking(found)) {
-                if (sockNotify) Atomics.wait(sockNotify, 0, seen, 10);
+                if (sockNotify) waitAtomics(sockNotify, 0, seen, 10);
                 else sleepUntil(performance.now() + 10);
                 continue;
               }
@@ -1953,7 +1953,7 @@ const wasi = {
               return;
             } catch (err) {
               if (err instanceof Errno && err.errno === EAGAIN && !nonblocking(found)) {
-                if (sockNotify) Atomics.wait(sockNotify, 0, seen, 10);
+                if (sockNotify) waitAtomics(sockNotify, 0, seen, 10);
                 else sleepUntil(performance.now() + 10);
                 continue;
               }
@@ -2223,7 +2223,7 @@ const wasi = {
       const waitMs = Math.max(0, Math.min(until - performance.now(), 10));
       if (waitMs > 0) {
         if (hasSocketLike && sockNotify) {
-          Atomics.wait(sockNotify, 0, seenNotify, waitMs);
+          waitAtomics(sockNotify, 0, seenNotify, waitMs);
         } else {
           sleepUntil(performance.now() + waitMs);
         }
@@ -2439,6 +2439,17 @@ function nowMonoMs() {
   return typeof performance !== 'undefined' ? performance.now() : Date.now();
 }
 
+function waitAtomics(typedArray, index, value, timeoutMs) {
+  const before = nowMonoMs();
+  const res = timeoutMs === undefined
+    ? Atomics.wait(typedArray, index, value)
+    : Atomics.wait(typedArray, index, value, timeoutMs);
+  const after = nowMonoMs();
+  const waited = after - before;
+  if (waited > 0) lastCpuSliceMs = Math.min(after, lastCpuSliceMs + waited);
+  return res;
+}
+
 function checkCgroupGate() {
   if (!control || exiting || control.length <= WORD_THREAD_STATE) return;
   const sigWord = Atomics.load(control, 0);
@@ -2470,7 +2481,7 @@ function checkCgroupGate() {
         postMessage({ cgroupFreezeAck: { gen: fgen, parked: true } });
       }
       const seen = Atomics.load(control, WORD_WAKE_SEQ);
-      Atomics.wait(control, WORD_WAKE_SEQ, seen, 20);
+      waitAtomics(control, WORD_WAKE_SEQ, seen, 20);
     }
     if (freezeParked) {
       freezeParked = false;
@@ -2515,7 +2526,7 @@ function checkCgroupGate() {
         }
         const waitMs = Math.max(1, Math.min(50, Math.ceil(Number(slice.wait_usec ?? 4000) / 1000)));
         const seen = Atomics.load(control, WORD_WAKE_SEQ);
-        Atomics.wait(control, WORD_WAKE_SEQ, seen, waitMs);
+        waitAtomics(control, WORD_WAKE_SEQ, seen, waitMs);
       }
     } finally {
       inCpuSliceGate = false;
@@ -2526,7 +2537,7 @@ function checkCgroupGate() {
       if (w & KILLED) { flush(); throw killedBy(w & 0xff); }
       if (flags & EXEC_FREEZE_REQ) { checkCgroupGate(); return; }
       const seen = Atomics.load(control, WORD_WAKE_SEQ);
-      Atomics.wait(control, WORD_WAKE_SEQ, seen, 10);
+      waitAtomics(control, WORD_WAKE_SEQ, seen, 10);
     }
   }
 }
@@ -2544,7 +2555,7 @@ function pause(interruptible = false) {
   stopCause = 19;
   while ((word = Atomics.load(control, 0)) !== 0) {
     if (word & KILLED) { postMessage({ continued: true }); throw killedBy(word & 0xff); }
-    Atomics.wait(control, 0, word);
+    waitAtomics(control, 0, word);
   }
   postMessage({ continued: true });
   checkCgroupGate();
@@ -2581,7 +2592,7 @@ function host(type, args, response = channel, transfer) {
   syncHostCriticalDepth();
   try {
     while (Atomics.load(response.state, 0) === 0) {
-      if (Atomics.wait(response.state, 0, 0, 200) === 'timed-out') pause();
+      if (waitAtomics(response.state, 0, 0, 200) === 'timed-out') pause();
     }
     return decodeChannelReply(response);
   } finally { inHost = false; syncHostCriticalDepth(); }
@@ -2813,7 +2824,7 @@ const wasixCalls = {
       if (tag === 1) timeoutMs = Number(view().getBigUint64(timeoutPtr + 8, true)) / 1e6;
       else if (tag !== 0) return EINVAL;
     }
-    const status = sabFutexWait(memory.buffer, addr >>> 0, expected | 0, timeoutMs, pause);
+    const status = sabFutexWait(memory.buffer, addr >>> 0, expected | 0, timeoutMs, pause, 15, waitAtomics);
     if (status === 'inval') return EINVAL;
     view().setUint8(woken, status === 'ok' ? 1 : 0);
     return 0;
@@ -3472,11 +3483,11 @@ function sleepUntil(until) {
   if (control) {
     for (let left = until - performance.now(); left > 0; left = until - performance.now()) {
       pause(true);
-      Atomics.wait(control, 0, 0, Math.min(left, 200));
+      waitAtomics(control, 0, 0, Math.min(left, 200));
     }
     return;
   }
-  if (typeof SharedArrayBuffer === 'function') { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, until - performance.now()); return; }
+  if (typeof SharedArrayBuffer === 'function') { waitAtomics(new Int32Array(new SharedArrayBuffer(4)), 0, 0, until - performance.now()); return; }
   while (performance.now() < until) { /* busy wait */ }
 }
 
@@ -4027,7 +4038,7 @@ const osApi = {
         pause();
         if (delivered !== before) return ERRNO.EINTR;
         if (!control) return ENOSYS;
-        Atomics.wait(control, 0, 0, 100);
+        waitAtomics(control, 0, 0, 100);
       }
     } finally { signals.mask = previous; }
   },
@@ -4391,7 +4402,7 @@ const osApi = {
   futex_wait: (addr, expected, timeoutNs) => {
     const ns = typeof timeoutNs === 'bigint' ? timeoutNs : BigInt(timeoutNs ?? -1);
     const timeoutMs = ns < 0n ? null : Number(ns) / 1e6;
-    const status = sabFutexWait(memory.buffer, addr >>> 0, expected | 0, timeoutMs, pause);
+    const status = sabFutexWait(memory.buffer, addr >>> 0, expected | 0, timeoutMs, pause, 15, waitAtomics);
     if (status === 'inval') return EINVAL;
     if (status === 'again') return ERRNO.EAGAIN;
     if (status === 'timed-out') return ERRNO.ETIMEDOUT;
@@ -4609,6 +4620,7 @@ async function start(data) {
       const entry = instance.exports.wasi_thread_start;
       if (typeof entry !== 'function') throw new Error('missing wasi_thread_start export');
       const startFn = suspending ? WebAssembly.promising(entry) : entry;
+      lastCpuSliceMs = nowMonoMs();
       await startFn(threadId | 0, (data.startArg ?? 0) | 0);
     } catch (err) {
       if (err instanceof ThreadExit) {
@@ -4648,6 +4660,7 @@ async function start(data) {
     if (!data.fork) pause();
     await instantiate(data.module, data.memory, parent?.snapshot, data.startSection, data.memoryBytes);
     if (data.fork) engine.rewind({ pid: 0 });
+    lastCpuSliceMs = nowMonoMs();
     code = await run();
   } catch (err) {
     if (err instanceof Exit) ({ code, signal } = err);

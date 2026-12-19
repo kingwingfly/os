@@ -26,3 +26,25 @@ test('nonblocking reads distinguish would-block from EOF and retain canonical li
   assert.equal(pipe.read(100, undefined, true, true), null);
   pipe.release(PAGE); assert.equal(pipe.read(100, undefined, true, true).length, 0);
 });
+
+test('blocking pipe wait hook runs only when actually waiting, never on ready reads or writes', () => {
+  const pipe = new Pipe(pipeBuffer()); pipe.hold(PAGE, 'r'); pipe.hold(PAGE, 'w');
+  let waits = 0;
+  const countWait = (...args) => { waits++; return Atomics.wait(...args); };
+
+  const payload = new TextEncoder().encode('alpha\nbeta\n');
+  assert.deepEqual(pipe.write(payload, () => {}, countWait), { written: payload.length, broken: false });
+  assert.equal(new TextDecoder().decode(pipe.read(64, () => {}, true, false, countWait)), 'alpha\n');
+  assert.equal(new TextDecoder().decode(pipe.read(64, () => {}, true, false, countWait)), 'beta\n');
+  assert.equal(waits, 0, 'ready pipe write/read must not invoke blocked wait hook');
+
+  // Empty pipe read enters the wait hook exactly when blocked (interrupt via closeWriter on first wait).
+  let blockedWaits = 0;
+  const out = pipe.read(64, () => {}, false, false, () => {
+    blockedWaits++;
+    pipe.closeWriter();
+    return 'ok';
+  });
+  assert.equal(out.length, 0);
+  assert.equal(blockedWaits, 1, 'empty pipe read must invoke wait hook when blocking');
+});

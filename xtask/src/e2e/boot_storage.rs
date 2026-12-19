@@ -4268,10 +4268,12 @@ fn worker_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                         const committedText = await (await fetch('/api/file?path=' + encodeURIComponent({io_out}), {{ headers: claimHdrs }})).text();
 
                         const badErrnos = [];
-                        for (const bad of ['garbage', 'rbps=-1', 'rbps=1 rbps=2', 'riops=1']) {{
+                        for (const bad of ['garbage', 'rbps=-1', 'rbps=1 rbps=2', 'riops=-1']) {{
                             const r = await call('cgroup_set', {{ path: cgPath, key: 'io.max', value: bad }});
                             badErrnos.push(r?.err?.errno ?? null);
                         }}
+                        // Confirm newly implemented `riops` / `wiops` cgroup v2 controls are accepted too.
+                        await val('cgroup_set', {{ path: cgPath, key: 'io.max', value: 'riops=1 wiops=1' }});
                         await val('cgroup_set', {{ path: cgPath, key: 'io.max', value: 'max' }});
                         const unlimited = await fetch('/api/file?path=' + encodeURIComponent({io_file}), {{
                             headers: {{ 'X-Process-Token': p.token, 'X-OS-Instance': instId, Range: 'bytes=0-1', ...claimHdrs }},

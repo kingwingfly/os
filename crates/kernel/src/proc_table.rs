@@ -345,6 +345,7 @@ pub struct CgroupSnapshot {
     pub generation: u64,
     pub path: String,
     pub owner_uid: u32,
+    pub owner_gid: u32,
     pub controllers: String,
     pub subtree_control: String,
     pub pids_current: u64,
@@ -3438,6 +3439,16 @@ impl LocalProcessTable {
         Ok(batch)
     }
 
+    pub fn cgroup_chown(
+        &mut self,
+        cred: &Identity,
+        path: &str,
+        new_owner: Option<u32>,
+        new_gid: Option<u32>,
+    ) -> Result<(), Error> {
+        self.cgroups.chown(cred, path, new_owner, new_gid)
+    }
+
     pub fn cgroup_attach(&mut self, cred: &Identity, pid: u32, path: &str) -> Result<(), Error> {
         let _ = self.cgroup_attach_effects(cred, pid, path)?;
         Ok(())
@@ -3677,6 +3688,7 @@ impl LocalProcessTable {
             generation: cg.generation,
             path: cg.path.clone(),
             owner_uid: cg.owner,
+            owner_gid: cg.owner_gid,
             controllers: cg.controllers.clone(),
             subtree_control: cg.subtree_control.clone(),
             pids_current,

@@ -324,7 +324,7 @@ fn focus_terminal_input(page: &Page<'_>, term: &OpaqueFrame<'_>) -> Result<()> {
     let deadline = Instant::now() + READY;
     loop {
         let is_active = term
-            .evaluate("document.activeElement === document.querySelector('#term-input')")?
+            .evaluate("document.hasFocus() && document.activeElement === document.querySelector('#term-input')")?
             .as_bool()
             .unwrap_or(false);
         let obscured = page
@@ -708,13 +708,28 @@ fn prompt_seq(terminal: &OpaqueFrame<'_>) -> Result<u64> {
 }
 
 fn wait_terminal_idle_after(terminal: &OpaqueFrame<'_>, before: u64) -> Result<()> {
-    terminal.wait_for(
-        READY,
-        POLL,
-        &format!(
-            "{TERMINAL_IDLE} && Number(document.querySelector('#viewport')?.dataset.promptSeq || '0') > {before}"
-        ),
-    )
+    terminal
+        .wait_for(
+            READY,
+            POLL,
+            &format!(
+                "{TERMINAL_IDLE} && Number(document.querySelector('#viewport')?.dataset.promptSeq || '0') > {before}"
+            ),
+        )
+        .map_err(|err| {
+            let diag = terminal
+                .evaluate(
+                    r#"({
+                        state: document.querySelector('#viewport')?.dataset.state ?? null,
+                        promptSeq: document.querySelector('#viewport')?.dataset.promptSeq ?? null,
+                        hasFocus: document.hasFocus(),
+                        activeId: document.activeElement?.id ?? null,
+                        screenTail: (document.querySelector('#screen')?.innerText || '').slice(-400),
+                    })"#,
+                )
+                .unwrap_or(Value::Null);
+            fail(format!("{err}; terminal_diag={diag}"))
+        })
 }
 
 fn find_process_pids(page: &Page<'_>, program: &str) -> Result<Vec<u64>> {
@@ -1892,21 +1907,28 @@ fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
             format!("unexpected editor download: {dl:?}"),
         )?;
 
-        // Escape closes clean editor and restores native Terminal typing focus.
+        // Bare Escape must keep Editor open (never discard/close unexpectedly); Alt+F4 closes
+        // the clean editor and restores native Terminal typing focus.
         ensure_surface_unobscured(page, "editor")?;
         ef.click_selector(r#"[role="textbox"][aria-label="File contents"]"#)?;
         page.press_key("Escape", "Escape", 27)?;
+        thread::sleep(Duration::from_millis(250));
+        ensure(
+            page.evaluate(r#"Boolean(document.querySelector('.surface[data-app-id="editor"]')?.checkVisibility({checkVisibilityCSS:true, checkOpacity:true}))"#)? == true,
+            "bare Escape unexpectedly closed Editor",
+        )?;
+        page.press_key_chord("F4", "F4", 115, MOD_ALT)?;
         wait_hidden(page, r#".surface[data-app-id="editor"]"#)
-            .map_err(|e| fail(format!("editor did not close on Escape: {e}")))?;
+            .map_err(|e| fail(format!("editor did not close on Alt+F4: {e}")))?;
         wait_terminal_idle_after(&term, seq)?;
         term.wait_for(
             READY,
             POLL,
             "document.activeElement === document.querySelector('#term-input')",
         )?;
-        page.insert_text("echo FOCUS_escape")?;
+        page.insert_text("echo FOCUS_close")?;
         page.press_key("Enter", "Enter", 13)?;
-        wait_frame_text(&term, "#screen", "FOCUS_escape")?;
+        wait_frame_text(&term, "#screen", "FOCUS_close")?;
         term.wait_for(READY, POLL, TERMINAL_IDLE)?;
 
         // O_CREAT|O_EXCL new-file conflict + Read-only permissions.

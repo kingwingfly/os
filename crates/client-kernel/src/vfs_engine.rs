@@ -3424,6 +3424,7 @@ impl CgroupBridge for BrowserCgroupBridge {
         Ok(CgroupDirInfo {
             path: snap.path,
             owner_uid: snap.owner_uid,
+            owner_gid: snap.owner_gid,
             controllers: snap.controllers,
             pids_current: snap.pids_current,
             pids_max: snap.pids_max,
@@ -3536,6 +3537,20 @@ impl CgroupBridge for BrowserCgroupBridge {
             .map_err(|e| e.errno)?;
         st.pending_cgroup_effects.merge(batch);
         Ok(())
+    }
+
+    fn chown_cgroup(
+        &self,
+        cred: &Cred,
+        path: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> vfs::Result<()> {
+        self.state
+            .borrow_mut()
+            .table
+            .cgroup_chown(&cred.identity, path, uid, gid)
+            .map_err(|e| e.errno)
     }
 }
 

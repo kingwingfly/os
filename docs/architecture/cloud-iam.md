@@ -33,7 +33,7 @@ org:<org_slug>  ──▶  ns:<org_slug>:<ns_slug>  ──▶  sr:<org_slug>:<ns
 
 - **Publisher Keypairs (`crates/pqc-auth/src/publisher_key.rs`, `/api/cloud/orgs/:org/publisher-keys`)**: Dual `ML-DSA-87 + SLH-DSA-SHA2-256s` keys generated and signed strictly in lazy `dist/pqc_auth_bg.wasm`. Supports `wrapped` (per-owner ZK `ML-KEM-1024 + HKDF-SHA-384 + AES-256-GCM`, signed by publisher key) and `offline_ci` (pubkey-only) custody.
 - **Independent Publisher Trust Pins**: `/api/cloud/trust/publisher-pins` (`pinned_publisher_keys`) keeps trust pins isolated from untrusted catalog metadata.
-- **DDI Catalog & Delegations (`/api/cloud/catalog*`, `/api/cloud/trust/delegations*`)**: `official_public` DDIs (`public_unencrypted`) require an offline cold-root delegation rooted in `OS_IMAGE_TRUST_SHA384` + dual-signed catalog DDI manifest. `private` and `org` DDIs require ZK `encrypted` backing and active org `publisher_keys`; third-party public scopes return `403`. Feeds enforce `OFFLINE_METADATA_TTL_SECS` (`60..=2_592_000` s, default `86_400` s).
+- **DDI Catalog, Packages, & Delegations (`/api/cloud/catalog*`, `/api/cloud/trust/delegations*`)**: `official_public` DDIs (`public_unencrypted`) require an offline cold-root delegation rooted in `OS_IMAGE_TRUST_SHA384` + dual-signed catalog DDI manifest. `private` and `org` DDIs require ZK `encrypted` backing and active org `publisher_keys`; third-party public scopes return `403`. Feeds enforce `OFFLINE_METADATA_TTL_SECS` (`60..=2_592_000` s, default `86_400` s). `os-package` (`crates/package`, `pacman`/`pacstrap`) builds on the same dual-signed publisher trust model over local repository artifacts for `Sysext`/`Confext`/`OsSlot`/`Kernel` and `DdiKind::App` packages, advancing system per-repo anti-rollback floors outside `/var` (`BOOT_IOC_ADVANCE_REPO_GENERATION`) and user-scoped rollback floors in user configuration.
 
 ## 4. IAM Policy Engine & Remote Varlink RBAC
 
@@ -56,4 +56,5 @@ Implemented in `crates/cloud-iam/src/{iam,identity}.rs` and `crates/worker/src/v
 ## 6. Management Surfaces
 
 - **Settings UI**: **Accounts & Cloud**, **Security**, **Cloud IAM**, and **Image Catalog** tabs in `/usr/bin/settings` ([gui-and-present.md](gui-and-present.md)).
-- **CLIs**: `/usr/bin/sysrootctl`, `/usr/bin/iamctl` (`--out` generates `0600` `O_CREAT|O_EXCL` SA keys locally), `/usr/bin/importctl`, and `/usr/bin/varlinkctl`.
+- **Worker Deployment (`cf@1.1.0` & `cloudflare.config.ts`)**: `cloudflare.config.ts` disables public `*.workers.dev` and preview endpoints (`workersDev: false`, `previewUrls: false`), binds SQLite Durable Objects (`OsAuthority`, `Machine`, `StorageVolume`, `ClusterState`, `MountRelay`, `OverlayRelay`), and schedules Worker containers via `schedulingPolicy: "durable-object"` on `JobRunnerV2` and `ModuleCompilerV2` (with isolated `<TARGET_DIR>/os/{worker,cf}` staging managed by `cargo xtask`).
+- **CLIs**: `/usr/bin/sysrootctl`, `/usr/bin/iamctl` (`--out` generates `0600` `O_CREAT|O_EXCL` SA keys locally), `/usr/bin/importctl`, `/usr/bin/pacman`, and `/usr/bin/varlinkctl`.

@@ -1048,6 +1048,7 @@ impl CgroupBridge for Stage1CgroupBridge {
         Ok(CgroupDirInfo {
             path: snap.path,
             owner_uid: snap.owner_uid,
+            owner_gid: snap.owner_gid,
             controllers: snap.controllers,
             pids_current: snap.pids_current,
             pids_max: snap.pids_max,
@@ -1125,6 +1126,19 @@ impl CgroupBridge for Stage1CgroupBridge {
         self.proc_table
             .borrow_mut()
             .cgroup_create(&cred.identity, None, path, None, None)
+            .map_err(|e| e.errno)
+    }
+
+    fn chown_cgroup(
+        &self,
+        cred: &Cred,
+        path: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> vfs::Result<()> {
+        self.proc_table
+            .borrow_mut()
+            .cgroup_chown(&cred.identity, path, uid, gid)
             .map_err(|e| e.errno)
     }
 

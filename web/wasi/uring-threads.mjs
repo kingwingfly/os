@@ -223,7 +223,7 @@ export function decodeUringCqe(buffer, byteOffset) {
  * Returns `'ok'`, `'again'` (value mismatch), `'timed-out'`, `'inval'` (misaligned/OOB), or
  * propagates any exception thrown by `onTick()`.
  */
-export function sabFutexWait(buffer, addr, expected, timeoutMs, onTick, sliceMs = 15) {
+export function sabFutexWait(buffer, addr, expected, timeoutMs, onTick, sliceMs = 15, wait = Atomics.wait) {
   const a = addr >>> 0;
   if ((a & 3) !== 0 || a + 4 > buffer.byteLength) return 'inval';
   const exp = expected | 0;
@@ -243,7 +243,7 @@ export function sabFutexWait(buffer, addr, expected, timeoutMs, onTick, sliceMs 
       if (rem <= 0) return 'timed-out';
       waitMs = Math.min(waitMs, rem);
     }
-    const res = Atomics.wait(i32, idx, exp, waitMs);
+    const res = wait(i32, idx, exp, waitMs);
     if (res === 'not-equal') return 'again';
     if (res === 'ok') return 'ok';
     // Chunk slice timed out: re-check signals/freeze and overall deadline.
