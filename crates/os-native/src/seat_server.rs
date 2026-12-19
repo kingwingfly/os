@@ -1941,16 +1941,11 @@ async fn handle_authed_frame(
 }
 
 // ---------------------------------------------------------------------------
-// Minimal Zero-Dependency RFC-6455 WebSocket Framing + RFC-3174 SHA-1
+// Bounded RFC-6455 WebSocket Framing (with tungstenite accept-key derivation)
 // ---------------------------------------------------------------------------
 
-const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-
 pub(crate) fn ws_accept_key(sec_ws_key: &str) -> String {
-    let mut input = Vec::with_capacity(sec_ws_key.len() + WS_GUID.len());
-    input.extend_from_slice(sec_ws_key.trim().as_bytes());
-    input.extend_from_slice(WS_GUID.as_bytes());
-    B64.encode(sha1_rfc3174(&input))
+    tokio_tungstenite::tungstenite::handshake::derive_accept_key(sec_ws_key.trim().as_bytes())
 }
 
 pub(crate) async fn ws_server_handshake(
@@ -2011,6 +2006,7 @@ pub(crate) struct WsRawFrame {
 }
 
 pub(crate) enum WsEvent {
+    #[cfg_attr(not(test), allow(dead_code))]
     Text(String),
     Binary(Vec<u8>),
     Ping(Vec<u8>),
@@ -2144,6 +2140,7 @@ pub(crate) async fn ws_read_raw_frame_bounded<R: AsyncRead + Unpin>(
     }))
 }
 
+#[cfg(test)]
 pub(crate) async fn ws_read_event<R: AsyncRead + Unpin>(
     reader: &mut R,
     require_masked: bool,
@@ -2260,69 +2257,6 @@ pub(crate) async fn ws_write_frame<W: AsyncWrite + Unpin>(
         .await
         .map_err(|e| format!("ws write: {e}"))?;
     writer.flush().await.map_err(|e| e.to_string())
-}
-
-/// Pure-Rust RFC-3174 SHA-1 used strictly for the RFC-6455 `Sec-WebSocket-Accept` header.
-fn sha1_rfc3174(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [
-        0x6745_2301,
-        0xEFCD_AB89,
-        0x98BA_DCFE,
-        0x1032_5476,
-        0xC3D2_E1F0,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = data.to_vec();
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut w = [0u32; 80];
-    for chunk in padded.as_chunks::<64>().0 {
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    }
-    let mut out = [0u8; 20];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
 }
 
 #[cfg(test)]

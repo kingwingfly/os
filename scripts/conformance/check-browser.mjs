@@ -99,6 +99,7 @@ export async function checkWasmAssetSizes({
 }
 export const FORBIDDEN_WASM_TPM2_RE=/^(os-tpm2|tss-esapi|tss-esapi-sys|tpm2|tpm-protocol|tcti)/i;
 export const FORBIDDEN_WASM_GUI_RE=/^(os-native-gui|tao|wry|wgpu|softbuffer|winit|gtk|gdk|webkit|javascriptcore)/i;
+export const FORBIDDEN_WASM_NATIVE_NET_DB_RE=/^(rusqlite|libsqlite3-sys|hyper|hyper-util|http-body-util|tungstenite|tokio-tungstenite|tonic|tonic-prost|prost|h2)$/i;
 export const WASM_TPM2_ISOLATION_CHECKS=Object.freeze([
   {args:['--workspace','--target','wasm32-unknown-unknown'],allowWorkspaceRootOsTpm2:true},
   {args:['--workspace','--target','wasm32-wasip1'],allowWorkspaceRootOsTpm2:true},
@@ -153,6 +154,15 @@ export function findForbiddenNativeGuiCrates(entries,{allowWorkspaceRootOsNative
   }
   return [...hits].sort();
 }
+export function findForbiddenNativeNetDbCrates(entries) {
+  const hits=new Set();
+  for(const item of entries) {
+    const name=typeof item==='string'?item:item?.name;
+    if(typeof name!=='string'||!FORBIDDEN_WASM_NATIVE_NET_DB_RE.test(name))continue;
+    hits.add(name);
+  }
+  return [...hits].sort();
+}
 export function checkWasmTpm2DependencyIsolation() {
   for(const {args,allowWorkspaceRootOsTpm2} of WASM_TPM2_ISOLATION_CHECKS) {
     const entries=cargoTreeDepthEntries(args);
@@ -167,6 +177,12 @@ export function checkWasmTpm2DependencyIsolation() {
       guiHits,
       [],
       `forbidden native GUI crate(s) [${guiHits.join(', ')}] found in cargo tree ${args.join(' ')}`,
+    );
+    const nativeNetDbHits=findForbiddenNativeNetDbCrates(entries);
+    assert.deepEqual(
+      nativeNetDbHits,
+      [],
+      `forbidden native net/db crate(s) [${nativeNetDbHits.join(', ')}] found in cargo tree ${args.join(' ')}`,
     );
   }
   // Headless `crates/os-native` MUST stay strictly zero-GUI-deps (#148).
@@ -238,7 +254,7 @@ export async function checkPqcDependencyIsolation() {
   const coreutilsLockNames=lockfilePackageNames(await readFile(join(repoRoot,'crates/coreutils/Cargo.lock'),'utf8'));
   const coreutilsEd25519=coreutilsLockNames.filter(name=>/ed25519/i.test(name));
   assert.deepEqual(coreutilsEd25519,[],`forbidden ed25519 crate(s) found in crates/coreutils/Cargo.lock: ${coreutilsEd25519.join(', ')}`);
-  console.log('PQC / CNSA 2.0, TPM2, & Native-GUI WASM dependency isolation verified (wasm32/wasip1 aws-lc-sys=0, native-tpm2=0, native-gui=0; os-client-kernel ml-kem=0 & normal pqc-auth=0; pqc-auth hosts slh-dsa publisher keygen; Cargo.lock ed25519=0).');
+  console.log('PQC / CNSA 2.0, TPM2, Native-GUI, & Native-Net/DB WASM dependency isolation verified (wasm32/wasip1 aws-lc-sys=0, native-tpm2=0, native-gui=0, native-net-db=0; os-client-kernel ml-kem=0 & normal pqc-auth=0; pqc-auth hosts slh-dsa publisher keygen; Cargo.lock ed25519=0).');
 }
 const isMain=Boolean(process.argv[1])&&realpathSync(resolve(process.argv[1]))===realpathSync(fileURLToPath(import.meta.url));
 if(isMain) {

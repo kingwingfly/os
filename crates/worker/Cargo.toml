@@ -33,3 +33,6 @@ cowtree = { package = "os-cowtree", path = "../cowtree" }
 os-cluster-state = { path = "../cluster-state" }
 os-cloud-iam = { path = "../cloud-iam" }
 os-varlink = { path = "../varlink" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rusqlite.workspace = true

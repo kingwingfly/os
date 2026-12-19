@@ -392,7 +392,7 @@ pub enum ControllerRpcCapability {
     ListSnapshots = 6,
     CloneVolume = 7,
     PublishReadonly = 8,
-    SingleNodeMultiWriter = 12,
+    SingleNodeMultiWriter = 13,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

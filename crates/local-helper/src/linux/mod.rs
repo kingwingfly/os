@@ -9,15 +9,21 @@ mod tests;
 
 use abi::Errno;
 use abi::local_helper::{CONTROL_MAX, Request};
+use bytes::Bytes;
 use fs::HelperEngine;
+use http::{Method, Response, StatusCode};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use serde_json::{Value, json};
 use std::fs::File;
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 const MAX_INFLIGHT_HTTP: usize = 32;
@@ -243,194 +249,249 @@ fn dispatch_http(
         });
 }
 
-enum ReadUntilError {
-    Eof,
-    TimedOut,
-    TooBig,
-    Io,
+struct DeadlineSyncIo<'a> {
+    stream: &'a mut TcpStream,
+    want_read: Arc<AtomicBool>,
+    want_write: Arc<AtomicBool>,
+    service_responded: Arc<AtomicBool>,
+    wrote_final_response: Arc<AtomicBool>,
 }
 
-fn read_with_deadline(
-    stream: &mut TcpStream,
-    buf: &mut [u8],
-    start: Instant,
-    deadline: Duration,
-) -> Result<usize, ReadUntilError> {
-    loop {
-        let Some(remaining) = deadline.checked_sub(start.elapsed()) else {
-            return Err(ReadUntilError::TimedOut);
-        };
-        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
-        match stream.read(buf) {
-            Ok(0) => return Err(ReadUntilError::Eof),
-            Ok(n) => return Ok(n),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                if start.elapsed() >= deadline {
-                    return Err(ReadUntilError::TimedOut);
+impl hyper::rt::Read for DeadlineSyncIo<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        mut buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut tmp = [0u8; 8192];
+        let max_len = buf.remaining().min(tmp.len());
+        loop {
+            match self.stream.read(&mut tmp[..max_len]) {
+                Ok(n) => {
+                    buf.put_slice(&tmp[..n]);
+                    return Poll::Ready(Ok(()));
                 }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.want_read.store(true, Ordering::Relaxed);
+                    return Poll::Pending;
+                }
+                Err(e) => return Poll::Ready(Err(e)),
             }
-            Err(_) => return Err(ReadUntilError::Io),
         }
     }
 }
 
-struct ParsedHeaders {
-    method: String,
-    origin: Option<String>,
-    authorization: Option<String>,
-    content_length: Option<usize>,
-    chunked: bool,
-    expect_continue: bool,
+impl hyper::rt::Write for DeadlineSyncIo<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            match self.stream.write(buf) {
+                Ok(n) => {
+                    if n > 0
+                        && (self.service_responded.load(Ordering::Acquire)
+                            || !buf.starts_with(b"HTTP/1.1 1"))
+                    {
+                        self.wrote_final_response.store(true, Ordering::Relaxed);
+                    }
+                    return Poll::Ready(Ok(n));
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.want_write.store(true, Ordering::Relaxed);
+                    return Poll::Pending;
+                }
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            match self.stream.flush() {
+                Ok(()) => return Poll::Ready(Ok(())),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let _ = self.stream.flush();
+        Poll::Ready(Ok(()))
+    }
 }
 
-fn parse_http_head(raw: &[u8]) -> Result<ParsedHeaders, (u16, Errno, &'static str)> {
-    let text =
-        std::str::from_utf8(raw).map_err(|_| (400, Errno::EINVAL, "invalid HTTP headers"))?;
-    let mut lines = text.split("\r\n");
-    let req_line = lines
-        .next()
-        .ok_or((400, Errno::EINVAL, "missing request line"))?;
-    let mut parts = req_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or((400, Errno::EINVAL, "missing HTTP method"))?
-        .to_owned();
-    let _target = parts
-        .next()
-        .ok_or((400, Errno::EINVAL, "missing HTTP target"))?;
-    let version = parts
-        .next()
-        .ok_or((400, Errno::EINVAL, "missing HTTP version"))?;
-    if !version.starts_with("HTTP/1.") || parts.next().is_some() {
-        return Err((400, Errno::EINVAL, "unsupported HTTP version"));
-    }
+fn cors_response_builder(status: StatusCode, origin: &str) -> http::response::Builder {
+    Response::builder()
+        .status(status)
+        .header("Access-Control-Allow-Origin", origin)
+        .header("Access-Control-Allow-Methods", "POST, OPTIONS")
+        .header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, Authorization",
+        )
+        .header("Access-Control-Allow-Private-Network", "true")
+        .header("Vary", "Origin")
+        .header("Connection", "close")
+}
 
-    let mut origin = None;
-    let mut authorization = None;
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    let mut expect_continue = false;
+fn json_http_response(status: StatusCode, origin: &str, body: Value) -> Response<Full<Bytes>> {
+    let bytes = Bytes::from(body.to_string().into_bytes());
+    cors_response_builder(status, origin)
+        .header("Content-Type", "application/json")
+        .header("Content-Length", bytes.len().to_string())
+        .body(Full::new(bytes))
+        .expect("valid helper HTTP response")
+}
 
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let Some((name, val)) = line.split_once(':') else {
-            return Err((400, Errno::EINVAL, "malformed HTTP header"));
-        };
-        let val = val.trim();
-        if name.eq_ignore_ascii_case("origin") {
-            origin = Some(val.to_owned());
-        } else if name.eq_ignore_ascii_case("authorization") {
-            authorization = Some(val.to_owned());
-        } else if name.eq_ignore_ascii_case("content-length") {
-            let len = val
-                .parse::<usize>()
-                .map_err(|_| (400, Errno::EINVAL, "invalid Content-Length"))?;
-            if let Some(prev) = content_length
-                && prev != len
-            {
-                return Err((400, Errno::EINVAL, "conflicting Content-Length"));
-            }
-            content_length = Some(len);
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            if val.eq_ignore_ascii_case("chunked") {
-                chunked = true;
-            } else {
-                return Err((400, Errno::EINVAL, "unsupported Transfer-Encoding"));
-            }
-        } else if name.eq_ignore_ascii_case("expect") && val.eq_ignore_ascii_case("100-continue") {
-            expect_continue = true;
-        }
-    }
+fn err_http_response(
+    status: StatusCode,
+    origin: &str,
+    errno: Errno,
+    detail: &str,
+) -> Response<Full<Bytes>> {
+    json_http_response(
+        status,
+        origin,
+        json!({
+            "errno": errno,
+            "error": detail,
+        }),
+    )
+}
 
-    if chunked && content_length.is_some() {
-        return Err((
-            400,
-            Errno::EINVAL,
-            "conflicting Transfer-Encoding and Content-Length",
+async fn handle_helper_request(
+    req: http::Request<hyper::body::Incoming>,
+    allowed_origin: &str,
+    master_token: &str,
+    tx: &mpsc::SyncSender<(Request, mpsc::SyncSender<Result<Value, Errno>>)>,
+) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    let origin = req
+        .headers()
+        .get("origin")
+        .and_then(|v| v.to_str().ok());
+    if origin != Some(allowed_origin) {
+        return Ok(err_http_response(
+            StatusCode::FORBIDDEN,
+            allowed_origin,
+            Errno::EACCES,
+            "origin mismatch",
         ));
     }
 
-    Ok(ParsedHeaders {
-        method,
-        origin,
-        authorization,
-        content_length,
-        chunked,
-        expect_continue,
-    })
-}
-
-fn read_chunk_line(
-    stream: &mut TcpStream,
-    buf: &mut Vec<u8>,
-    pos: &mut usize,
-    start: Instant,
-    deadline: Duration,
-) -> Result<String, ReadUntilError> {
-    let mut scratch = [0u8; 8192];
-    loop {
-        if let Some(rel) = buf[*pos..].windows(2).position(|w| w == b"\r\n") {
-            let line = std::str::from_utf8(&buf[*pos..*pos + rel])
-                .map_err(|_| ReadUntilError::Io)?
-                .to_owned();
-            *pos += rel + 2;
-            return Ok(line);
-        }
-        if buf.len() - *pos > 4096 {
-            return Err(ReadUntilError::Io);
-        }
-        let n = read_with_deadline(stream, &mut scratch, start, deadline)?;
-        buf.extend_from_slice(&scratch[..n]);
+    if *req.method() == Method::OPTIONS {
+        return Ok(cors_response_builder(StatusCode::NO_CONTENT, allowed_origin)
+            .body(Full::new(Bytes::new()))
+            .expect("valid OPTIONS response"));
     }
-}
 
-fn read_chunked_body(
-    stream: &mut TcpStream,
-    mut buf: Vec<u8>,
-    start: Instant,
-    deadline: Duration,
-) -> Result<Vec<u8>, ReadUntilError> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    let mut scratch = [0u8; 8192];
+    if *req.method() != Method::POST {
+        return Ok(err_http_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            allowed_origin,
+            Errno::EINVAL,
+            "POST required",
+        ));
+    }
 
-    loop {
-        let line = read_chunk_line(stream, &mut buf, &mut pos, start, deadline)?;
-        let size_hex = line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| ReadUntilError::Io)?;
-        if chunk_len == 0 {
-            break;
-        }
-        if out.len().saturating_add(chunk_len) > CONTROL_MAX {
-            return Err(ReadUntilError::TooBig);
-        }
-        let need = chunk_len + 2;
-        while buf.len() - pos < need {
-            let n = read_with_deadline(stream, &mut scratch, start, deadline)?;
-            buf.extend_from_slice(&scratch[..n]);
-            if buf.len() - pos > CONTROL_MAX + 8 {
-                return Err(ReadUntilError::TooBig);
+    let provided = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if !sys::constant_time_eq(provided.as_bytes(), master_token.as_bytes()) {
+        return Ok(err_http_response(
+            StatusCode::UNAUTHORIZED,
+            allowed_origin,
+            Errno::EACCES,
+            "unauthorized",
+        ));
+    }
+
+    if let Some(len) = req
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        && len > CONTROL_MAX
+    {
+        return Ok(err_http_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            allowed_origin,
+            Errno::E2BIG,
+            "request body exceeds maximum",
+        ));
+    }
+
+    let raw = match Limited::new(req.into_body(), CONTROL_MAX).collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(err) => {
+            if err.downcast_ref::<LengthLimitError>().is_some() {
+                return Ok(err_http_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    allowed_origin,
+                    Errno::E2BIG,
+                    "request body exceeds maximum",
+                ));
             }
+            return Ok(err_http_response(
+                StatusCode::BAD_REQUEST,
+                allowed_origin,
+                Errno::EIO,
+                "failed reading body",
+            ));
         }
-        out.extend_from_slice(&buf[pos..pos + chunk_len]);
-        if &buf[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
-            return Err(ReadUntilError::Io);
+    };
+
+    let parsed: Request = match serde_json::from_slice(&raw) {
+        Ok(r) => r,
+        Err(_) => {
+            // Distinguish legacy/unknown protocol frames (`{"op": ...}`, unknown versioned envelopes)
+            // from syntactically invalid JSON so callers fail with EPROTONOSUPPORT cleanly.
+            let (errno, msg) = match serde_json::from_slice::<Value>(&raw) {
+                Ok(val) if val.is_object() => {
+                    (Errno::EPROTONOSUPPORT, "unsupported local-helper protocol")
+                }
+                _ => (Errno::EINVAL, "invalid JSON request"),
+            };
+            return Ok(err_http_response(
+                StatusCode::BAD_REQUEST,
+                allowed_origin,
+                errno,
+                msg,
+            ));
         }
-        pos += need;
-        if pos > 65536 {
-            buf.drain(..pos);
-            pos = 0;
-        }
+    };
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if tx.send((parsed, reply_tx)).is_err() {
+        return Ok(err_http_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            allowed_origin,
+            Errno::ENODEV,
+            "helper engine unavailable",
+        ));
     }
-    Ok(out)
+    match reply_rx.recv() {
+        Ok(Ok(value)) => Ok(json_http_response(StatusCode::OK, allowed_origin, value)),
+        Ok(Err(errno)) => Ok(err_http_response(
+            StatusCode::BAD_REQUEST,
+            allowed_origin,
+            errno,
+            errno.text(),
+        )),
+        Err(_) => Ok(err_http_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            allowed_origin,
+            Errno::ENODEV,
+            "helper engine disconnected",
+        )),
+    }
 }
 
 pub(crate) fn serve_http_connection(
@@ -441,239 +502,107 @@ pub(crate) fn serve_http_connection(
     deadline: Duration,
 ) {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_write_timeout(Some(deadline));
+    let _ = stream.set_nonblocking(true);
+    let fd = stream.as_raw_fd();
     let start = Instant::now();
+    let want_read = Arc::new(AtomicBool::new(false));
+    let want_write = Arc::new(AtomicBool::new(false));
+    let service_responded = Arc::new(AtomicBool::new(false));
+    let wrote_final_response = Arc::new(AtomicBool::new(false));
 
-    let mut head_buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
-    let head_end = loop {
-        if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
+    let io = DeadlineSyncIo {
+        stream: &mut stream,
+        want_read: Arc::clone(&want_read),
+        want_write: Arc::clone(&want_write),
+        service_responded: Arc::clone(&service_responded),
+        wrote_final_response: Arc::clone(&wrote_final_response),
+    };
+    let svc = hyper::service::service_fn(move |req| {
+        let service_responded = Arc::clone(&service_responded);
+        async move {
+            let resp = handle_helper_request(req, allowed_origin, master_token, tx).await;
+            service_responded.store(true, Ordering::Release);
+            resp
         }
-        if head_buf.len() >= HEADER_MAX {
+    });
+
+    let mut conn = pin!(
+        hyper::server::conn::http1::Builder::new()
+            .keep_alive(false)
+            .max_buf_size(HEADER_MAX)
+            .title_case_headers(true)
+            .serve_connection(io, svc)
+    );
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut timed_out = false;
+    let conn_res = loop {
+        want_read.store(false, Ordering::Relaxed);
+        want_write.store(false, Ordering::Relaxed);
+        match conn.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => break Some(res),
+            Poll::Pending => {
+                let mut events: libc::c_short = 0;
+                if want_read.load(Ordering::Relaxed) {
+                    events |= libc::POLLIN;
+                }
+                if want_write.load(Ordering::Relaxed) {
+                    events |= libc::POLLOUT;
+                }
+                if events == 0 {
+                    continue;
+                }
+                let Some(remaining) = deadline.checked_sub(start.elapsed()) else {
+                    timed_out = true;
+                    break None;
+                };
+                if remaining.is_zero() {
+                    timed_out = true;
+                    break None;
+                }
+                let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if rc == 0 && start.elapsed() >= deadline {
+                    timed_out = true;
+                    break None;
+                }
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break None;
+                }
+            }
+        }
+    };
+    drop(conn);
+
+    if !wrote_final_response.load(Ordering::Relaxed) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        if timed_out {
+            let _ = write_err_response(
+                &mut stream,
+                408,
+                allowed_origin,
+                Errno::ETIMEDOUT,
+                "request read timed out",
+            );
+        } else if let Some(Err(err)) = conn_res
+            && (err.is_parse_too_large() || err.is_parse())
+        {
             let _ = write_err_response(
                 &mut stream,
                 400,
                 allowed_origin,
                 Errno::EINVAL,
-                "request headers exceed maximum",
-            );
-            return;
-        }
-        match read_with_deadline(&mut stream, &mut tmp, start, deadline) {
-            Ok(n) => head_buf.extend_from_slice(&tmp[..n]),
-            Err(ReadUntilError::Eof) => return,
-            Err(ReadUntilError::TimedOut) => {
-                let _ = write_err_response(
-                    &mut stream,
-                    408,
-                    allowed_origin,
-                    Errno::ETIMEDOUT,
-                    "request header read timed out",
-                );
-                return;
-            }
-            Err(_) => {
-                let _ = write_err_response(
-                    &mut stream,
-                    400,
-                    allowed_origin,
-                    Errno::EIO,
-                    "failed reading request headers",
-                );
-                return;
-            }
-        }
-    };
-
-    let leftover = head_buf.split_off(head_end + 4);
-    head_buf.truncate(head_end);
-
-    let headers = match parse_http_head(&head_buf) {
-        Ok(h) => h,
-        Err((status, errno, msg)) => {
-            let _ = write_err_response(&mut stream, status, allowed_origin, errno, msg);
-            return;
-        }
-    };
-
-    if headers.origin.as_deref() != Some(allowed_origin) {
-        let _ = write_err_response(
-            &mut stream,
-            403,
-            allowed_origin,
-            Errno::EACCES,
-            "origin mismatch",
-        );
-        return;
-    }
-
-    if headers.method == "OPTIONS" {
-        let _ = write_http_response(&mut stream, 204, allowed_origin, None);
-        return;
-    }
-
-    if headers.method != "POST" {
-        let _ = write_err_response(
-            &mut stream,
-            405,
-            allowed_origin,
-            Errno::EINVAL,
-            "POST required",
-        );
-        return;
-    }
-
-    let provided = headers
-        .authorization
-        .as_deref()
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
-    if !sys::constant_time_eq(provided.as_bytes(), master_token.as_bytes()) {
-        let _ = write_err_response(
-            &mut stream,
-            401,
-            allowed_origin,
-            Errno::EACCES,
-            "unauthorized",
-        );
-        return;
-    }
-
-    if let Some(len) = headers.content_length
-        && len > CONTROL_MAX
-    {
-        let _ = write_err_response(
-            &mut stream,
-            413,
-            allowed_origin,
-            Errno::E2BIG,
-            "request body exceeds maximum",
-        );
-        return;
-    }
-
-    if headers.expect_continue {
-        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-        let _ = stream.flush();
-    }
-
-    let raw = if headers.chunked {
-        match read_chunked_body(&mut stream, leftover, start, deadline) {
-            Ok(body) => body,
-            Err(ReadUntilError::TimedOut) => {
-                let _ = write_err_response(
-                    &mut stream,
-                    408,
-                    allowed_origin,
-                    Errno::ETIMEDOUT,
-                    "request body read timed out",
-                );
-                return;
-            }
-            Err(ReadUntilError::TooBig) => {
-                let _ = write_err_response(
-                    &mut stream,
-                    413,
-                    allowed_origin,
-                    Errno::E2BIG,
-                    "request body exceeds maximum",
-                );
-                return;
-            }
-            Err(_) => {
-                let _ = write_err_response(
-                    &mut stream,
-                    400,
-                    allowed_origin,
-                    Errno::EIO,
-                    "failed reading body",
-                );
-                return;
-            }
-        }
-    } else {
-        let expected = headers.content_length.unwrap_or(0);
-        let mut body = Vec::with_capacity(expected.min(65536));
-        let take = expected.min(leftover.len());
-        body.extend_from_slice(&leftover[..take]);
-        let mut buf = [0u8; 8192];
-        while body.len() < expected {
-            let need = (expected - body.len()).min(buf.len());
-            match read_with_deadline(&mut stream, &mut buf[..need], start, deadline) {
-                Ok(n) => body.extend_from_slice(&buf[..n]),
-                Err(ReadUntilError::TimedOut) => {
-                    let _ = write_err_response(
-                        &mut stream,
-                        408,
-                        allowed_origin,
-                        Errno::ETIMEDOUT,
-                        "request body read timed out",
-                    );
-                    return;
-                }
-                Err(_) => {
-                    let _ = write_err_response(
-                        &mut stream,
-                        400,
-                        allowed_origin,
-                        Errno::EIO,
-                        "failed reading body",
-                    );
-                    return;
-                }
-            }
-        }
-        body
-    };
-
-    let parsed: Request = match serde_json::from_slice(&raw) {
-        Ok(r) => r,
-        Err(_) => {
-            // Distinguish legacy/unknown protocol frames (`{"op": ...}`, unknown versioned envelopes)
-            // from syntactically invalid JSON so callers fail with EPROTONOSUPPORT cleanly.
-            let status_errno = match serde_json::from_slice::<Value>(&raw) {
-                Ok(val) if val.is_object() => {
-                    (Errno::EPROTONOSUPPORT, "unsupported local-helper protocol")
-                }
-                _ => (Errno::EINVAL, "invalid JSON request"),
-            };
-            let _ = write_err_response(
-                &mut stream,
-                400,
-                allowed_origin,
-                status_errno.0,
-                status_errno.1,
-            );
-            return;
-        }
-    };
-
-    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    if tx.send((parsed, reply_tx)).is_err() {
-        let _ = write_err_response(
-            &mut stream,
-            503,
-            allowed_origin,
-            Errno::ENODEV,
-            "helper engine unavailable",
-        );
-        return;
-    }
-    match reply_rx.recv() {
-        Ok(Ok(value)) => {
-            let _ = write_json_response(&mut stream, 200, allowed_origin, value);
-        }
-        Ok(Err(errno)) => {
-            let _ = write_err_response(&mut stream, 400, allowed_origin, errno, errno.text());
-        }
-        Err(_) => {
-            let _ = write_err_response(
-                &mut stream,
-                503,
-                allowed_origin,
-                Errno::ENODEV,
-                "helper engine disconnected",
+                "malformed HTTP request",
             );
         }
     }
