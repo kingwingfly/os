@@ -10,6 +10,8 @@ import { HostPresentationAdapter, gestureRect, dragStatistics } from '../web/gui
 import { enqueueSeat } from '../web/gui/seat-queue.js';
 import { PixelSurface, decodePixelSceneV1 } from '../web/gui/pixel-surface.js';
 import { createMockStorage, loadEsbuild } from './support/browser-mocks.mjs';
+import { readClientKernelSource } from './support/client-kernel-source.mjs';
+import { REPO_ROOT } from '../scripts/paths.mjs';
 
 const sha = s => createHash('sha384').update(s).digest('hex');
 test('G-05 sealed source pins each script and the verified stylesheet', async () => {
@@ -1582,7 +1584,7 @@ test('Phase 2 (#133): AccountPortal CloudApi allowlist, vault actions, #987 nits
 
   const [bridgeSrc, clientSrc, settingsCss, settingsHtml, settingsJs, settingsBinRs, mountsHtml, mountsJs, portalRs] = await Promise.all([
     readFile(new URL('../web/gui/compat-bridge.js', import.meta.url), 'utf8'),
-    readFile(new URL('../web/kernel/client.js', import.meta.url), 'utf8'),
+    readClientKernelSource(REPO_ROOT),
     readFile(new URL('../web/gui/settings/settings.css', import.meta.url), 'utf8'),
     readFile(new URL('../web/gui/settings/index.html', import.meta.url), 'utf8'),
     readFile(new URL('../web/gui/settings/settings.js', import.meta.url), 'utf8'),
@@ -1862,7 +1864,7 @@ test('Phase 2 (#133) Round-4 behavioral regressions: B1 vault grants, H3 hold(),
 
   // --- H8, H17, H18 wiring assertions in client.js, compat-bridge.js, app.js, settings.js ---
   const [clientSrc, bridgeSrc, appSrc, settingsJs] = await Promise.all([
-    readFile(new URL('../web/kernel/client.js', import.meta.url), 'utf8'),
+    readClientKernelSource(REPO_ROOT),
     readFile(new URL('../web/gui/compat-bridge.js', import.meta.url), 'utf8'),
     readFile(new URL('../web/app.js', import.meta.url), 'utf8'),
     readFile(new URL('../web/gui/settings/settings.js', import.meta.url), 'utf8'),
@@ -1884,7 +1886,7 @@ test('Phase 2 (#133) Round-4 behavioral regressions: B1 vault grants, H3 hold(),
     'R4-H7: local-files.js must bypass mount_vfs_sys when X-OS-Sysroot is set',
   );
   // Verify H17 post-mint recheck sits strictly between coalescePortalCloudMint and fetch.
-  const mintIdx = clientSrc.indexOf('await coalescePortalCloudMint(');
+  const mintIdx = clientSrc.indexOf('await kernelCtx.coalescePortalCloudMint(');
   const fetchIdx = clientSrc.indexOf('const resp = await fetch(path, fetchOpts);', mintIdx);
   assert.ok(mintIdx > 0 && fetchIdx > mintIdx);
   assert.ok(
@@ -2004,7 +2006,7 @@ test('R4 H7/H8: closeOnLeaving routes secondary claims with keepalive fetch and 
 
     const [appSrc, clientSrc] = await Promise.all([
       readFile(new URL('../web/app.js', import.meta.url), 'utf8'),
-      readFile(new URL('../web/kernel/client.js', import.meta.url), 'utf8'),
+      readClientKernelSource(REPO_ROOT),
     ]);
     assert.ok(appSrc.includes('shouldClearServerShare: () => (expectedUid !== null ? canRunRemote() : false)'));
     assert.ok(appSrc.includes('pendingCloudLogoutUid'));
@@ -2012,8 +2014,8 @@ test('R4 H7/H8: closeOnLeaving routes secondary claims with keepalive fetch and 
     assert.ok(appSrc.includes("'X-OS-Expected-Uid': String(pendingCloudLogoutUid)"));
     assert.ok(clientSrc.includes('portal.selfSignOutGen === expectedSessionGen'));
     assert.ok(clientSrc.includes('portal.selfSignOutGen = null;'), 'R7 H3: resetPortalCloudSessionState must clear stale selfSignOutGen');
-    assert.ok(clientSrc.includes('if (portalCloudMint.getSessionGen() !== signOutSessionGen) return;'), 'R7 H3: superseded sign-out must skip driveCloudOnlineTarget(stop)');
-    assert.ok(clientSrc.includes('if (!invalidated) portalCloudMint.invalidate();'), 'R6 H3: single invalidate on normal sign-out return');
+    assert.ok(clientSrc.includes('portalCloudMint.getSessionGen() !== signOutSessionGen) return;'), 'R7 H3: superseded sign-out must skip driveCloudOnlineTarget(stop)');
+    assert.ok(clientSrc.includes('if (!invalidated) kernelCtx.portalCloudMint.invalidate();') || clientSrc.includes('if (!invalidated) portalCloudMint.invalidate();'), 'R6 H3: single invalidate on normal sign-out return');
     assert.ok(clientSrc.includes('const isSignInOrRegister ='), 'R6 M5: vault_action must enforce cloudSessionGen check');
     assert.ok(clientSrc.includes('canceledPortalResponse(portal.kind, sessionChanged, portal.action)'), 'R6 M6: stale portal during guiInput backoff must deliver sanitized cancel');
     assert.ok(clientSrc.includes('response: redactAccountPortalResponse(portal, response)'));
@@ -2517,14 +2519,14 @@ test('Phase 3 R3-H19 & R3-H20: portal_cloud_api routes /api/volumes/* to volumes
   assert.ok(closeIdx > 0);
   const instrumented = `${rawIife.slice(0, closeIdx)}
 self.__r4Test = {
-  setKernel: k => { kernel = k; self.kernel = k; starting = Promise.resolve(); stage0ReadyResolve(); },
-  prepareCloudForCmdline: (c, ch, e) => prepareCloudForCmdline(c, ch, e),
+  setKernel: k => { kernelCtx.kernel = k; self.kernel = k; kernelCtx.starting = Promise.resolve(); kernelCtx.stage0ReadyResolve(); },
+  prepareCloudForCmdline: (c, ch, e) => kernelCtx.prepareCloudForCmdline(c, ch, e),
   invokePortalCloudApi: async (reqId, method, path, bodyJson = null, expectedUid = 1000) => {
-    login = {
+    kernelCtx.login = {
       epoch: 1,
       current: () => ({ connected: true, session: { id: 'sess-r4', uid: 1000, generation: 1 } }),
     };
-    const sess = guiSession();
+    const sess = kernelCtx.guiSession();
     const binding = {
       pid: 77,
       endpoint: 1,
@@ -2535,7 +2537,7 @@ self.__r4Test = {
       isMounts: false,
       cloudAccess: true,
     };
-    guiPortals.set(reqId, {
+    kernelCtx.guiPortals.set(reqId, {
       request: reqId,
       surface: 1,
       pid: 77,
@@ -2546,17 +2548,17 @@ self.__r4Test = {
       isSettings: true,
       isMounts: false,
       cloudAccess: true,
-      cloudSessionGen: portalCloudMint.getSessionGen(),
+      cloudSessionGen: kernelCtx.portalCloudMint.getSessionGen(),
       selfSignOutGen: null,
     });
-    kernel.gui_surface_binding = () => JSON.stringify(binding);
+    kernelCtx.kernel.gui_surface_binding = () => JSON.stringify(binding);
     try {
-      return await dispatch({
+      return await kernelCtx.dispatch({
         type: 'portal_cloud_api',
         args: { portalRequest: reqId, method, path, bodyJson, expectedUid },
       }, 1, 1);
     } finally {
-      guiPortals.delete(reqId);
+      kernelCtx.guiPortals.delete(reqId);
     }
   },
 };
@@ -2911,17 +2913,17 @@ test('Phase 3 R4-H11 & R4-H24: sysroot mutations preserve volume_ids/ro_volume_i
   const closeIdx = rawIife.lastIndexOf('})();');
   const instrumented = `${rawIife.slice(0, closeIdx)}
 self.__r5GuiTest = {
-  setKernel: k => { kernel = k; self.kernel = k; starting = Promise.resolve(); stage0ReadyResolve(); },
-  addPort: p => { ports.add(p); },
-  boot: override => { starting = null; return boot(override); },
-  resolveStage0Choice: ch => { stage0SelectionWait?.resolve(ch); },
+  setKernel: k => { kernelCtx.kernel = k; self.kernel = k; kernelCtx.starting = Promise.resolve(); kernelCtx.stage0ReadyResolve(); },
+  addPort: p => { kernelCtx.ports.add(p); },
+  boot: override => { kernelCtx.starting = null; return kernelCtx.boot(override); },
+  resolveStage0Choice: ch => { kernelCtx.stage0SelectionWait?.resolve(ch); },
   invokePortalCloudApi: async (reqId, method, path, bodyJson = null, expectedUid = 1000) => {
-    login = {
+    kernelCtx.login = {
       epoch: 1,
       current: () => ({ connected: true, session: { id: 'sess-r5', uid: 1000, generation: 1 } }),
     };
-    const sess = guiSession();
-    guiPortals.set(reqId, {
+    const sess = kernelCtx.guiSession();
+    kernelCtx.guiPortals.set(reqId, {
       request: reqId,
       surface: 1,
       pid: 77,
@@ -2932,20 +2934,20 @@ self.__r5GuiTest = {
       isSettings: true,
       isMounts: false,
       cloudAccess: true,
-      cloudSessionGen: portalCloudMint.getSessionGen(),
+      cloudSessionGen: kernelCtx.portalCloudMint.getSessionGen(),
       selfSignOutGen: null,
     });
-    kernel.gui_surface_binding = () => JSON.stringify({
+    kernelCtx.kernel.gui_surface_binding = () => JSON.stringify({
       pid: 77, endpoint: 1, uid: 1000, session: 'sess-r5', loginGeneration: 1,
       isSettings: true, isMounts: false, cloudAccess: true,
     });
     try {
-      return await dispatch({
+      return await kernelCtx.dispatch({
         type: 'portal_cloud_api',
         args: { portalRequest: reqId, method, path, bodyJson, expectedUid },
       }, 1, 1);
     } finally {
-      guiPortals.delete(reqId);
+      kernelCtx.guiPortals.delete(reqId);
     }
   },
 };
@@ -3531,20 +3533,20 @@ test('Phase 3 R6 (#1205, R5-H21, R5-M25): verify_catalog non-mutating portal par
   const closeIdx = rawIife.lastIndexOf('})();');
   const instrumented = `${rawIife.slice(0, closeIdx)}
 self.__r6Test = {
-  setKernel: k => { kernel = k; self.kernel = k; starting = Promise.resolve(); stage0ReadyResolve(); },
-  addPort: p => { ports.add(p); },
-  boot: override => { starting = null; return boot(override); },
-  resolveStage0Choice: ch => { stage0SelectionWait?.resolve(ch); },
+  setKernel: k => { kernelCtx.kernel = k; self.kernel = k; kernelCtx.starting = Promise.resolve(); kernelCtx.stage0ReadyResolve(); },
+  addPort: p => { kernelCtx.ports.add(p); },
+  boot: override => { kernelCtx.starting = null; return kernelCtx.boot(override); },
+  resolveStage0Choice: ch => { kernelCtx.stage0SelectionWait?.resolve(ch); },
   setupGuiSession: () => {
-    login = {
+    kernelCtx.login = {
       epoch: 1,
       current: () => ({ connected: true, session: { id: 'sess-r6', uid: 1000, generation: 1 } }),
     };
   },
-  setGuiActivation: surfaceId => { guiActivation = { surface: surfaceId, session: guiSession() }; },
-  getGuiActivation: () => guiActivation,
-  hasPendingPortal: reqId => guiPortals.has(reqId),
-  deletePendingPortal: reqId => { guiPortals.delete(reqId); },
+  setGuiActivation: surfaceId => { kernelCtx.guiActivation = { surface: surfaceId, session: kernelCtx.guiSession() }; },
+  getGuiActivation: () => kernelCtx.guiActivation,
+  hasPendingPortal: reqId => kernelCtx.guiPortals.has(reqId),
+  deletePendingPortal: reqId => { kernelCtx.guiPortals.delete(reqId); },
 };
 })();`;
 
@@ -4056,7 +4058,7 @@ self.__r6Test = {
 test('Settings sysroot feedback, unmount action, and Stage 0 RO scope rollback contracts', async () => {
   const settingsHtml = await readFile(new URL('../web/gui/settings/index.html', import.meta.url), 'utf8');
   const settingsJs = await readFile(new URL('../web/gui/settings/settings.js', import.meta.url), 'utf8');
-  const clientJs = await readFile(new URL('../web/kernel/client.js', import.meta.url), 'utf8');
+  const clientJs = await readClientKernelSource(REPO_ROOT);
 
   // 1. Settings exposes Unmount button, tracks mounted_sysroots + feedback_seq, resets toast dedup on dismiss,
   //    warns when Volumes/Cloud FS scope is off, and uses effectiveCloudContext for Set as Boot Default.

@@ -10,6 +10,7 @@ import { NativeMount } from '../web/kernel/native-mount.js';
 import { serviceHost } from './mount-service-host.mjs';
 import { SourceRegistry, mountPageRequest, serveMountBackend } from '../web/kernel/source-registry.js';
 import { loadClientKernelWasm } from './wasm-helper.mjs';
+import { readClientKernelSourceSync } from './support/client-kernel-source.mjs';
 
 const LOCAL_FD = CLIENT_PAGE_FD_BASE;
 const OS_FD_ROOT = 0x7ffffffd;
@@ -3101,7 +3102,10 @@ test('#154: serveMountBackend lazily synchronizes uninitialized SourceRegistry b
 
   // Static wiring guard: client.js must sync mount session on graphical desktop/mounts launch
   // and must not attach folder-picker error copy to canceled non-mutating capabilities probes.
-  const clientSrc = readFileSync(join(repoRoot, 'web/kernel/client.js'), 'utf8');
-  assert.ok(clientSrc.includes('await guiExecutor.syncMountSession?.(workspace)'));
+  const clientSrc = readClientKernelSourceSync(repoRoot);
+  assert.ok(
+    clientSrc.includes('await kernelCtx.guiExecutor.syncMountSession?.(workspace)')
+      || clientSrc.includes('await guiExecutor.syncMountSession?.(workspace)'),
+  );
   assert.ok(clientSrc.includes("const isCapabilities = action?.action === 'capabilities';"));
 });

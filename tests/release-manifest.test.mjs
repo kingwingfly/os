@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import vm from 'node:vm';
+import { readClientKernelSource } from './support/client-kernel-source.mjs';
 import {
   ALG_ML_DSA_87,
   ALG_SLH_DSA_SHA2_256S,
@@ -1329,7 +1330,7 @@ test('Phase 4 R2 (#1338 #4, B9, H9, H11): offline-installer RootTemplate/Base/PR
   }
 
   // 5. Verify B9, H9 & H11 contracts in `web/kernel/client.js`.
-  const clientSrc = await readFile(join(ROOT, 'web/kernel/client.js'), 'utf8');
+  const clientSrc = await readClientKernelSource(ROOT);
   assert.ok(clientSrc.includes("p.default_user = 'root';"), 'B9: client.js must reset default_user to root');
   assert.ok(clientSrc.includes("activeFailure?.kind !== 'amutable_legacy_etc_reset_required'"), 'H9: client.js must gate stage0_reset_legacy_root on amutable_legacy_etc_reset_required');
   assert.ok(clientSrc.includes('stopDesktopShellForOwner'), 'H11: client.js must stop prior desktop-shell across user switches');
@@ -1338,7 +1339,11 @@ test('Phase 4 R2 (#1338 #4, B9, H9, H11): offline-installer RootTemplate/Base/PR
   assert.ok(clientSrc.includes('user manager control socket peer credentials mismatch'), 'R2-H15: client.js must verify fallback user manager socket peerCred');
   assert.ok(clientSrc.includes('desktop-shell fallback helper credentials mismatch'), 'R2-H15: client.js must verify fallback helper PID uid/gid before signaling');
   assert.ok(clientSrc.includes('remountRootForReboot'), 'E2E #15: client.js machine_reboot must remount /usr & root via remountRootForReboot');
-  assert.ok(clientSrc.includes('const nextWorkspace = await guiExecutor.currentWorkspace()'), 'E2E #4: gui_greeter_switch_user must initialize session VFS via currentWorkspace() before gui_service_control_rpc');
+  assert.ok(
+    clientSrc.includes('const nextWorkspace = await kernelCtx.guiExecutor.currentWorkspace()')
+      || clientSrc.includes('const nextWorkspace = await guiExecutor.currentWorkspace()'),
+    'E2E #4: gui_greeter_switch_user must initialize session VFS via currentWorkspace() before gui_service_control_rpc',
+  );
 });
 
 test('Phase 4 R3 (R2-B1): validateSystemComposition accepts Base /lib -> usr/lib & /lib64 -> usr/lib and enforces composition.rs parity', () => {

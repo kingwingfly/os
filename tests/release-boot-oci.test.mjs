@@ -359,21 +359,21 @@ test('Phase 3 R2 B1/H1/H11/H13-H17: OCI scope, H1 delegation domain restriction,
     assert.ok(closeIdx > 0, 'esbuild IIFE must end with })();');
     const instrumentedCode = `${rawIife.slice(0, closeIdx)}
 self.__r2Test = {
-  setKernel: k => { kernel = k; self.kernel = k; starting = Promise.resolve(); stage0ReadyResolve(); },
-  deferStage0Ready: () => { stage0Ready = newStage0Ready(); },
-  resolveStage0Ready: () => { stage0ReadyResolve(); },
-  setTrustJson: j => { bootOptsCached = { trustJson: j }; },
-  getCloudEsps: () => [...stage0CloudEsps.keys()],
-  clearEsps: () => clearStage0CloudEsps(),
-  lockVault: () => vaultHost.zeroizeCustody({ bumpLockEpoch: true }),
-  prepareCloudForCmdline: (c, ch, e) => prepareCloudForCmdline(c, ch, e),
+  setKernel: k => { kernelCtx.kernel = k; self.kernel = k; kernelCtx.starting = Promise.resolve(); kernelCtx.stage0ReadyResolve(); },
+  deferStage0Ready: () => { kernelCtx.stage0Ready = kernelCtx.newStage0Ready(); },
+  resolveStage0Ready: () => { kernelCtx.stage0ReadyResolve(); },
+  setTrustJson: j => { kernelCtx.bootOptsCached = { trustJson: j }; },
+  getCloudEsps: () => [...kernelCtx.stage0CloudEsps.keys()],
+  clearEsps: () => kernelCtx.clearStage0CloudEsps(),
+  lockVault: () => kernelCtx.vaultHost.zeroizeCustody({ bumpLockEpoch: true }),
+  prepareCloudForCmdline: (c, ch, e) => kernelCtx.prepareCloudForCmdline(c, ch, e),
   invokePortalVerify: async (action, argOverrides = {}) => {
     const reqId = 9001;
-    login = {
+    kernelCtx.login = {
       epoch: 1,
       current: () => ({ connected: true, session: { id: 'sess-r2', uid: 1000, generation: 1 } }),
     };
-    const sess = guiSession();
+    const sess = kernelCtx.guiSession();
     const binding = {
       pid: 55,
       endpoint: 1,
@@ -384,7 +384,7 @@ self.__r2Test = {
       isMounts: false,
       cloudAccess: true,
     };
-    guiPortals.set(reqId, {
+    kernelCtx.guiPortals.set(reqId, {
       request: reqId,
       surface: 1,
       pid: 55,
@@ -395,13 +395,13 @@ self.__r2Test = {
       isSettings: true,
       isMounts: false,
       cloudAccess: true,
-      cloudSessionGen: portalCloudMint.getSessionGen(),
+      cloudSessionGen: kernelCtx.portalCloudMint.getSessionGen(),
       selfSignOutGen: null,
     });
-    const origBinding = kernel.gui_surface_binding;
-    kernel.gui_surface_binding = () => JSON.stringify(binding);
+    const origBinding = kernelCtx.kernel.gui_surface_binding;
+    kernelCtx.kernel.gui_surface_binding = () => JSON.stringify(binding);
     try {
-      return await dispatch({
+      return await kernelCtx.dispatch({
         type: 'portal_verify_catalog',
         args: {
           portalRequest: reqId,
@@ -415,8 +415,8 @@ self.__r2Test = {
         },
       }, 1, 1);
     } finally {
-      kernel.gui_surface_binding = origBinding;
-      guiPortals.delete(reqId);
+      kernelCtx.kernel.gui_surface_binding = origBinding;
+      kernelCtx.guiPortals.delete(reqId);
     }
   },
 };

@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import vm from 'node:vm';
 import { createOfflineInstaller } from '../web/kernel/offline-installer.js';
+import { readClientKernelSource } from './support/client-kernel-source.mjs';
 import {
   BOOT_PROFILE_DB_VERSION,
   BOOT_PROFILE_STORE,
@@ -66,12 +67,12 @@ test('Phase 4 (#135): root-only BootProfile defaults, homed username validation,
   }
 
   // Verify web host & Stage 0 legacy mutable /etc reset guidance uses safe APIs (no window.confirm).
-  const clientSrc = await readFile(join(ROOT, 'web/kernel/client.js'), 'utf8');
+  const clientSrc = await readClientKernelSource(ROOT);
   assert.ok(clientSrc.includes('amutable_legacy_etc_reset_required'));
   assert.ok(clientSrc.includes('stage0_reset_legacy_root'));
   assert.ok(clientSrc.includes('boot_reset_root_volume'));
-  assert.ok(clientSrc.includes('workspace?.identity?.uid ?? login?.current()?.session?.uid ?? 0'));
-  assert.ok(!clientSrc.includes('workspace?.identity?.uid ?? login?.current()?.session?.uid ?? 1000'));
+  assert.ok(clientSrc.includes('workspace?.identity?.uid ?? kernelCtx.login?.current()?.session?.uid ?? 0') || clientSrc.includes('workspace?.identity?.uid ?? login?.current()?.session?.uid ?? 0'));
+  assert.ok(!clientSrc.includes('workspace?.identity?.uid ?? login?.current()?.session?.uid ?? 1000') && !clientSrc.includes('workspace?.identity?.uid ?? kernelCtx.login?.current()?.session?.uid ?? 1000'));
 
   const stage0Src = await readFile(join(ROOT, 'web/stage0-menu.js'), 'utf8');
   assert.ok(stage0Src.includes('amutable_legacy_etc_reset_required'));
@@ -90,7 +91,7 @@ test('Phase 4 R4 (R3-H11, R3-H14, machine_reboot deadlock): fail-closed desktop-
   const esbuildMod = await loadEsbuild();
   const realJsSha = sha384(PQC_JS_BYTES);
   const realWasmSha = sha384(PQC_WASM_BYTES);
-  const clientSrc = await readFile(join(ROOT, 'web/kernel/client.js'), 'utf8');
+  const clientSrc = await readClientKernelSource(ROOT);
   const bundled = await esbuildMod.build({
     absWorkingDir: ROOT,
     entryPoints: ['web/kernel/client.js'],
@@ -1439,7 +1440,7 @@ test('Phase 5 (#136): Stage 0 boot-attempt badges, Factory Reset confirmation mo
   assert.ok(stage0Src.includes('data-stage0-factory-reset-confirm'), 'Stage 0 menu must expose confirm submit button');
   assert.ok(stage0Src.includes("kernelPort().request('stage0_factory_reset'"), 'Stage 0 confirmation modal must invoke stage0_factory_reset RPC');
 
-  const clientSrc = await readFile(join(ROOT, 'web/kernel/client.js'), 'utf8');
+  const clientSrc = await readClientKernelSource(ROOT);
   assert.ok(clientSrc.includes("'stage0_factory_reset'"), 'STAGE0_RPCS must allow stage0_factory_reset');
   assert.ok(clientSrc.includes('kernel.stage0_factory_reset('), 'client.js must invoke kernel.stage0_factory_reset');
   assert.ok(clientSrc.includes('/api/volumes/factory-reset'), 'client.js cloudFactoryResetVolume must call POST /api/volumes/factory-reset');
@@ -1459,7 +1460,7 @@ test('Phase 5 (#136): Stage 0 boot-attempt badges, Factory Reset confirmation mo
   assert.ok(clientSrc.includes('set_boot_state_json('), 'client.js must hydrate boot_state from IDB v2');
   assert.ok(clientSrc.includes('set_security_state_json('), 'client.js must hydrate security_state from IDB v2');
   assert.ok(clientSrc.includes('kernel.take_soft_reboot_event'), 'client.js case reexec must handle in-place Stage 2 soft-reboot on the same Web Worker');
-  assert.ok(clientSrc.includes('workerInstanceId: kernelId'), 'client.js must expose identical workerInstanceId across soft-reboot');
+  assert.ok(clientSrc.includes('workerInstanceId: kernelCtx.kernelId') || clientSrc.includes('workerInstanceId: kernelId'), 'client.js must expose identical workerInstanceId across soft-reboot');
 
   const bridgeSrc = await readFile(join(ROOT, 'web/gui/compat-bridge.js'), 'utf8');
   assert.ok(bridgeSrc.includes("port.on('system-soft-reboot'"), 'compat-bridge.js must handle system-soft-reboot without full page reload');
