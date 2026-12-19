@@ -12,12 +12,14 @@ import {
 } from '../web/kernel/vault-host.js';
 import {
   FORBIDDEN_WASM_GUI_RE,
+  FORBIDDEN_WASM_NATIVE_NET_DB_RE,
   FORBIDDEN_WASM_TPM2_RE,
   WASM_TPM2_ISOLATION_CHECKS,
   checkPqcDependencyIsolation,
   checkWasmAssetSizes,
   checkWasmTpm2DependencyIsolation,
   findForbiddenNativeGuiCrates,
+  findForbiddenNativeNetDbCrates,
   findForbiddenNativeTpm2Crates,
   parseCargoTreeDepthEntries,
 } from '../scripts/conformance/check-browser.mjs';
@@ -223,6 +225,7 @@ test('node scripts/conformance/check-browser.mjs executes and passes end-to-end'
   );
   assert.match(out, /native-tpm2=0/);
   assert.match(out, /native-gui=0/);
+  assert.match(out, /native-net-db=0/);
   assert.match(out, /aws-lc-sys=0/);
   assert.match(out, /ed25519=0/);
 });
@@ -247,4 +250,31 @@ test('check-browser.mjs native-GUI ban regex enforces strict WASM isolation (#14
     '1wry v0.50.0',
   ].join('\n'));
   assert.deepEqual(findForbiddenNativeGuiCrates(leakedTree, { allowWorkspaceRootOsNativeGui: true }), ['wgpu', 'wry']);
+});
+
+test('check-browser.mjs native net/db ban regex enforces strict WASM isolation', () => {
+  for (const name of [
+    'rusqlite',
+    'libsqlite3-sys',
+    'hyper',
+    'hyper-util',
+    'http-body-util',
+    'tungstenite',
+    'tokio-tungstenite',
+    'tonic',
+    'tonic-prost',
+    'prost',
+    'h2',
+  ]) {
+    assert.equal(FORBIDDEN_WASM_NATIVE_NET_DB_RE.test(name), true, `expected '${name}' to match FORBIDDEN_WASM_NATIVE_NET_DB_RE`);
+  }
+  for (const name of ['os-cowfs', 'os-client-kernel', 'os-abi', 'serde', 'url']) {
+    assert.equal(FORBIDDEN_WASM_NATIVE_NET_DB_RE.test(name), false, `expected '${name}' not to match FORBIDDEN_WASM_NATIVE_NET_DB_RE`);
+  }
+  const leakedTree = parseCargoTreeDepthEntries([
+    '0os-cowfs v0.1.0 (/repo/crates/cowfs)',
+    '1rusqlite v0.44.0',
+    '1tonic v0.14.11',
+  ].join('\n'));
+  assert.deepEqual(findForbiddenNativeNetDbCrates(leakedTree), ['rusqlite', 'tonic']);
 });

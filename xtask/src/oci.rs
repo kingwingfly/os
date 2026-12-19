@@ -1,12 +1,13 @@
-//! Host-native OCI Distribution v1.1 CLI (`cargo xtask oci ...`) built on pure-Rust std
-//! `TcpStream` HTTP/1.1 + native `rustls` TLS 1.3 (`https://`) with zero external HTTP crates
-//! (`docs/architecture/contract.md` §2.15; #81).
+//! Host-native OCI Distribution v1.1 CLI (`cargo xtask oci ...`) built on `hyper` HTTP/1.1 +
+//! `url` + native `rustls` TLS 1.3 (`https://`) (`docs/architecture/contract.md` §2.15; #81).
 
+use crate::cdp::http_client::SyncIo;
 use crate::tls::{self, TlsProfile};
 use abi::Errno;
 use abi::fs::{OpenOptions, Timespec, WriteAt};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
 use cowfs::native_sqlite::{NativePackStore, NativeSqliteHeadStore};
 use cowfs::oci_client::verify_pqc_referrers_dual_at;
 use cowfs::{
@@ -16,6 +17,9 @@ use cowfs::{
     import_oci_tar_layers, mirror_oci_artifact, push_cowfs_snapshot,
 };
 use cowtree::{VolumeId, WriterMode};
+use http::header::CONTENT_LENGTH;
+use http::{HeaderName, HeaderValue, Method};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use os_image::{
     ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, ML_DSA_87_SEED_LEN, SIGNING_DOMAIN_OCI_ARTIFACT_V4,
     SLH_DSA_SHA2_256S_SECRET_KEY_LEN, Trust, sign_dual_v4, unhex,
@@ -24,12 +28,16 @@ use os_oci::OciReference;
 use rustls::ClientConfig;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::future::Future;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use url::{Host, Url};
 use vfs::{BoxFuture, Cred, Filesystem};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -134,7 +142,8 @@ impl NativeOciTransport {
         headers: &[(String, String)],
         body: &[u8],
     ) -> vfs::Result<OciHttpReply> {
-        if !is_valid_http_token(method)
+        let http_method = Method::from_bytes(method.as_bytes()).map_err(|_| Errno::EINVAL)?;
+        if method.is_empty()
             || url.is_empty()
             || url.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'#')
         {
@@ -163,14 +172,21 @@ impl NativeOciTransport {
         let same_origin = scheme == self.base_scheme
             && hosts_match(&host, &self.base_host)
             && port == self.base_port;
+        let host_header = format_host_header(scheme, &host, port);
+        let mut builder = http::Request::builder()
+            .method(http_method)
+            .uri(&path_and_query)
+            .header("Host", &host_header)
+            .header("Connection", "close");
+
         let mut has_auth_header = false;
+        let mut has_len = false;
         for (k, v) in headers {
-            if !is_valid_header_name(k)
-                || k.eq_ignore_ascii_case("host")
-                || v.bytes().any(|b| b < 0x20 || b == 0x7f)
-            {
+            if k.eq_ignore_ascii_case("host") || v.bytes().any(|b| b < 0x20 || b == 0x7f) {
                 return Err(Errno::EINVAL);
             }
+            let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| Errno::EINVAL)?;
+            let val = HeaderValue::from_str(v).map_err(|_| Errno::EINVAL)?;
             if !same_origin && is_cross_origin_restricted_header(k) {
                 return Err(Errno::EACCES);
             }
@@ -180,26 +196,17 @@ impl NativeOciTransport {
                     return Err(Errno::EACCES);
                 }
             }
-        }
-
-        let host_header = format_host_header(scheme, &host, port);
-        let mut req = format!(
-            "{method} {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n"
-        );
-        let mut has_len = false;
-        for (k, v) in headers {
             if k.eq_ignore_ascii_case("content-length") {
                 has_len = true;
             }
-            req.push_str(k);
-            req.push_str(": ");
-            req.push_str(v);
-            req.push_str("\r\n");
+            builder = builder.header(name, val);
         }
         if !has_len && (!body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH")) {
-            req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            builder = builder.header("Content-Length", body.len().to_string());
         }
-        req.push_str("\r\n");
+        let req = builder
+            .body(Full::new(Bytes::copy_from_slice(body)))
+            .map_err(|_| Errno::EINVAL)?;
 
         match scheme {
             Scheme::Http => {
@@ -214,7 +221,7 @@ impl NativeOciTransport {
                     require_loopback,
                     Some(IO_TIMEOUT),
                 )?;
-                let reply = round_trip_http(&mut stream, method, req.as_bytes(), body);
+                let reply = round_trip_http(&mut stream, req);
                 let _ = stream.shutdown(Shutdown::Both);
                 reply
             }
@@ -230,7 +237,7 @@ impl NativeOciTransport {
                     rustls::ClientConnection::new(tls_cfg, server_name).map_err(|_| Errno::EIO)?;
                 let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
                 complete_tls_handshake_with_deadline(&mut tls_stream, deadline)?;
-                let reply = round_trip_http(&mut tls_stream, method, req.as_bytes(), body);
+                let reply = round_trip_http(&mut tls_stream, req);
                 // Always emit best-effort close_notify even if HTTP parsing failed on a healthy
                 // TLS stream, so peers reading to EOF do not observe unexpected truncation.
                 shutdown_tls_stream(&mut tls_stream);
@@ -449,93 +456,110 @@ fn shutdown_tls_stream(
     let _ = tls_stream.sock.shutdown(Shutdown::Write);
 }
 
-fn round_trip_http<S: Read + Write>(
+fn round_trip_http<S: Read + Write + Unpin>(
     stream: &mut S,
-    method: &str,
-    req_head: &[u8],
-    body: &[u8],
+    req: http::Request<Full<Bytes>>,
 ) -> vfs::Result<OciHttpReply> {
-    stream.write_all(req_head).map_err(|_| Errno::ENOTCONN)?;
-    if !body.is_empty() {
-        stream.write_all(body).map_err(|_| Errno::ENOTCONN)?;
-    }
-    stream.flush().map_err(|_| Errno::ENOTCONN)?;
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
 
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    if read_bounded_line(&mut reader, &mut status_line, MAX_HEADER_LINE_BYTES)? == 0 {
-        return Err(Errno::EIO);
-    }
-    let mut parts = status_line.split_ascii_whitespace();
-    let http_ver = parts.next().ok_or(Errno::EIO)?;
-    if !http_ver.starts_with("HTTP/1.") {
-        return Err(Errno::EIO);
-    }
-    let status: u16 = parts
-        .next()
-        .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|s| s.parse().ok())
-        .filter(|&code| (100..=599).contains(&code))
-        .ok_or(Errno::EIO)?;
+    let (mut sender, conn) = {
+        let mut hs = pin!(
+            hyper::client::conn::http1::Builder::new()
+                .max_headers(MAX_RESPONSE_HEADERS)
+                .max_buf_size(MAX_HEADER_LINE_BYTES.saturating_mul(2))
+                .title_case_headers(true)
+                .handshake(SyncIo::new(stream))
+        );
+        match hs.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(pair)) => pair,
+            Poll::Ready(Err(_)) | Poll::Pending => return Err(Errno::EIO),
+        }
+    };
 
-    let mut resp_headers: Vec<(String, String)> = Vec::new();
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    loop {
-        let mut line = String::new();
-        let n = read_bounded_line(&mut reader, &mut line, MAX_HEADER_LINE_BYTES)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if resp_headers.len() >= MAX_RESPONSE_HEADERS {
-            return Err(Errno::EIO);
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_string();
-            let val = v.trim().to_string();
-            if key.eq_ignore_ascii_case("content-length") {
-                let parsed: usize = val.parse().map_err(|_| Errno::EIO)?;
-                if let Some(prev) = content_length
-                    && prev != parsed
-                {
-                    return Err(Errno::EIO);
-                }
-                content_length = Some(parsed);
-            } else if key.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
+    let mut conn = pin!(conn);
+    let mut conn_done = false;
+    let resp = {
+        let mut send_fut = pin!(sender.send_request(req));
+        loop {
+            if let Poll::Ready(res) = send_fut.as_mut().poll(&mut cx) {
+                break res.map_err(|_| Errno::EIO)?;
             }
-            resp_headers.push((key, val));
+            if !conn_done {
+                match conn.as_mut().poll(&mut cx) {
+                    Poll::Ready(Ok(())) => conn_done = true,
+                    Poll::Ready(Err(_)) => return Err(Errno::EIO),
+                    Poll::Pending => {}
+                }
+            }
+            if let Poll::Ready(res) = send_fut.as_mut().poll(&mut cx) {
+                break res.map_err(|_| Errno::EIO)?;
+            }
+            if conn_done {
+                return Err(Errno::EIO);
+            }
         }
-    }
+    };
+    drop(sender);
 
-    let resp_body = if method.eq_ignore_ascii_case("HEAD")
-        || status == 204
-        || status == 304
-        || (100..200).contains(&status)
+    let (parts, body) = resp.into_parts();
+    let status = parts.status.as_u16();
+    if let Some(cl) = parts
+        .headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        && cl > MAX_HTTP_BODY_BYTES
     {
-        Vec::new()
-    } else if chunked {
-        read_chunked_body(&mut reader)?
-    } else if let Some(len) = content_length {
-        if len > MAX_HTTP_BODY_BYTES {
-            return Err(Errno::EFBIG);
+        return Err(Errno::EFBIG);
+    }
+    let resp_headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_owned(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+
+    let resp_body = {
+        let mut collect_fut = pin!(Limited::new(body, MAX_HTTP_BODY_BYTES).collect());
+        loop {
+            if let Poll::Ready(res) = collect_fut.as_mut().poll(&mut cx) {
+                break match res {
+                    Ok(collected) => collected.to_bytes().to_vec(),
+                    Err(err) => {
+                        if err.downcast_ref::<LengthLimitError>().is_some() {
+                            return Err(Errno::EFBIG);
+                        }
+                        return Err(Errno::EIO);
+                    }
+                };
+            }
+            if !conn_done {
+                match conn.as_mut().poll(&mut cx) {
+                    Poll::Ready(Ok(())) => conn_done = true,
+                    Poll::Ready(Err(_)) => return Err(Errno::EIO),
+                    Poll::Pending => {}
+                }
+            }
+            if let Poll::Ready(res) = collect_fut.as_mut().poll(&mut cx) {
+                break match res {
+                    Ok(collected) => collected.to_bytes().to_vec(),
+                    Err(err) => {
+                        if err.downcast_ref::<LengthLimitError>().is_some() {
+                            return Err(Errno::EFBIG);
+                        }
+                        return Err(Errno::EIO);
+                    }
+                };
+            }
+            if conn_done {
+                return Err(Errno::EIO);
+            }
         }
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf).map_err(|_| Errno::EIO)?;
-        buf
-    } else {
-        let mut buf = Vec::new();
-        reader
-            .take((MAX_HTTP_BODY_BYTES as u64) + 1)
-            .read_to_end(&mut buf)
-            .map_err(|_| Errno::EIO)?;
-        if buf.len() > MAX_HTTP_BODY_BYTES {
-            return Err(Errno::EFBIG);
-        }
-        buf
     };
 
     Ok(OciHttpReply {
@@ -543,53 +567,6 @@ fn round_trip_http<S: Read + Write>(
         headers: resp_headers,
         body: resp_body,
     })
-}
-
-fn read_bounded_line<R: BufRead>(
-    reader: &mut R,
-    out: &mut String,
-    max_bytes: usize,
-) -> vfs::Result<usize> {
-    out.clear();
-    let mut raw = Vec::new();
-    let n = reader
-        .take((max_bytes as u64) + 1)
-        .read_until(b'\n', &mut raw)
-        .map_err(|_| Errno::EIO)?;
-    if raw.len() > max_bytes {
-        return Err(Errno::EIO);
-    }
-    let text = String::from_utf8(raw).map_err(|_| Errno::EIO)?;
-    *out = text;
-    Ok(n)
-}
-
-fn is_valid_http_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
-}
-
-fn is_valid_header_name(s: &str) -> bool {
-    is_valid_http_token(s)
 }
 
 fn is_sensitive_auth_header(name: &str) -> bool {
@@ -689,112 +666,54 @@ impl OciTransport for NativeOciTransport {
 }
 
 fn parse_http_url(url: &str) -> Result<(Scheme, String, u16, String)> {
-    if url.is_empty() || url.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'#') {
+    if url.is_empty()
+        || url
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'#' || b == b'\\')
+    {
         return Err(format!("invalid characters in URL {url:?}").into());
     }
-    let (scheme, rest) = if let Some(rest) = strip_ascii_scheme_prefix(url, b"https://") {
-        (Scheme::Https, rest)
-    } else if let Some(rest) = strip_ascii_scheme_prefix(url, b"http://") {
-        (Scheme::Http, rest)
-    } else {
+    if !has_http_or_https_scheme(url) {
         return Err(
             format!("only http:// and https:// URLs are supported by xtask oci (got {url})")
                 .into(),
         );
-    };
-    let (authority, path) = match rest.find(['/', '?']) {
-        Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], rest[idx..].to_string()),
-        Some(idx) => (&rest[..idx], format!("/{}", &rest[idx..])),
-        None => (rest, "/".to_string()),
-    };
-    if authority.is_empty() {
-        return Err(format!("empty host in URL {url}").into());
     }
-    if authority.contains('@') || authority.contains('\\') {
+    let parsed = Url::parse(url).map_err(|e| format!("invalid URL {url}: {e}"))?;
+    let scheme = match parsed.scheme() {
+        "http" => Scheme::Http,
+        "https" => Scheme::Https,
+        _ => {
+            return Err(
+                format!("only http:// and https:// URLs are supported by xtask oci (got {url})")
+                    .into(),
+            );
+        }
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.authority().contains('@')
+    {
         return Err(format!("invalid authority in URL {url}").into());
     }
-    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
-        let Some((ipv6_raw, tail)) = after_open.split_once(']') else {
-            return Err(format!("unclosed IPv6 bracket in URL {url}").into());
-        };
-        let v6: Ipv6Addr = ipv6_raw
-            .parse()
-            .map_err(|_| format!("invalid IPv6 host in URL {url}"))?;
-        let port = if tail.is_empty() {
-            scheme.default_port()
-        } else if let Some(port_raw) = tail.strip_prefix(':') {
-            parse_nonzero_port(port_raw, url)?
-        } else {
-            return Err(format!("invalid IPv6 authority suffix in URL {url}").into());
-        };
-        (v6.to_string(), port)
-    } else {
-        if authority.contains('[') || authority.contains(']') {
-            return Err(format!("unexpected bracket in URL {url}").into());
-        }
-        match authority.rsplit_once(':') {
-            Some((h, p)) => {
-                if h.contains(':') {
-                    return Err(format!("IPv6 literal must be bracketed in URL {url}").into());
-                }
-                (h.to_string(), parse_nonzero_port(p, url)?)
-            }
-            None => (authority.to_string(), scheme.default_port()),
-        }
+    let host = match parsed.host() {
+        Some(Host::Domain(d)) if !d.is_empty() => d.to_string(),
+        Some(Host::Ipv4(v4)) => v4.to_string(),
+        Some(Host::Ipv6(v6)) => v6.to_string(),
+        _ => return Err(format!("empty host in URL {url}").into()),
     };
-    if host.is_empty() {
-        return Err(format!("empty host in URL {url}").into());
+    let port = match parsed.port() {
+        Some(0) => return Err(format!("port 0 is not allowed in URL {url}").into()),
+        Some(p) => p,
+        None => scheme.default_port(),
+    };
+    let mut path = parsed.path().to_string();
+    if path.is_empty() {
+        path.push('/');
+    }
+    if let Some(q) = parsed.query() {
+        path.push('?');
+        path.push_str(q);
     }
     Ok((scheme, host, port, path))
-}
-
-fn parse_nonzero_port(raw: &str, url: &str) -> Result<u16> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("invalid port '{raw}' in URL {url}").into());
-    }
-    let port: u16 = raw
-        .parse()
-        .map_err(|_| format!("invalid port '{raw}' in URL {url}"))?;
-    if port == 0 {
-        return Err(format!("port 0 is not allowed in URL {url}").into());
-    }
-    Ok(port)
-}
-
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> vfs::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let mut size_line = String::new();
-        if read_bounded_line(reader, &mut size_line, MAX_HEADER_LINE_BYTES)? == 0 {
-            return Err(Errno::EIO);
-        }
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| Errno::EIO)?;
-        if chunk_len == 0 {
-            for _ in 0..=MAX_RESPONSE_HEADERS {
-                let mut trailer = String::new();
-                let n = read_bounded_line(reader, &mut trailer, MAX_HEADER_LINE_BYTES)?;
-                if n == 0 || trailer == "\r\n" || trailer == "\n" {
-                    return Ok(out);
-                }
-            }
-            return Err(Errno::EIO);
-        }
-        let start = out.len();
-        let end = start.checked_add(chunk_len).ok_or(Errno::EFBIG)?;
-        if end > MAX_HTTP_BODY_BYTES {
-            return Err(Errno::EFBIG);
-        }
-        out.resize(end, 0);
-        reader
-            .read_exact(&mut out[start..end])
-            .map_err(|_| Errno::EIO)?;
-        let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf).map_err(|_| Errno::EIO)?;
-        if crlf != *b"\r\n" {
-            return Err(Errno::EIO);
-        }
-    }
 }
 
 fn now_timespec() -> Timespec {
@@ -1472,6 +1391,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
 
     fn sv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
@@ -2219,7 +2139,10 @@ mod tests {
             if weird == "http://é" {
                 assert!(has);
                 let (scheme, host, port, path) = parse_http_url(weird).unwrap();
-                assert_eq!((scheme, host.as_str(), port, path.as_str()), (Scheme::Http, "é", 80, "/"));
+                assert_eq!(
+                    (scheme, host.as_str(), port, path.as_str()),
+                    (Scheme::Http, "xn--9ca", 80, "/")
+                );
             } else {
                 assert!(!has, "expected false for {weird:?}");
                 assert!(parse_http_url(weird).is_err(), "expected Err for {weird:?}");

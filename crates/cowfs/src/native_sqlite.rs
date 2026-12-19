@@ -1,8 +1,7 @@
 //! Native SQLite (`WAL` + `synchronous=FULL`) [`HeadStore`], atomic `fsync(2)` + `pread(2)`
 //! [`PackStore`], and OS `flock(2)` writer/GC exclusion (`contract.md` §2.15, #77).
 //!
-//! Uses direct FFI against system `libsqlite3` (`#[link(name = "sqlite3")]`) with zero extra
-//! third-party Cargo dependencies.
+//! Uses safe native-only `rusqlite` linked against system `libsqlite3`.
 
 use abi::Errno;
 use abi::fs::Timespec;
@@ -17,364 +16,179 @@ use cowtree::{
     VolumeHead, VolumeId, WriterLease, WriterLockGuard, WriterMode, digest_to_hex,
     generate_lineage_id, inspect_outer_envelope_verified, is_encrypted_envelope, sha384,
 };
+use rusqlite::{Connection, ErrorCode, OpenFlags, Params, Row, params, types::ValueRef};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::ptr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use vfs::{BoxFuture, Result};
 
 // -----------------------------------------------------------------------------
-// Minimal libsqlite3 C ABI bindings
+// Safe rusqlite wrapper & Errno mapping
 // -----------------------------------------------------------------------------
 
-#[repr(C)]
-struct Sqlite3 {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-struct Sqlite3Stmt {
-    _private: [u8; 0],
-}
-
-const SQLITE_OK: c_int = 0;
-const SQLITE_FULL: c_int = 13;
-const SQLITE_BUSY: c_int = 5;
-const SQLITE_LOCKED: c_int = 6;
-const SQLITE_CONSTRAINT: c_int = 19;
-const SQLITE_ROW: c_int = 100;
-const SQLITE_DONE: c_int = 101;
-const SQLITE_NULL: c_int = 5;
-
-const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
-const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
-const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
-
-// SQLITE_TRANSIENT = (void(*)(void*))-1
-const SQLITE_TRANSIENT: isize = -1;
-
-#[link(name = "sqlite3")]
-unsafe extern "C" {
-    fn sqlite3_open_v2(
-        filename: *const c_char,
-        pp_db: *mut *mut Sqlite3,
-        flags: c_int,
-        z_vfs: *const c_char,
-    ) -> c_int;
-    fn sqlite3_close_v2(db: *mut Sqlite3) -> c_int;
-    fn sqlite3_busy_timeout(db: *mut Sqlite3, ms: c_int) -> c_int;
-    fn sqlite3_exec(
-        db: *mut Sqlite3,
-        sql: *const c_char,
-        callback: Option<
-            unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int,
-        >,
-        arg: *mut c_void,
-        errmsg: *mut *mut c_char,
-    ) -> c_int;
-    fn sqlite3_free(ptr: *mut c_void);
-    fn sqlite3_prepare_v2(
-        db: *mut Sqlite3,
-        z_sql: *const c_char,
-        n_byte: c_int,
-        pp_stmt: *mut *mut Sqlite3Stmt,
-        pz_tail: *mut *const c_char,
-    ) -> c_int;
-    fn sqlite3_finalize(stmt: *mut Sqlite3Stmt) -> c_int;
-    fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int;
-    fn sqlite3_bind_int64(stmt: *mut Sqlite3Stmt, idx: c_int, val: i64) -> c_int;
-    fn sqlite3_bind_text(
-        stmt: *mut Sqlite3Stmt,
-        idx: c_int,
-        val: *const c_char,
-        n: c_int,
-        destructor: isize,
-    ) -> c_int;
-    fn sqlite3_bind_blob(
-        stmt: *mut Sqlite3Stmt,
-        idx: c_int,
-        val: *const c_void,
-        n: c_int,
-        destructor: isize,
-    ) -> c_int;
-    fn sqlite3_bind_null(stmt: *mut Sqlite3Stmt, idx: c_int) -> c_int;
-    fn sqlite3_column_type(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
-    fn sqlite3_column_int64(stmt: *mut Sqlite3Stmt, col: c_int) -> i64;
-    fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, col: c_int) -> *const u8;
-    fn sqlite3_column_blob(stmt: *mut Sqlite3Stmt, col: c_int) -> *const c_void;
-    fn sqlite3_column_bytes(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
-}
-
-fn map_sqlite_rc(rc: c_int) -> Errno {
-    match rc & 0xff {
-        SQLITE_FULL => Errno::ENOSPC,
-        SQLITE_BUSY | SQLITE_LOCKED => Errno::EBUSY,
-        SQLITE_CONSTRAINT => Errno::EEXIST,
+fn map_sqlite_err(err: rusqlite::Error) -> Errno {
+    match err {
+        rusqlite::Error::SqliteFailure(ffi_err, _) => match ffi_err.code {
+            ErrorCode::DiskFull => Errno::ENOSPC,
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => Errno::EBUSY,
+            ErrorCode::ConstraintViolation => Errno::EEXIST,
+            _ => Errno::EIO,
+        },
+        rusqlite::Error::NulError(_) => Errno::EINVAL,
         _ => Errno::EIO,
     }
 }
 
+fn validated_pack_id(id: &PackId) -> Result<&str> {
+    id.validate()?;
+    Ok(&id.0)
+}
+
+fn row_u64(row: &Row<'_>, idx: usize) -> Result<u64> {
+    Ok(row.get::<_, i64>(idx).map_err(map_sqlite_err)? as u64)
+}
+
+fn row_u32(row: &Row<'_>, idx: usize) -> Result<u32> {
+    Ok(row.get::<_, i64>(idx).map_err(map_sqlite_err)? as u32)
+}
+
+fn row_str(row: &Row<'_>, idx: usize) -> Result<String> {
+    match row.get_ref(idx).map_err(map_sqlite_err)? {
+        ValueRef::Null => Ok(String::new()),
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| Errno::EIO),
+        ValueRef::Integer(n) => Ok(n.to_string()),
+        ValueRef::Real(f) => Ok(f.to_string()),
+    }
+}
+
+fn row_opt_str(row: &Row<'_>, idx: usize) -> Result<Option<String>> {
+    match row.get_ref(idx).map_err(map_sqlite_err)? {
+        ValueRef::Null => Ok(None),
+        _ => row_str(row, idx).map(Some),
+    }
+}
+
+fn row_blob(row: &Row<'_>, idx: usize) -> Result<Vec<u8>> {
+    match row.get_ref(idx).map_err(map_sqlite_err)? {
+        ValueRef::Null => Ok(Vec::new()),
+        ValueRef::Blob(bytes) | ValueRef::Text(bytes) => Ok(bytes.to_vec()),
+        _ => Err(Errno::EIO),
+    }
+}
+
+fn row_digest(row: &Row<'_>, idx: usize) -> Result<Digest> {
+    let blob = row_blob(row, idx)?;
+    cowtree::CasDigest::from_slice(&blob).map_err(|_| Errno::EIO)
+}
+
+fn row_pack_id(row: &Row<'_>, idx: usize) -> Result<PackId> {
+    PackId::parse(row_str(row, idx)?).map_err(|_| Errno::EIO)
+}
+
 struct Db {
-    raw: *mut Sqlite3,
-}
-
-impl Drop for Db {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            unsafe {
-                sqlite3_close_v2(self.raw);
-            }
-        }
-    }
-}
-
-struct Stmt {
-    raw: *mut Sqlite3Stmt,
-}
-
-impl Drop for Stmt {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            unsafe {
-                sqlite3_finalize(self.raw);
-            }
-        }
-    }
+    conn: Connection,
 }
 
 impl Db {
-    fn open(path: &Path, flags: c_int) -> Result<Self> {
-        let c_path = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| Errno::EINVAL)?;
-        let mut raw: *mut Sqlite3 = ptr::null_mut();
-        let rc = unsafe { sqlite3_open_v2(c_path.as_ptr(), &mut raw, flags, ptr::null()) };
-        if rc != SQLITE_OK || raw.is_null() {
-            if !raw.is_null() {
-                unsafe {
-                    sqlite3_close_v2(raw);
-                }
-            }
-            return Err(map_sqlite_rc(rc));
-        }
-        let db = Self { raw };
-        unsafe {
-            sqlite3_busy_timeout(db.raw, 5000);
-        }
-        Ok(db)
+    fn open(path: &Path, flags: OpenFlags) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, flags).map_err(map_sqlite_err)?;
+        let _ = conn.busy_timeout(Duration::from_millis(5000));
+        Ok(Self { conn })
     }
 
     fn read_stored_format_version(&self) -> Result<Option<u32>> {
-        let stmt = self.prepare("SELECT value FROM meta WHERE key = 'format_version'")?;
-        if !stmt.step_row()? {
+        let Some(s) = self.query_opt(
+            "SELECT value FROM meta WHERE key = 'format_version'",
+            [],
+            |r| row_str(r, 0),
+        )?
+        else {
             return Ok(None);
-        }
-        let s = stmt.col_str(0)?;
+        };
         s.parse::<u32>().map(Some).map_err(|_| Errno::EIO)
     }
 
     fn validate_schema_version(&self) -> Result<()> {
         // A fresh schema may have no version until mkfs. Only an empty database
         // or one with our metadata table can be initialized here.
-        let schema = self.prepare("SELECT type, name FROM sqlite_master")?;
-        let mut any = false;
+        let entries = self.query_all("SELECT type, name FROM sqlite_master", [], |r| {
+            Ok((row_str(r, 0)?, row_str(r, 1)?))
+        })?;
+        if entries.is_empty() {
+            return Ok(());
+        }
         let mut meta = false;
         let mut heads = false;
-        while schema.step_row()? {
-            any = true;
-            match (schema.col_str(0)?.as_str(), schema.col_str(1)?.as_str()) {
+        for (ty, name) in &entries {
+            match (ty.as_str(), name.as_str()) {
                 ("table", "meta") => meta = true,
                 ("table", "heads") => heads = true,
                 _ => {}
             }
-        }
-        drop(schema);
-        if !any {
-            return Ok(());
         }
         if !meta {
             return Err(Errno::EPROTONOSUPPORT);
         }
         match self.read_stored_format_version()? {
             Some(COWFS_FORMAT_VERSION) => Ok(()),
-            None if heads && !self.prepare("SELECT 1 FROM heads LIMIT 1")?.step_row()? => Ok(()),
+            None if heads && !self.exists("SELECT 1 FROM heads LIMIT 1", [])? => Ok(()),
             _ => Err(Errno::EPROTONOSUPPORT),
         }
     }
 
     fn exec(&self, sql: &str) -> Result<()> {
-        let c_sql = CString::new(sql).map_err(|_| Errno::EINVAL)?;
-        let mut err_msg: *mut c_char = ptr::null_mut();
-        let rc = unsafe {
-            sqlite3_exec(
-                self.raw,
-                c_sql.as_ptr(),
-                None,
-                ptr::null_mut(),
-                &mut err_msg,
-            )
-        };
-        if !err_msg.is_null() {
-            unsafe {
-                sqlite3_free(err_msg.cast());
-            }
-        }
-        if rc != SQLITE_OK {
-            return Err(map_sqlite_rc(rc));
-        }
+        self.conn.execute_batch(sql).map_err(map_sqlite_err)
+    }
+
+    fn execute<P: Params>(&self, sql: &str, params: P) -> Result<()> {
+        self.conn.execute(sql, params).map_err(map_sqlite_err)?;
         Ok(())
     }
 
-    fn prepare(&self, sql: &str) -> Result<Stmt> {
-        let mut raw: *mut Sqlite3Stmt = ptr::null_mut();
-        let rc = unsafe {
-            sqlite3_prepare_v2(
-                self.raw,
-                sql.as_ptr().cast(),
-                sql.len() as c_int,
-                &mut raw,
-                ptr::null_mut(),
-            )
-        };
-        if rc != SQLITE_OK || raw.is_null() {
-            return Err(map_sqlite_rc(rc));
-        }
-        Ok(Stmt { raw })
-    }
-}
-
-impl Stmt {
-    fn bind_i64(&self, idx: c_int, val: i64) -> Result<()> {
-        let rc = unsafe { sqlite3_bind_int64(self.raw, idx, val) };
-        if rc != SQLITE_OK {
-            return Err(map_sqlite_rc(rc));
-        }
-        Ok(())
+    fn prepare(&self, sql: &str) -> Result<rusqlite::Statement<'_>> {
+        self.conn.prepare(sql).map_err(map_sqlite_err)
     }
 
-    fn bind_u64(&self, idx: c_int, val: u64) -> Result<()> {
-        self.bind_i64(idx, val as i64)
-    }
-
-    fn bind_str(&self, idx: c_int, val: &str) -> Result<()> {
-        let rc = unsafe {
-            sqlite3_bind_text(
-                self.raw,
-                idx,
-                val.as_ptr().cast(),
-                val.len() as c_int,
-                SQLITE_TRANSIENT,
-            )
-        };
-        if rc != SQLITE_OK {
-            return Err(map_sqlite_rc(rc));
-        }
-        Ok(())
-    }
-
-    fn bind_pack_id(&self, idx: c_int, id: &PackId) -> Result<()> {
-        id.validate()?;
-        self.bind_str(idx, &id.0)
-    }
-
-    fn bind_opt_str(&self, idx: c_int, val: Option<&str>) -> Result<()> {
-        match val {
-            Some(s) => self.bind_str(idx, s),
-            None => {
-                let rc = unsafe { sqlite3_bind_null(self.raw, idx) };
-                if rc != SQLITE_OK {
-                    return Err(map_sqlite_rc(rc));
-                }
-                Ok(())
-            }
+    fn query_opt<T, P: Params>(
+        &self,
+        sql: &str,
+        params: P,
+        f: impl FnOnce(&Row<'_>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let mut stmt = self.prepare(sql)?;
+        let mut rows = stmt.query(params).map_err(map_sqlite_err)?;
+        match rows.next().map_err(map_sqlite_err)? {
+            Some(row) => Ok(Some(f(row)?)),
+            None => Ok(None),
         }
     }
 
-    fn bind_blob(&self, idx: c_int, bytes: impl AsRef<[u8]>) -> Result<()> {
-        let bytes = bytes.as_ref();
-        let ptr = if bytes.is_empty() {
-            ptr::null()
-        } else {
-            bytes.as_ptr().cast()
-        };
-        let rc = unsafe {
-            sqlite3_bind_blob(self.raw, idx, ptr, bytes.len() as c_int, SQLITE_TRANSIENT)
-        };
-        if rc != SQLITE_OK {
-            return Err(map_sqlite_rc(rc));
+    fn exists<P: Params>(&self, sql: &str, params: P) -> Result<bool> {
+        Ok(self.query_opt(sql, params, |_| Ok(()))?.is_some())
+    }
+
+    fn query_all<T, P: Params>(
+        &self,
+        sql: &str,
+        params: P,
+        mut f: impl FnMut(&Row<'_>) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut stmt = self.prepare(sql)?;
+        let mut rows = stmt.query(params).map_err(map_sqlite_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+            out.push(f(row)?);
         }
-        Ok(())
-    }
-
-    fn step_row(&self) -> Result<bool> {
-        let rc = unsafe { sqlite3_step(self.raw) };
-        match rc {
-            SQLITE_ROW => Ok(true),
-            SQLITE_DONE => Ok(false),
-            _ => Err(map_sqlite_rc(rc)),
-        }
-    }
-
-    fn step_done(&self) -> Result<()> {
-        let rc = unsafe { sqlite3_step(self.raw) };
-        if rc == SQLITE_DONE || rc == SQLITE_ROW {
-            Ok(())
-        } else {
-            Err(map_sqlite_rc(rc))
-        }
-    }
-
-    fn col_u64(&self, col: c_int) -> u64 {
-        unsafe { sqlite3_column_int64(self.raw, col) as u64 }
-    }
-
-    fn col_u32(&self, col: c_int) -> u32 {
-        unsafe { sqlite3_column_int64(self.raw, col) as u32 }
-    }
-
-    fn col_str(&self, col: c_int) -> Result<String> {
-        let ptr = unsafe { sqlite3_column_text(self.raw, col) };
-        if ptr.is_null() {
-            return Ok(String::new());
-        }
-        let len = unsafe { sqlite3_column_bytes(self.raw, col) as usize };
-        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-        std::str::from_utf8(slice)
-            .map(str::to_owned)
-            .map_err(|_| Errno::EIO)
-    }
-
-    fn col_pack_id(&self, col: c_int) -> Result<PackId> {
-        PackId::parse(self.col_str(col)?).map_err(|_| Errno::EIO)
-    }
-
-    fn col_opt_str(&self, col: c_int) -> Result<Option<String>> {
-        if unsafe { sqlite3_column_type(self.raw, col) } == SQLITE_NULL {
-            return Ok(None);
-        }
-        self.col_str(col).map(Some)
-    }
-
-    fn col_blob(&self, col: c_int) -> Vec<u8> {
-        let len = unsafe { sqlite3_column_bytes(self.raw, col) as usize };
-        if len == 0 {
-            return Vec::new();
-        }
-        let ptr = unsafe { sqlite3_column_blob(self.raw, col) as *const u8 };
-        if ptr.is_null() {
-            return Vec::new();
-        }
-        unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
-    }
-
-    fn col_digest(&self, col: c_int) -> Result<Digest> {
-        let blob = self.col_blob(col);
-        cowtree::CasDigest::from_slice(&blob).map_err(|_| Errno::EIO)
+        Ok(out)
     }
 }
 
@@ -445,10 +259,9 @@ impl RoPinGuard for FlockRoPinGuard {}
 
 impl Drop for FlockRoPinGuard {
     fn drop(&mut self) {
-        if let Ok(stmt) = self.db.prepare("DELETE FROM ro_pins WHERE pin_id = ?1") {
-            let _ = stmt.bind_str(1, &self.pin_id);
-            let _ = stmt.step_done();
-        }
+        let _ = self
+            .db
+            .execute("DELETE FROM ro_pins WHERE pin_id = ?1", params![&self.pin_id]);
         let _ = fs::remove_file(&self.lock_path);
     }
 }
@@ -659,11 +472,11 @@ impl NativeSqliteHeadStore {
         fs::create_dir_all(&state_dir).map_err(map_io_err)?;
         let db_path = state_dir.join("cowfs.sqlite");
         if db_path.try_exists().map_err(map_io_err)? {
-            Db::open(&db_path, SQLITE_OPEN_READONLY)?.validate_schema_version()?;
+            Db::open(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?.validate_schema_version()?;
         }
         let db = Rc::new(Db::open(
             &db_path,
-            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?);
         // Recheck the actual writable connection if another opener raced initialization.
         db.validate_schema_version()?;
@@ -694,34 +507,30 @@ impl NativeSqliteHeadStore {
 
     /// Overwrite stored `format_version` metadata (for version-mismatch refusal tests).
     pub fn set_stored_format_version(&self, version: u32) -> Result<()> {
-        let stmt = self
-            .db
-            .prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('format_version', ?1)")?;
-        stmt.bind_str(1, &version.to_string())?;
-        stmt.step_done()
+        self.db.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('format_version', ?1)",
+            params![version.to_string()],
+        )
     }
 
     /// Bit-flip one byte in a stored B+tree node inside SQLite (for corruption `EIO` tests).
     pub fn corrupt_node_byte(&self, digest: &Digest, offset: usize) -> Result<bool> {
-        let sel = self
-            .db
-            .prepare("SELECT data FROM nodes WHERE digest = ?1")?;
-        sel.bind_blob(1, digest)?;
-        if !sel.step_row()? {
+        let Some(mut data) = self.db.query_opt(
+            "SELECT data FROM nodes WHERE digest = ?1",
+            params![digest.as_slice()],
+            |r| row_blob(r, 0),
+        )?
+        else {
             return Ok(false);
-        }
-        let mut data = sel.col_blob(0);
-        drop(sel);
+        };
         if offset >= data.len() {
             return Ok(false);
         }
         data[offset] ^= 0x01;
-        let upd = self
-            .db
-            .prepare("UPDATE nodes SET data = ?1 WHERE digest = ?2")?;
-        upd.bind_blob(1, &data)?;
-        upd.bind_blob(2, digest)?;
-        upd.step_done()?;
+        self.db.execute(
+            "UPDATE nodes SET data = ?1 WHERE digest = ?2",
+            params![&data, digest.as_slice()],
+        )?;
         Ok(true)
     }
 
@@ -769,43 +578,40 @@ impl NativeSqliteHeadStore {
     }
 
     fn delete_volume_rows_in_txn(&self, volume: &VolumeId) -> Result<()> {
-        let d_snap = self.db.prepare("DELETE FROM snapshots WHERE volume = ?1")?;
-        d_snap.bind_str(1, &volume.0)?;
-        d_snap.step_done()?;
-
-        let d_rec = self.db.prepare("DELETE FROM receipts WHERE volume = ?1")?;
-        d_rec.bind_str(1, &volume.0)?;
-        d_rec.step_done()?;
-
-        let d_enc = self
-            .db
-            .prepare("DELETE FROM volume_encryption WHERE volume = ?1")?;
-        d_enc.bind_str(1, &volume.0)?;
-        d_enc.step_done()?;
-
+        self.db
+            .execute("DELETE FROM snapshots WHERE volume = ?1", params![&volume.0])?;
+        self.db
+            .execute("DELETE FROM receipts WHERE volume = ?1", params![&volume.0])?;
+        self.db.execute(
+            "DELETE FROM volume_encryption WHERE volume = ?1",
+            params![&volume.0],
+        )?;
         self.invalidate_volume_node_index_in_txn(volume)?;
+        self.db
+            .execute("DELETE FROM heads WHERE volume = ?1", params![&volume.0])
+    }
 
-        let d_head = self.db.prepare("DELETE FROM heads WHERE volume = ?1")?;
-        d_head.bind_str(1, &volume.0)?;
-        d_head.step_done()?;
-        Ok(())
+    fn parse_opt_volume_encryption(
+        raw: Option<String>,
+    ) -> Result<Option<VolumeEncryptionMeta>> {
+        let Some(json) = raw else {
+            return Ok(None);
+        };
+        let meta: VolumeEncryptionMeta = serde_json::from_str(&json).map_err(|_| Errno::EIO)?;
+        meta.validate()?;
+        Ok(Some(meta))
     }
 
     fn read_volume_encryption_sync(
         &self,
         volume: &VolumeId,
     ) -> Result<Option<VolumeEncryptionMeta>> {
-        let stmt = self
-            .db
-            .prepare("SELECT meta_json FROM volume_encryption WHERE volume = ?1")?;
-        stmt.bind_str(1, &volume.0)?;
-        if !stmt.step_row()? {
-            return Ok(None);
-        }
-        let json = stmt.col_str(0)?;
-        let meta: VolumeEncryptionMeta = serde_json::from_str(&json).map_err(|_| Errno::EIO)?;
-        meta.validate()?;
-        Ok(Some(meta))
+        let raw = self.db.query_opt(
+            "SELECT meta_json FROM volume_encryption WHERE volume = ?1",
+            params![&volume.0],
+            |r| row_str(r, 0),
+        )?;
+        Self::parse_opt_volume_encryption(raw)
     }
 
     fn write_volume_encryption_in_txn(
@@ -817,20 +623,15 @@ impl NativeSqliteHeadStore {
             Some(m) => {
                 m.validate()?;
                 let json = serde_json::to_string(m).map_err(|_| Errno::EIO)?;
-                let stmt = self.db.prepare(
+                self.db.execute(
                     "INSERT OR REPLACE INTO volume_encryption (volume, meta_json) VALUES (?1, ?2)",
-                )?;
-                stmt.bind_str(1, &volume.0)?;
-                stmt.bind_str(2, &json)?;
-                stmt.step_done()
+                    params![&volume.0, &json],
+                )
             }
-            None => {
-                let stmt = self
-                    .db
-                    .prepare("DELETE FROM volume_encryption WHERE volume = ?1")?;
-                stmt.bind_str(1, &volume.0)?;
-                stmt.step_done()
-            }
+            None => self.db.execute(
+                "DELETE FROM volume_encryption WHERE volume = ?1",
+                params![&volume.0],
+            ),
         }
     }
 
@@ -842,15 +643,7 @@ impl NativeSqliteHeadStore {
         if let Some((_, bytes)) = staged_nodes.iter().find(|(d, _)| d == root) {
             return Ok(Some(bytes.clone()));
         }
-        let stmt = self
-            .db
-            .prepare("SELECT data FROM nodes WHERE digest = ?1")?;
-        stmt.bind_blob(1, root)?;
-        if stmt.step_row()? {
-            Ok(Some(stmt.col_blob(0)))
-        } else {
-            Ok(None)
-        }
+        self.lookup_node_bytes_in_txn(root)
     }
 
     fn validate_explicit_head_encryption(
@@ -939,48 +732,38 @@ impl NativeSqliteHeadStore {
     }
 
     fn invalidate_volume_node_index_in_txn(&self, volume: &VolumeId) -> Result<()> {
-        let d_vn = self
-            .db
-            .prepare("DELETE FROM volume_nodes WHERE volume = ?1")?;
-        d_vn.bind_str(1, &volume.0)?;
-        d_vn.step_done()?;
-
-        let d_iv = self
-            .db
-            .prepare("DELETE FROM indexed_volumes WHERE volume = ?1")?;
-        d_iv.bind_str(1, &volume.0)?;
-        d_iv.step_done()
+        self.db.execute(
+            "DELETE FROM volume_nodes WHERE volume = ?1",
+            params![&volume.0],
+        )?;
+        self.db.execute(
+            "DELETE FROM indexed_volumes WHERE volume = ?1",
+            params![&volume.0],
+        )
     }
 
     fn lookup_node_bytes_in_txn(&self, digest: &Digest) -> Result<Option<Vec<u8>>> {
-        let s = self
-            .db
-            .prepare("SELECT data FROM nodes WHERE digest = ?1")?;
-        s.bind_blob(1, digest)?;
-        if s.step_row()? {
-            Ok(Some(s.col_blob(0)))
-        } else {
-            Ok(None)
-        }
+        self.db.query_opt(
+            "SELECT data FROM nodes WHERE digest = ?1",
+            params![digest.as_slice()],
+            |r| row_blob(r, 0),
+        )
     }
 
     fn is_volume_node_in_txn(&self, volume: &VolumeId, digest: &Digest) -> Result<bool> {
-        let s = self
-            .db
-            .prepare("SELECT 1 FROM volume_nodes WHERE volume = ?1 AND digest = ?2")?;
-        s.bind_str(1, &volume.0)?;
-        s.bind_blob(2, digest)?;
-        s.step_row()
+        self.db.exists(
+            "SELECT 1 FROM volume_nodes WHERE volume = ?1 AND digest = ?2",
+            params![&volume.0, digest.as_slice()],
+        )
     }
 
     fn record_volume_nodes_in_txn(&self, volume: &VolumeId, digests: &[Digest]) -> Result<()> {
+        let mut s = self
+            .db
+            .prepare("INSERT OR IGNORE INTO volume_nodes (volume, digest) VALUES (?1, ?2)")?;
         for digest in digests {
-            let s = self
-                .db
-                .prepare("INSERT OR IGNORE INTO volume_nodes (volume, digest) VALUES (?1, ?2)")?;
-            s.bind_str(1, &volume.0)?;
-            s.bind_blob(2, digest)?;
-            s.step_done()?;
+            s.execute(params![&volume.0, digest.as_slice()])
+                .map_err(map_sqlite_err)?;
         }
         Ok(())
     }
@@ -989,14 +772,12 @@ impl NativeSqliteHeadStore {
     /// `snapshots`, and `ro_pins`). Uncommitted rows inserted into `nodes` via `stage_objects`
     /// and nodes belonging only to sibling/other volumes are NEVER included.
     fn ensure_volume_nodes_indexed_in_txn(&self, volume: &VolumeId) -> Result<()> {
-        let check = self
-            .db
-            .prepare("SELECT 1 FROM indexed_volumes WHERE volume = ?1")?;
-        check.bind_str(1, &volume.0)?;
-        if check.step_row()? {
+        if self.db.exists(
+            "SELECT 1 FROM indexed_volumes WHERE volume = ?1",
+            params![&volume.0],
+        )? {
             return Ok(());
         }
-        drop(check);
 
         let mut stack: Vec<Digest> = Vec::new();
         for sql in [
@@ -1004,13 +785,15 @@ impl NativeSqliteHeadStore {
             "SELECT root FROM snapshots WHERE volume = ?1",
             "SELECT root FROM ro_pins WHERE volume = ?1",
         ] {
-            let s = self.db.prepare(sql)?;
-            s.bind_str(1, &volume.0)?;
-            while s.step_row()? {
-                stack.push(s.col_digest(0)?);
-            }
+            let roots = self
+                .db
+                .query_all(sql, params![&volume.0], |r| row_digest(r, 0))?;
+            stack.extend(roots);
         }
 
+        let mut ins = self
+            .db
+            .prepare("INSERT OR IGNORE INTO volume_nodes (volume, digest) VALUES (?1, ?2)")?;
         let mut visited: HashSet<Digest> = HashSet::new();
         while let Some(digest) = stack.pop() {
             if !visited.insert(digest) {
@@ -1019,12 +802,8 @@ impl NativeSqliteHeadStore {
             let data = self
                 .lookup_node_bytes_in_txn(&digest)?
                 .ok_or(Errno::EIO)?;
-            let ins = self
-                .db
-                .prepare("INSERT OR IGNORE INTO volume_nodes (volume, digest) VALUES (?1, ?2)")?;
-            ins.bind_str(1, &volume.0)?;
-            ins.bind_blob(2, digest)?;
-            ins.step_done()?;
+            ins.execute(params![&volume.0, digest.as_slice()])
+                .map_err(map_sqlite_err)?;
             if is_encrypted_envelope(&data) {
                 let env = inspect_outer_envelope_verified(&digest, &data)?;
                 for &(child, _) in &env.outer_edges {
@@ -1032,12 +811,12 @@ impl NativeSqliteHeadStore {
                 }
             }
         }
+        drop(ins);
 
-        let mark = self
-            .db
-            .prepare("INSERT OR IGNORE INTO indexed_volumes (volume) VALUES (?1)")?;
-        mark.bind_str(1, &volume.0)?;
-        mark.step_done()
+        self.db.execute(
+            "INSERT OR IGNORE INTO indexed_volumes (volume) VALUES (?1)",
+            params![&volume.0],
+        )
     }
 
     /// Wave E H5-native: on ordinary (non-restore) encrypted commits, validate that:
@@ -1163,77 +942,87 @@ impl NativeSqliteHeadStore {
         blocks: &[(Digest, BlockLoc)],
         now: Timespec,
     ) -> Result<()> {
-        for (digest, bytes) in nodes {
-            let s = self.db.prepare(
+        if !nodes.is_empty() {
+            let mut s = self.db.prepare(
                 "INSERT OR REPLACE INTO nodes (digest, data, created_sec, created_nsec) \
-                         VALUES (?1, ?2, ?3, ?4)",
+                 VALUES (?1, ?2, ?3, ?4)",
             )?;
-            s.bind_blob(1, digest)?;
-            s.bind_blob(2, bytes)?;
-            s.bind_u64(3, now.sec)?;
-            s.bind_u64(4, u64::from(now.nsec))?;
-            s.step_done()?;
+            for (digest, bytes) in nodes {
+                s.execute(params![
+                    digest.as_slice(),
+                    bytes.as_slice(),
+                    now.sec as i64,
+                    i64::from(now.nsec),
+                ])
+                .map_err(map_sqlite_err)?;
+            }
         }
-        for pm in packs {
-            let s = self.db.prepare(
-                        "INSERT OR IGNORE INTO packs (pack_id, size, entry_count, created_sec, created_nsec) \
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                    )?;
-            s.bind_pack_id(1, &pm.pack_id)?;
-            s.bind_u64(2, u64::from(pm.size))?;
-            s.bind_u64(3, u64::from(pm.entry_count))?;
-            s.bind_u64(4, now.sec)?;
-            s.bind_u64(5, u64::from(now.nsec))?;
-            s.step_done()?;
+        if !packs.is_empty() {
+            let mut s = self.db.prepare(
+                "INSERT OR IGNORE INTO packs (pack_id, size, entry_count, created_sec, created_nsec) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for pm in packs {
+                s.execute(params![
+                    validated_pack_id(&pm.pack_id)?,
+                    i64::from(pm.size),
+                    i64::from(pm.entry_count),
+                    now.sec as i64,
+                    i64::from(now.nsec),
+                ])
+                .map_err(map_sqlite_err)?;
+            }
         }
-        for (digest, loc) in blocks {
-            let s = self.db.prepare(
+        if !blocks.is_empty() {
+            let mut s = self.db.prepare(
                 "INSERT OR IGNORE INTO blocks (digest, pack_id, offset, len, raw_len, flags) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
-            s.bind_blob(1, digest)?;
-            s.bind_pack_id(2, &loc.pack_id)?;
-            s.bind_u64(3, u64::from(loc.offset))?;
-            s.bind_u64(4, u64::from(loc.len))?;
-            s.bind_u64(5, u64::from(loc.raw_len))?;
-            s.bind_u64(6, u64::from(loc.flags))?;
-            s.step_done()?;
+            for (digest, loc) in blocks {
+                s.execute(params![
+                    digest.as_slice(),
+                    validated_pack_id(&loc.pack_id)?,
+                    i64::from(loc.offset),
+                    i64::from(loc.len),
+                    i64::from(loc.raw_len),
+                    i64::from(loc.flags),
+                ])
+                .map_err(map_sqlite_err)?;
+            }
         }
 
         Ok(())
     }
 
     fn has_retained_roots(&self, volume: &VolumeId) -> Result<bool> {
-        let query = self.db.prepare("SELECT 1 FROM snapshots WHERE volume = ?1 UNION ALL SELECT 1 FROM ro_pins WHERE volume = ?1 LIMIT 1")?;
-        query.bind_str(1, &volume.0)?;
-        query.step_row()
+        self.db.exists(
+            "SELECT 1 FROM snapshots WHERE volume = ?1 UNION ALL SELECT 1 FROM ro_pins WHERE volume = ?1 LIMIT 1",
+            params![&volume.0],
+        )
     }
 
     fn check_readers_in_txn(&self, volume: &VolumeId) -> Result<()> {
+        let pin_ids = self.db.query_all(
+            "SELECT pin_id FROM ro_pins WHERE volume = ?1",
+            params![&volume.0],
+            |r| row_str(r, 0),
+        )?;
         let mut stale_pins = Vec::new();
-        {
-            let s_pin = self
-                .db
-                .prepare("SELECT pin_id FROM ro_pins WHERE volume = ?1")?;
-            s_pin.bind_str(1, &volume.0)?;
-            while s_pin.step_row()? {
-                let pin_id = s_pin.col_str(0)?;
-                let lpath = self.ro_pin_lock_path(&pin_id);
-                match try_flock_exclusive(&lpath) {
-                    Err(Errno::EBUSY) => return Err(Errno::EBUSY),
-                    Ok(f) => {
-                        drop(f);
-                        let _ = fs::remove_file(&lpath);
-                        stale_pins.push(pin_id);
-                    }
-                    Err(_) => return Err(Errno::EBUSY),
+        for pin_id in pin_ids {
+            let lpath = self.ro_pin_lock_path(&pin_id);
+            match try_flock_exclusive(&lpath) {
+                Err(Errno::EBUSY) => return Err(Errno::EBUSY),
+                Ok(f) => {
+                    drop(f);
+                    let _ = fs::remove_file(&lpath);
+                    stale_pins.push(pin_id);
                 }
+                Err(_) => return Err(Errno::EBUSY),
             }
         }
         for pin_id in stale_pins {
-            let d_pin = self.db.prepare("DELETE FROM ro_pins WHERE pin_id = ?1")?;
-            d_pin.bind_str(1, &pin_id)?;
-            d_pin.step_done()?;
+            self.db
+                .execute("DELETE FROM ro_pins WHERE pin_id = ?1", params![&pin_id])?;
         }
         Ok(())
     }
@@ -1277,31 +1066,40 @@ impl NativeSqliteHeadStore {
 
     fn read_head_sync(&self, volume: &VolumeId) -> Result<VolumeHead> {
         self.ensure_format_compatible()?;
-        let stmt = self.db.prepare(
-            "SELECT format_version, incarnation, fence, epoch, root, parent_volume, \
-             ephemeral_if_unmodified, modified, updated_sec, updated_nsec \
-             FROM heads WHERE volume = ?1",
-        )?;
-        stmt.bind_str(1, &volume.0)?;
-        if !stmt.step_row()? {
-            return Err(Errno::ENOENT);
-        }
-        Ok(VolumeHead {
-            format_version: stmt.col_u32(0),
-            volume: volume.clone(),
-            incarnation: stmt.col_u64(1),
-            fence: stmt.col_u64(2),
-            epoch: stmt.col_u64(3),
-            root: stmt.col_digest(4)?,
-            parent_volume: stmt.col_opt_str(5)?.map(VolumeId),
-            ephemeral_if_unmodified: stmt.col_u64(6) != 0,
-            modified: stmt.col_u64(7) != 0,
-            updated_at: Timespec {
-                sec: stmt.col_u64(8),
-                nsec: stmt.col_u32(9),
+        let Some((mut head, enc_json)) = self.db.query_opt(
+            "SELECT h.format_version, h.incarnation, h.fence, h.epoch, h.root, h.parent_volume, \
+             h.ephemeral_if_unmodified, h.modified, h.updated_sec, h.updated_nsec, ve.meta_json \
+             FROM heads h \
+             LEFT JOIN volume_encryption ve ON ve.volume = h.volume \
+             WHERE h.volume = ?1",
+            params![&volume.0],
+            |r| {
+                Ok((
+                    VolumeHead {
+                        format_version: row_u32(r, 0)?,
+                        volume: volume.clone(),
+                        incarnation: row_u64(r, 1)?,
+                        fence: row_u64(r, 2)?,
+                        epoch: row_u64(r, 3)?,
+                        root: row_digest(r, 4)?,
+                        parent_volume: row_opt_str(r, 5)?.map(VolumeId),
+                        ephemeral_if_unmodified: row_u64(r, 6)? != 0,
+                        modified: row_u64(r, 7)? != 0,
+                        updated_at: Timespec {
+                            sec: row_u64(r, 8)?,
+                            nsec: row_u32(r, 9)?,
+                        },
+                        encryption: None,
+                    },
+                    row_opt_str(r, 10)?,
+                ))
             },
-            encryption: self.read_volume_encryption_sync(volume)?,
-        })
+        )?
+        else {
+            return Err(Errno::ENOENT);
+        };
+        head.encryption = Self::parse_opt_volume_encryption(enc_json)?;
+        Ok(head)
     }
 
     fn with_txn<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -1420,22 +1218,25 @@ impl HeadStore for NativeSqliteHeadStore {
         Box::pin(async move {
             self.ensure_format_compatible()?;
             self.with_txn(|| {
-                let meta_stmt = self.db.prepare(
+                self.db.execute(
                     "INSERT OR IGNORE INTO meta (key, value) VALUES ('format_version', ?1)",
+                    params![COWFS_FORMAT_VERSION.to_string()],
                 )?;
-                meta_stmt.bind_str(1, &COWFS_FORMAT_VERSION.to_string())?;
-                meta_stmt.step_done()?;
 
-                for (digest, bytes) in initial_nodes {
-                    let s = self.db.prepare(
+                if !initial_nodes.is_empty() {
+                    let mut s = self.db.prepare(
                         "INSERT OR IGNORE INTO nodes (digest, data, created_sec, created_nsec) \
                          VALUES (?1, ?2, ?3, ?4)",
                     )?;
-                    s.bind_blob(1, digest)?;
-                    s.bind_blob(2, bytes)?;
-                    s.bind_u64(3, head.updated_at.sec)?;
-                    s.bind_u64(4, u64::from(head.updated_at.nsec))?;
-                    s.step_done()?;
+                    for (digest, bytes) in initial_nodes {
+                        s.execute(params![
+                            digest.as_slice(),
+                            bytes.as_slice(),
+                            head.updated_at.sec as i64,
+                            i64::from(head.updated_at.nsec),
+                        ])
+                        .map_err(map_sqlite_err)?;
+                    }
                 }
 
                 self.validate_explicit_head_encryption(
@@ -1443,23 +1244,24 @@ impl HeadStore for NativeSqliteHeadStore {
                     initial_nodes,
                     head.encryption.as_ref(),
                 )?;
-                let ins = self.db.prepare(
+                self.db.execute(
                     "INSERT INTO heads (volume, format_version, incarnation, fence, epoch, root, \
                      parent_volume, ephemeral_if_unmodified, modified, updated_sec, updated_nsec) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        &head.volume.0,
+                        i64::from(head.format_version),
+                        head.incarnation as i64,
+                        head.fence as i64,
+                        head.epoch as i64,
+                        head.root.as_slice(),
+                        head.parent_volume.as_ref().map(|v| v.0.as_str()),
+                        i64::from(head.ephemeral_if_unmodified),
+                        i64::from(head.modified),
+                        head.updated_at.sec as i64,
+                        i64::from(head.updated_at.nsec),
+                    ],
                 )?;
-                ins.bind_str(1, &head.volume.0)?;
-                ins.bind_u64(2, u64::from(head.format_version))?;
-                ins.bind_u64(3, head.incarnation)?;
-                ins.bind_u64(4, head.fence)?;
-                ins.bind_u64(5, head.epoch)?;
-                ins.bind_blob(6, head.root)?;
-                ins.bind_opt_str(7, head.parent_volume.as_ref().map(|v| v.0.as_str()))?;
-                ins.bind_i64(8, i64::from(head.ephemeral_if_unmodified))?;
-                ins.bind_i64(9, i64::from(head.modified))?;
-                ins.bind_u64(10, head.updated_at.sec)?;
-                ins.bind_u64(11, u64::from(head.updated_at.nsec))?;
-                ins.step_done()?;
                 self.write_volume_encryption_in_txn(&head.volume, head.encryption.as_ref())?;
                 Ok(head.clone())
             })
@@ -1473,31 +1275,40 @@ impl HeadStore for NativeSqliteHeadStore {
     fn list_volumes(&self) -> BoxFuture<'_, Vec<VolumeHead>> {
         Box::pin(async move {
             self.ensure_format_compatible()?;
-            let stmt = self.db.prepare(
-                "SELECT volume, format_version, incarnation, fence, epoch, root, parent_volume, \
-                 ephemeral_if_unmodified, modified, updated_sec, updated_nsec \
-                 FROM heads ORDER BY volume ASC",
+            let rows = self.db.query_all(
+                "SELECT h.volume, h.format_version, h.incarnation, h.fence, h.epoch, h.root, \
+                 h.parent_volume, h.ephemeral_if_unmodified, h.modified, h.updated_sec, \
+                 h.updated_nsec, ve.meta_json \
+                 FROM heads h \
+                 LEFT JOIN volume_encryption ve ON ve.volume = h.volume \
+                 ORDER BY h.volume ASC",
+                [],
+                |r| {
+                    Ok((
+                        VolumeHead {
+                            volume: VolumeId(row_str(r, 0)?),
+                            format_version: row_u32(r, 1)?,
+                            incarnation: row_u64(r, 2)?,
+                            fence: row_u64(r, 3)?,
+                            epoch: row_u64(r, 4)?,
+                            root: row_digest(r, 5)?,
+                            parent_volume: row_opt_str(r, 6)?.map(VolumeId),
+                            ephemeral_if_unmodified: row_u64(r, 7)? != 0,
+                            modified: row_u64(r, 8)? != 0,
+                            updated_at: Timespec {
+                                sec: row_u64(r, 9)?,
+                                nsec: row_u32(r, 10)?,
+                            },
+                            encryption: None,
+                        },
+                        row_opt_str(r, 11)?,
+                    ))
+                },
             )?;
-            let mut out = Vec::new();
-            while stmt.step_row()? {
-                let vol = VolumeId(stmt.col_str(0)?);
-                let encryption = self.read_volume_encryption_sync(&vol)?;
-                out.push(VolumeHead {
-                    volume: vol,
-                    format_version: stmt.col_u32(1),
-                    incarnation: stmt.col_u64(2),
-                    fence: stmt.col_u64(3),
-                    epoch: stmt.col_u64(4),
-                    root: stmt.col_digest(5)?,
-                    parent_volume: stmt.col_opt_str(6)?.map(VolumeId),
-                    ephemeral_if_unmodified: stmt.col_u64(7) != 0,
-                    modified: stmt.col_u64(8) != 0,
-                    updated_at: Timespec {
-                        sec: stmt.col_u64(9),
-                        nsec: stmt.col_u32(10),
-                    },
-                    encryption,
-                });
+            let mut out = Vec::with_capacity(rows.len());
+            for (mut head, enc_json) in rows {
+                head.encryption = Self::parse_opt_volume_encryption(enc_json)?;
+                out.push(head);
             }
             Ok(out)
         })
@@ -1531,27 +1342,23 @@ impl HeadStore for NativeSqliteHeadStore {
             }
             self.ensure_format_compatible()?;
             self.with_txn(|| {
-                let meta_stmt = self.db.prepare(
+                self.db.execute(
                     "INSERT OR IGNORE INTO meta (key, value) VALUES ('format_version', ?1)",
+                    params![COWFS_FORMAT_VERSION.to_string()],
                 )?;
-                meta_stmt.bind_str(1, &COWFS_FORMAT_VERSION.to_string())?;
-                meta_stmt.step_done()?;
 
-                let rec = self
-                    .db
-                    .prepare("SELECT root, head_json FROM receipts WHERE op_id = ?1")?;
-                rec.bind_blob(1, req.op_id)?;
-                if rec.step_row()? {
-                    let rec_root = rec.col_digest(0)?;
+                if let Some((rec_root, json)) = self.db.query_opt(
+                    "SELECT root, head_json FROM receipts WHERE op_id = ?1",
+                    params![req.op_id.as_slice()],
+                    |r| Ok((row_digest(r, 0)?, row_str(r, 1)?)),
+                )? {
                     if rec_root != req.new_root {
                         return Err(Errno::EINVAL);
                     }
-                    let json = rec.col_str(1)?;
                     let head: VolumeHead =
                         serde_json::from_str(&json).map_err(|_| Errno::EIO)?;
                     return Ok(head);
                 }
-                drop(rec);
 
                 let next_head = match req.expected_lease {
                     Some((exp_inc, exp_fence, exp_epoch)) => {
@@ -1562,27 +1369,26 @@ impl HeadStore for NativeSqliteHeadStore {
                         {
                             return Err(Errno::ESTALE);
                         }
-                        if let Some(ref snap) = req.snapshot_name {
-                            let check = self.db.prepare(
+                        if let Some(ref snap) = req.snapshot_name
+                            && self.db.exists(
                                 "SELECT 1 FROM snapshots WHERE volume = ?1 AND name = ?2",
-                            )?;
-                            check.bind_str(1, &req.volume.0)?;
-                            check.bind_str(2, snap)?;
-                            if check.step_row()? {
-                                return Err(Errno::EEXIST);
-                            }
+                                params![&req.volume.0, snap],
+                            )?
+                        {
+                            return Err(Errno::EEXIST);
                         }
                         let grace = self.grace_window_secs.get();
                         if grace > 0 {
-                            let pin = self.db.prepare(
+                            self.db.execute(
                                 "INSERT INTO grace_pins (volume, root, pinned_until_sec, pinned_until_nsec) \
                                  VALUES (?1, ?2, ?3, ?4)",
+                                params![
+                                    &req.volume.0,
+                                    cur.root.as_slice(),
+                                    req.committed_at.sec.saturating_add(grace) as i64,
+                                    i64::from(req.committed_at.nsec),
+                                ],
                             )?;
-                            pin.bind_str(1, &req.volume.0)?;
-                            pin.bind_blob(2, cur.root)?;
-                            pin.bind_u64(3, req.committed_at.sec.saturating_add(grace))?;
-                            pin.bind_u64(4, u64::from(req.committed_at.nsec))?;
-                            pin.step_done()?;
                         }
                         let next_enc = self.resolve_next_encryption_in_txn(
                             cur.encryption,
@@ -1630,33 +1436,40 @@ impl HeadStore for NativeSqliteHeadStore {
                     }
                 };
 
-                self.put_received_objects(&req.put_nodes, &req.put_packs, &req.put_blocks, req.committed_at)?;
+                self.put_received_objects(
+                    &req.put_nodes,
+                    &req.put_packs,
+                    &req.put_blocks,
+                    req.committed_at,
+                )?;
                 if req.expected_lease.is_some() {
-                    let upd = self.db.prepare(
+                    self.db.execute(
                         "UPDATE heads SET epoch = ?1, root = ?2, modified = 1, \
                          updated_sec = ?3, updated_nsec = ?4 WHERE volume = ?5",
+                        params![
+                            next_head.epoch as i64,
+                            next_head.root.as_slice(),
+                            next_head.updated_at.sec as i64,
+                            i64::from(next_head.updated_at.nsec),
+                            &req.volume.0,
+                        ],
                     )?;
-                    upd.bind_u64(1, next_head.epoch)?;
-                    upd.bind_blob(2, next_head.root)?;
-                    upd.bind_u64(3, next_head.updated_at.sec)?;
-                    upd.bind_u64(4, u64::from(next_head.updated_at.nsec))?;
-                    upd.bind_str(5, &req.volume.0)?;
-                    upd.step_done()?;
                 } else {
-                    let ins = self.db.prepare(
+                    self.db.execute(
                         "INSERT INTO heads (volume, format_version, incarnation, fence, epoch, root, \
                          parent_volume, ephemeral_if_unmodified, modified, updated_sec, updated_nsec) \
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, 1, ?7, ?8)",
+                        params![
+                            &next_head.volume.0,
+                            i64::from(next_head.format_version),
+                            next_head.incarnation as i64,
+                            next_head.fence as i64,
+                            next_head.epoch as i64,
+                            next_head.root.as_slice(),
+                            next_head.updated_at.sec as i64,
+                            i64::from(next_head.updated_at.nsec),
+                        ],
                     )?;
-                    ins.bind_str(1, &next_head.volume.0)?;
-                    ins.bind_u64(2, u64::from(next_head.format_version))?;
-                    ins.bind_u64(3, next_head.incarnation)?;
-                    ins.bind_u64(4, next_head.fence)?;
-                    ins.bind_u64(5, next_head.epoch)?;
-                    ins.bind_blob(6, next_head.root)?;
-                    ins.bind_u64(7, next_head.updated_at.sec)?;
-                    ins.bind_u64(8, u64::from(next_head.updated_at.nsec))?;
-                    ins.step_done()?;
                 }
                 self.write_volume_encryption_in_txn(
                     &next_head.volume,
@@ -1665,31 +1478,33 @@ impl HeadStore for NativeSqliteHeadStore {
                 self.invalidate_volume_node_index_in_txn(&next_head.volume)?;
 
                 if let Some(ref snap) = req.snapshot_name {
-                    let s = self.db.prepare(
+                    self.db.execute(
                         "INSERT INTO snapshots (volume, name, root, epoch, created_sec, created_nsec) \
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            &req.volume.0,
+                            snap,
+                            next_head.root.as_slice(),
+                            next_head.epoch as i64,
+                            req.committed_at.sec as i64,
+                            i64::from(req.committed_at.nsec),
+                        ],
                     )?;
-                    s.bind_str(1, &req.volume.0)?;
-                    s.bind_str(2, snap)?;
-                    s.bind_blob(3, next_head.root)?;
-                    s.bind_u64(4, next_head.epoch)?;
-                    s.bind_u64(5, req.committed_at.sec)?;
-                    s.bind_u64(6, u64::from(req.committed_at.nsec))?;
-                    s.step_done()?;
                 }
 
                 let head_json = serde_json::to_string(&next_head).map_err(|_| Errno::EIO)?;
-                let rec_ins = self.db.prepare(
+                self.db.execute(
                     "INSERT INTO receipts (op_id, volume, epoch, root, head_json, created_sec) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        req.op_id.as_slice(),
+                        &req.volume.0,
+                        next_head.epoch as i64,
+                        next_head.root.as_slice(),
+                        &head_json,
+                        req.committed_at.sec as i64,
+                    ],
                 )?;
-                rec_ins.bind_blob(1, req.op_id)?;
-                rec_ins.bind_str(2, &req.volume.0)?;
-                rec_ins.bind_u64(3, next_head.epoch)?;
-                rec_ins.bind_blob(4, next_head.root)?;
-                rec_ins.bind_str(5, &head_json)?;
-                rec_ins.bind_u64(6, req.committed_at.sec)?;
-                rec_ins.step_done()?;
 
                 Ok(next_head)
             })
@@ -1713,35 +1528,29 @@ impl HeadStore for NativeSqliteHeadStore {
                     return Err(Errno::EPROTONOSUPPORT);
                 }
                 if let Some(snap_name) = snapshot {
-                    let s = self.db.prepare(
+                    let Some((root, epoch, sec, nsec)) = self.db.query_opt(
                         "SELECT root, epoch, created_sec, created_nsec FROM snapshots \
                          WHERE volume = ?1 AND name = ?2",
-                    )?;
-                    s.bind_str(1, &volume.0)?;
-                    s.bind_str(2, snap_name)?;
-                    if !s.step_row()? {
+                        params![&volume.0, snap_name],
+                        |r| Ok((row_digest(r, 0)?, row_u64(r, 1)?, row_u64(r, 2)?, row_u32(r, 3)?)),
+                    )?
+                    else {
                         return Err(Errno::ENOENT);
-                    }
-                    head.root = s.col_digest(0)?;
-                    head.epoch = s.col_u64(1);
-                    head.updated_at = Timespec {
-                        sec: s.col_u64(2),
-                        nsec: s.col_u32(3),
                     };
+                    head.root = root;
+                    head.epoch = epoch;
+                    head.updated_at = Timespec { sec, nsec };
                 }
-                let check = self.db.prepare("SELECT 1 FROM nodes WHERE digest = ?1")?;
-                check.bind_blob(1, head.root)?;
-                if !check.step_row()? {
+                if !self
+                    .db
+                    .exists("SELECT 1 FROM nodes WHERE digest = ?1", params![head.root.as_slice()])?
+                {
                     return Err(Errno::ENOENT);
                 }
-                drop(check);
-                let ins = self
-                    .db
-                    .prepare("INSERT INTO ro_pins (pin_id, volume, root) VALUES (?1, ?2, ?3)")?;
-                ins.bind_str(1, &pin_id)?;
-                ins.bind_str(2, &volume.0)?;
-                ins.bind_blob(3, head.root)?;
-                ins.step_done()?;
+                self.db.execute(
+                    "INSERT INTO ro_pins (pin_id, volume, root) VALUES (?1, ?2, ?3)",
+                    params![&pin_id, &volume.0, head.root.as_slice()],
+                )?;
                 Ok(head)
             });
             match pinned_head {
@@ -1820,14 +1629,11 @@ impl HeadStore for NativeSqliteHeadStore {
                                 };
                             let inserted = self.with_txn(|| {
                                 let latest = self.read_head_sync(volume)?;
-                                let check =
-                                    self.db.prepare("SELECT data FROM nodes WHERE digest = ?1")?;
-                                check.bind_blob(1, latest.root)?;
-                                if !check.step_row()? {
+                                let Some(src_root_bytes) =
+                                    self.lookup_node_bytes_in_txn(&latest.root)?
+                                else {
                                     return Err(Errno::ENOENT);
-                                }
-                                let src_root_bytes = check.col_blob(0);
-                                drop(check);
+                                };
                                 let child_enc = derive_fork_encryption_meta(
                                     latest.encryption.clone(),
                                     &latest.root,
@@ -1846,21 +1652,22 @@ impl HeadStore for NativeSqliteHeadStore {
                                     updated_at: latest.updated_at,
                                     encryption: child_enc,
                                 };
-                                let ins = self.db.prepare(
+                                self.db.execute(
                                     "INSERT INTO heads (volume, format_version, incarnation, fence, epoch, \
                                      root, parent_volume, ephemeral_if_unmodified, modified, updated_sec, updated_nsec) \
                                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0, ?8, ?9)",
+                                    params![
+                                        &fh.volume.0,
+                                        i64::from(fh.format_version),
+                                        fh.incarnation as i64,
+                                        fh.fence as i64,
+                                        fh.epoch as i64,
+                                        fh.root.as_slice(),
+                                        &volume.0,
+                                        fh.updated_at.sec as i64,
+                                        i64::from(fh.updated_at.nsec),
+                                    ],
                                 )?;
-                                ins.bind_str(1, &fh.volume.0)?;
-                                ins.bind_u64(2, u64::from(fh.format_version))?;
-                                ins.bind_u64(3, fh.incarnation)?;
-                                ins.bind_u64(4, fh.fence)?;
-                                ins.bind_u64(5, fh.epoch)?;
-                                ins.bind_blob(6, fh.root)?;
-                                ins.bind_str(7, &volume.0)?;
-                                ins.bind_u64(8, fh.updated_at.sec)?;
-                                ins.bind_u64(9, u64::from(fh.updated_at.nsec))?;
-                                ins.step_done()?;
                                 self.write_volume_encryption_in_txn(
                                     &fh.volume,
                                     fh.encryption.as_ref(),
@@ -1903,12 +1710,10 @@ impl HeadStore for NativeSqliteHeadStore {
                         let next_fence = cur.fence.saturating_add(1);
                         let lock_file = self.lock_path(volume, cur.incarnation, next_fence);
                         let file = try_flock_exclusive(&lock_file)?;
-                        let upd = self
-                            .db
-                            .prepare("UPDATE heads SET fence = ?1 WHERE volume = ?2")?;
-                        upd.bind_u64(1, next_fence)?;
-                        upd.bind_str(2, &volume.0)?;
-                        upd.step_done()?;
+                        self.db.execute(
+                            "UPDATE heads SET fence = ?1 WHERE volume = ?2",
+                            params![next_fence as i64, &volume.0],
+                        )?;
                         Ok((
                             VolumeHead {
                                 fence: next_fence,
@@ -1951,33 +1756,26 @@ impl HeadStore for NativeSqliteHeadStore {
 
     fn get_node<'a>(&'a self, digest: &'a Digest) -> BoxFuture<'a, Vec<u8>> {
         Box::pin(async move {
-            let stmt = self
-                .db
-                .prepare("SELECT data FROM nodes WHERE digest = ?1")?;
-            stmt.bind_blob(1, digest)?;
-            if !stmt.step_row()? {
-                return Err(Errno::ENOENT);
-            }
-            Ok(stmt.col_blob(0))
+            self.lookup_node_bytes_in_txn(digest)?
+                .ok_or(Errno::ENOENT)
         })
     }
 
     fn lookup_block<'a>(&'a self, digest: &'a Digest) -> BoxFuture<'a, Option<BlockLoc>> {
         Box::pin(async move {
-            let stmt = self.db.prepare(
+            self.db.query_opt(
                 "SELECT pack_id, offset, len, raw_len, flags FROM blocks WHERE digest = ?1",
-            )?;
-            stmt.bind_blob(1, digest)?;
-            if !stmt.step_row()? {
-                return Ok(None);
-            }
-            Ok(Some(BlockLoc {
-                pack_id: stmt.col_pack_id(0)?,
-                offset: stmt.col_u32(1),
-                len: stmt.col_u32(2),
-                raw_len: stmt.col_u32(3),
-                flags: stmt.col_u32(4) as u16,
-            }))
+                params![digest.as_slice()],
+                |r| {
+                    Ok(BlockLoc {
+                        pack_id: row_pack_id(r, 0)?,
+                        offset: row_u32(r, 1)?,
+                        len: row_u32(r, 2)?,
+                        raw_len: row_u32(r, 3)?,
+                        flags: row_u32(r, 4)? as u16,
+                    })
+                },
+            )
         })
     }
 
@@ -1989,21 +1787,18 @@ impl HeadStore for NativeSqliteHeadStore {
             self.ensure_format_compatible()?;
             self.with_txn(|| {
                 // 1. Check idempotency receipt.
-                let rec = self
-                    .db
-                    .prepare("SELECT root, head_json FROM receipts WHERE op_id = ?1")?;
-                rec.bind_blob(1, req.op_id)?;
-                if rec.step_row()? {
-                    let rec_root = rec.col_digest(0)?;
+                if let Some((rec_root, json)) = self.db.query_opt(
+                    "SELECT root, head_json FROM receipts WHERE op_id = ?1",
+                    params![req.op_id.as_slice()],
+                    |r| Ok((row_digest(r, 0)?, row_str(r, 1)?)),
+                )? {
                     if rec_root != req.new_root {
                         return Err(Errno::EINVAL);
                     }
-                    let json = rec.col_str(1)?;
                     let head: VolumeHead =
                         serde_json::from_str(&json).map_err(|_| Errno::EIO)?;
                     return Ok(head);
                 }
-                drop(rec);
 
                 // 2. Verify (incarnation, fence, epoch) match.
                 let cur = self.read_head_sync(&req.volume)?;
@@ -2033,55 +1828,68 @@ impl HeadStore for NativeSqliteHeadStore {
                 )?;
 
                 // 4. Insert put_nodes, put_packs, put_blocks.
-                for (digest, bytes) in &req.put_nodes {
-                    let s = self.db.prepare(
+                if !req.put_nodes.is_empty() {
+                    let mut s = self.db.prepare(
                         "INSERT OR IGNORE INTO nodes (digest, data, created_sec, created_nsec) \
                          VALUES (?1, ?2, ?3, ?4)",
                     )?;
-                    s.bind_blob(1, digest)?;
-                    s.bind_blob(2, bytes)?;
-                    s.bind_u64(3, req.committed_at.sec)?;
-                    s.bind_u64(4, u64::from(req.committed_at.nsec))?;
-                    s.step_done()?;
+                    for (digest, bytes) in &req.put_nodes {
+                        s.execute(params![
+                            digest.as_slice(),
+                            bytes.as_slice(),
+                            req.committed_at.sec as i64,
+                            i64::from(req.committed_at.nsec),
+                        ])
+                        .map_err(map_sqlite_err)?;
+                    }
                 }
-                for pm in &req.put_packs {
-                    let s = self.db.prepare(
+                if !req.put_packs.is_empty() {
+                    let mut s = self.db.prepare(
                         "INSERT OR IGNORE INTO packs (pack_id, size, entry_count, created_sec, created_nsec) \
                          VALUES (?1, ?2, ?3, ?4, ?5)",
                     )?;
-                    s.bind_pack_id(1, &pm.pack_id)?;
-                    s.bind_u64(2, u64::from(pm.size))?;
-                    s.bind_u64(3, u64::from(pm.entry_count))?;
-                    s.bind_u64(4, req.committed_at.sec)?;
-                    s.bind_u64(5, u64::from(req.committed_at.nsec))?;
-                    s.step_done()?;
+                    for pm in &req.put_packs {
+                        s.execute(params![
+                            validated_pack_id(&pm.pack_id)?,
+                            i64::from(pm.size),
+                            i64::from(pm.entry_count),
+                            req.committed_at.sec as i64,
+                            i64::from(req.committed_at.nsec),
+                        ])
+                        .map_err(map_sqlite_err)?;
+                    }
                 }
-                for (digest, loc) in &req.put_blocks {
-                    let s = self.db.prepare(
+                if !req.put_blocks.is_empty() {
+                    let mut s = self.db.prepare(
                         "INSERT OR IGNORE INTO blocks (digest, pack_id, offset, len, raw_len, flags) \
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     )?;
-                    s.bind_blob(1, digest)?;
-                    s.bind_pack_id(2, &loc.pack_id)?;
-                    s.bind_u64(3, u64::from(loc.offset))?;
-                    s.bind_u64(4, u64::from(loc.len))?;
-                    s.bind_u64(5, u64::from(loc.raw_len))?;
-                    s.bind_u64(6, u64::from(loc.flags))?;
-                    s.step_done()?;
+                    for (digest, loc) in &req.put_blocks {
+                        s.execute(params![
+                            digest.as_slice(),
+                            validated_pack_id(&loc.pack_id)?,
+                            i64::from(loc.offset),
+                            i64::from(loc.len),
+                            i64::from(loc.raw_len),
+                            i64::from(loc.flags),
+                        ])
+                        .map_err(map_sqlite_err)?;
+                    }
                 }
 
                 // Record superseded root in grace_pins.
                 let grace = self.grace_window_secs.get();
                 if grace > 0 {
-                    let pin = self.db.prepare(
+                    self.db.execute(
                         "INSERT INTO grace_pins (volume, root, pinned_until_sec, pinned_until_nsec) \
                          VALUES (?1, ?2, ?3, ?4)",
+                        params![
+                            &req.volume.0,
+                            cur.root.as_slice(),
+                            req.committed_at.sec.saturating_add(grace) as i64,
+                            i64::from(req.committed_at.nsec),
+                        ],
                     )?;
-                    pin.bind_str(1, &req.volume.0)?;
-                    pin.bind_blob(2, cur.root)?;
-                    pin.bind_u64(3, req.committed_at.sec.saturating_add(grace))?;
-                    pin.bind_u64(4, u64::from(req.committed_at.nsec))?;
-                    pin.step_done()?;
                 }
 
                 // 5. Advance head atomically (preserving/upgrading Wave E encryption metadata).
@@ -2098,16 +1906,17 @@ impl HeadStore for NativeSqliteHeadStore {
                     updated_at: req.committed_at,
                     encryption: next_enc,
                 };
-                let upd = self.db.prepare(
+                self.db.execute(
                     "UPDATE heads SET epoch = ?1, root = ?2, modified = 1, \
                      updated_sec = ?3, updated_nsec = ?4 WHERE volume = ?5",
+                    params![
+                        next_head.epoch as i64,
+                        next_head.root.as_slice(),
+                        next_head.updated_at.sec as i64,
+                        i64::from(next_head.updated_at.nsec),
+                        &req.volume.0,
+                    ],
                 )?;
-                upd.bind_u64(1, next_head.epoch)?;
-                upd.bind_blob(2, next_head.root)?;
-                upd.bind_u64(3, next_head.updated_at.sec)?;
-                upd.bind_u64(4, u64::from(next_head.updated_at.nsec))?;
-                upd.bind_str(5, &req.volume.0)?;
-                upd.step_done()?;
                 self.write_volume_encryption_in_txn(
                     &next_head.volume,
                     next_head.encryption.as_ref(),
@@ -2119,17 +1928,18 @@ impl HeadStore for NativeSqliteHeadStore {
                 }
 
                 let head_json = serde_json::to_string(&next_head).map_err(|_| Errno::EIO)?;
-                let rec_ins = self.db.prepare(
+                self.db.execute(
                     "INSERT INTO receipts (op_id, volume, epoch, root, head_json, created_sec) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        req.op_id.as_slice(),
+                        &req.volume.0,
+                        next_head.epoch as i64,
+                        next_head.root.as_slice(),
+                        &head_json,
+                        req.committed_at.sec as i64,
+                    ],
                 )?;
-                rec_ins.bind_blob(1, req.op_id)?;
-                rec_ins.bind_str(2, &req.volume.0)?;
-                rec_ins.bind_u64(3, next_head.epoch)?;
-                rec_ins.bind_blob(4, next_head.root)?;
-                rec_ins.bind_str(5, &head_json)?;
-                rec_ins.bind_u64(6, req.committed_at.sec)?;
-                rec_ins.step_done()?;
 
                 Ok(next_head)
             })
@@ -2151,17 +1961,18 @@ impl HeadStore for NativeSqliteHeadStore {
                 if self.read_head_sync(volume)? != *head {
                     return Err(Errno::ESTALE);
                 }
-                let s = self.db.prepare(
+                self.db.execute(
                     "INSERT INTO snapshots (volume, name, root, epoch, created_sec, created_nsec) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        &volume.0,
+                        name,
+                        head.root.as_slice(),
+                        head.epoch as i64,
+                        now.sec as i64,
+                        i64::from(now.nsec),
+                    ],
                 )?;
-                s.bind_str(1, &volume.0)?;
-                s.bind_str(2, name)?;
-                s.bind_blob(3, head.root)?;
-                s.bind_u64(4, head.epoch)?;
-                s.bind_u64(5, now.sec)?;
-                s.bind_u64(6, u64::from(now.nsec))?;
-                s.step_done()?;
                 Ok(SnapshotRecord {
                     volume: volume.clone(),
                     name: name.to_string(),
@@ -2179,49 +1990,47 @@ impl HeadStore for NativeSqliteHeadStore {
         name: &'a str,
     ) -> BoxFuture<'a, SnapshotRecord> {
         Box::pin(async move {
-            let s = self.db.prepare(
-                "SELECT root, epoch, created_sec, created_nsec FROM snapshots \
-                 WHERE volume = ?1 AND name = ?2",
-            )?;
-            s.bind_str(1, &volume.0)?;
-            s.bind_str(2, name)?;
-            if !s.step_row()? {
-                return Err(Errno::ENOENT);
-            }
-            Ok(SnapshotRecord {
-                volume: volume.clone(),
-                name: name.to_string(),
-                root: s.col_digest(0)?,
-                epoch: s.col_u64(1),
-                created_at: Timespec {
-                    sec: s.col_u64(2),
-                    nsec: s.col_u32(3),
-                },
-            })
+            self.db
+                .query_opt(
+                    "SELECT root, epoch, created_sec, created_nsec FROM snapshots \
+                     WHERE volume = ?1 AND name = ?2",
+                    params![&volume.0, name],
+                    |r| {
+                        Ok(SnapshotRecord {
+                            volume: volume.clone(),
+                            name: name.to_string(),
+                            root: row_digest(r, 0)?,
+                            epoch: row_u64(r, 1)?,
+                            created_at: Timespec {
+                                sec: row_u64(r, 2)?,
+                                nsec: row_u32(r, 3)?,
+                            },
+                        })
+                    },
+                )?
+                .ok_or(Errno::ENOENT)
         })
     }
 
     fn list_snapshots<'a>(&'a self, volume: &'a VolumeId) -> BoxFuture<'a, Vec<SnapshotRecord>> {
         Box::pin(async move {
-            let s = self.db.prepare(
+            self.db.query_all(
                 "SELECT name, root, epoch, created_sec, created_nsec FROM snapshots \
                  WHERE volume = ?1 ORDER BY name ASC",
-            )?;
-            s.bind_str(1, &volume.0)?;
-            let mut out = Vec::new();
-            while s.step_row()? {
-                out.push(SnapshotRecord {
-                    volume: volume.clone(),
-                    name: s.col_str(0)?,
-                    root: s.col_digest(1)?,
-                    epoch: s.col_u64(2),
-                    created_at: Timespec {
-                        sec: s.col_u64(3),
-                        nsec: s.col_u32(4),
-                    },
-                });
-            }
-            Ok(out)
+                params![&volume.0],
+                |r| {
+                    Ok(SnapshotRecord {
+                        volume: volume.clone(),
+                        name: row_str(r, 0)?,
+                        root: row_digest(r, 1)?,
+                        epoch: row_u64(r, 2)?,
+                        created_at: Timespec {
+                            sec: row_u64(r, 3)?,
+                            nsec: row_u32(r, 4)?,
+                        },
+                    })
+                },
+            )
         })
     }
 
@@ -2244,21 +2053,16 @@ impl HeadStore for NativeSqliteHeadStore {
                 if (cur.incarnation, cur.fence) != (head.incarnation, head.fence) {
                     return Err(Errno::ESTALE);
                 }
-                let check = self
-                    .db
-                    .prepare("SELECT 1 FROM snapshots WHERE volume = ?1 AND name = ?2")?;
-                check.bind_str(1, &volume.0)?;
-                check.bind_str(2, name)?;
-                if !check.step_row()? {
+                if !self.db.exists(
+                    "SELECT 1 FROM snapshots WHERE volume = ?1 AND name = ?2",
+                    params![&volume.0, name],
+                )? {
                     return Err(Errno::ENOENT);
                 }
-                drop(check);
-                let del = self
-                    .db
-                    .prepare("DELETE FROM snapshots WHERE volume = ?1 AND name = ?2")?;
-                del.bind_str(1, &volume.0)?;
-                del.bind_str(2, name)?;
-                del.step_done()?;
+                self.db.execute(
+                    "DELETE FROM snapshots WHERE volume = ?1 AND name = ?2",
+                    params![&volume.0, name],
+                )?;
                 self.invalidate_volume_node_index_in_txn(volume)
             })
         })
@@ -2273,36 +2077,27 @@ impl HeadStore for NativeSqliteHeadStore {
                 // `heads`, `snapshots`, or `ro_pins`). Never allow selecting a globally
                 // uncommitted staged root from `nodes` or another volume's root.
                 let root_authorized = if let Some(ref snap) = req.source_snapshot {
-                    let s = self.db.prepare(
+                    self.db.exists(
                         "SELECT 1 FROM snapshots WHERE volume = ?1 AND name = ?2 AND root = ?3",
-                    )?;
-                    s.bind_str(1, &req.source_volume.0)?;
-                    s.bind_str(2, snap)?;
-                    s.bind_blob(3, req.source_root)?;
-                    s.step_row()?
+                        params![&req.source_volume.0, snap, req.source_root.as_slice()],
+                    )?
                 } else {
-                    let s = self.db.prepare(
+                    self.db.exists(
                         "SELECT 1 FROM heads WHERE volume = ?1 AND root = ?2 \
                          UNION ALL \
                          SELECT 1 FROM snapshots WHERE volume = ?1 AND root = ?2 \
                          UNION ALL \
                          SELECT 1 FROM ro_pins WHERE volume = ?1 AND root = ?2 \
                          LIMIT 1",
-                    )?;
-                    s.bind_str(1, &req.source_volume.0)?;
-                    s.bind_blob(2, req.source_root)?;
-                    s.step_row()?
+                        params![&req.source_volume.0, req.source_root.as_slice()],
+                    )?
                 };
                 if !root_authorized {
                     return Err(Errno::ENOENT);
                 }
-                let check = self.db.prepare("SELECT data FROM nodes WHERE digest = ?1")?;
-                check.bind_blob(1, req.source_root)?;
-                if !check.step_row()? {
+                let Some(src_root_bytes) = self.lookup_node_bytes_in_txn(&req.source_root)? else {
                     return Err(Errno::ENOENT);
-                }
-                let src_root_bytes = check.col_blob(0);
-                drop(check);
+                };
                 let inherited_enc = derive_fork_encryption_meta(
                     self.read_volume_encryption_sync(&req.source_volume)?,
                     &req.source_root,
@@ -2321,19 +2116,20 @@ impl HeadStore for NativeSqliteHeadStore {
                     updated_at: req.created_at,
                     encryption: inherited_enc,
                 };
-                let ins = self.db.prepare(
+                self.db.execute(
                     "INSERT INTO heads (volume, format_version, incarnation, fence, epoch, root, \
                      parent_volume, ephemeral_if_unmodified, modified, updated_sec, updated_nsec) \
                      VALUES (?1, ?2, 1, 1, 0, ?3, ?4, ?5, 0, ?6, ?7)",
+                    params![
+                        &head.volume.0,
+                        i64::from(head.format_version),
+                        head.root.as_slice(),
+                        &req.source_volume.0,
+                        i64::from(head.ephemeral_if_unmodified),
+                        head.updated_at.sec as i64,
+                        i64::from(head.updated_at.nsec),
+                    ],
                 )?;
-                ins.bind_str(1, &head.volume.0)?;
-                ins.bind_u64(2, u64::from(head.format_version))?;
-                ins.bind_blob(3, head.root)?;
-                ins.bind_str(4, &req.source_volume.0)?;
-                ins.bind_i64(5, i64::from(head.ephemeral_if_unmodified))?;
-                ins.bind_u64(6, head.updated_at.sec)?;
-                ins.bind_u64(7, u64::from(head.updated_at.nsec))?;
-                ins.step_done()?;
                 self.write_volume_encryption_in_txn(&head.volume, head.encryption.as_ref())?;
                 self.invalidate_volume_node_index_in_txn(&head.volume)?;
                 Ok(head)
@@ -2400,24 +2196,25 @@ impl HeadStore for NativeSqliteHeadStore {
                     return Err(Errno::ESTALE);
                 }
                 self.check_readers_in_txn(&lease.volume)?;
-                let d_snap = self.db.prepare("DELETE FROM snapshots WHERE volume = ?1")?;
-                d_snap.bind_str(1, &lease.volume.0)?;
-                d_snap.step_done()?;
+                self.db
+                    .execute("DELETE FROM snapshots WHERE volume = ?1", params![&lease.volume.0])?;
+                self.db
+                    .execute("DELETE FROM receipts WHERE volume = ?1", params![&lease.volume.0])?;
 
-                let d_rec = self.db.prepare("DELETE FROM receipts WHERE volume = ?1")?;
-                d_rec.bind_str(1, &lease.volume.0)?;
-                d_rec.step_done()?;
-
-                for (digest, bytes) in initial_nodes {
-                    let s = self.db.prepare(
+                if !initial_nodes.is_empty() {
+                    let mut s = self.db.prepare(
                         "INSERT OR IGNORE INTO nodes (digest, data, created_sec, created_nsec) \
                          VALUES (?1, ?2, ?3, ?4)",
                     )?;
-                    s.bind_blob(1, digest)?;
-                    s.bind_blob(2, bytes)?;
-                    s.bind_u64(3, new_head.updated_at.sec)?;
-                    s.bind_u64(4, u64::from(new_head.updated_at.nsec))?;
-                    s.step_done()?;
+                    for (digest, bytes) in initial_nodes {
+                        s.execute(params![
+                            digest.as_slice(),
+                            bytes.as_slice(),
+                            new_head.updated_at.sec as i64,
+                            i64::from(new_head.updated_at.nsec),
+                        ])
+                        .map_err(map_sqlite_err)?;
+                    }
                 }
 
                 self.validate_explicit_head_encryption(
@@ -2439,18 +2236,19 @@ impl HeadStore for NativeSqliteHeadStore {
                     updated_at: new_head.updated_at,
                     encryption: new_head.encryption.clone(),
                 };
-                let upd = self.db.prepare(
+                self.db.execute(
                     "UPDATE heads SET format_version = ?1, incarnation = ?2, fence = 1, \
                      epoch = 0, root = ?3, parent_volume = NULL, ephemeral_if_unmodified = 0, \
                      modified = 0, updated_sec = ?4, updated_nsec = ?5 WHERE volume = ?6",
+                    params![
+                        i64::from(replaced.format_version),
+                        replaced.incarnation as i64,
+                        replaced.root.as_slice(),
+                        replaced.updated_at.sec as i64,
+                        i64::from(replaced.updated_at.nsec),
+                        &replaced.volume.0,
+                    ],
                 )?;
-                upd.bind_u64(1, u64::from(replaced.format_version))?;
-                upd.bind_u64(2, replaced.incarnation)?;
-                upd.bind_blob(3, replaced.root)?;
-                upd.bind_u64(4, replaced.updated_at.sec)?;
-                upd.bind_u64(5, u64::from(replaced.updated_at.nsec))?;
-                upd.bind_str(6, &replaced.volume.0)?;
-                upd.step_done()?;
                 self.write_volume_encryption_in_txn(
                     &replaced.volume,
                     replaced.encryption.as_ref(),
@@ -2472,44 +2270,41 @@ impl HeadStore for NativeSqliteHeadStore {
 
     fn list_all_roots(&self) -> BoxFuture<'_, Vec<GcRoot>> {
         Box::pin(async move {
-            let mut out = Vec::new();
-            let s1 = self.db.prepare("SELECT volume, root FROM heads")?;
-            while s1.step_row()? {
-                out.push(GcRoot {
-                    volume: VolumeId(s1.col_str(0)?),
-                    root: s1.col_digest(1)?,
+            let mut out = self.db.query_all("SELECT volume, root FROM heads", [], |r| {
+                Ok(GcRoot {
+                    volume: VolumeId(row_str(r, 0)?),
+                    root: row_digest(r, 1)?,
                     pinned_until: None,
-                });
-            }
-            let s2 = self.db.prepare("SELECT volume, root FROM snapshots")?;
-            while s2.step_row()? {
-                out.push(GcRoot {
-                    volume: VolumeId(s2.col_str(0)?),
-                    root: s2.col_digest(1)?,
+                })
+            })?;
+            out.extend(self.db.query_all("SELECT volume, root FROM snapshots", [], |r| {
+                Ok(GcRoot {
+                    volume: VolumeId(row_str(r, 0)?),
+                    root: row_digest(r, 1)?,
                     pinned_until: None,
-                });
-            }
-            let s3 = self.db.prepare(
+                })
+            })?);
+            out.extend(self.db.query_all(
                 "SELECT volume, root, pinned_until_sec, pinned_until_nsec FROM grace_pins",
-            )?;
-            while s3.step_row()? {
-                out.push(GcRoot {
-                    volume: VolumeId(s3.col_str(0)?),
-                    root: s3.col_digest(1)?,
-                    pinned_until: Some(Timespec {
-                        sec: s3.col_u64(2),
-                        nsec: s3.col_u32(3),
-                    }),
-                });
-            }
+                [],
+                |r| {
+                    Ok(GcRoot {
+                        volume: VolumeId(row_str(r, 0)?),
+                        root: row_digest(r, 1)?,
+                        pinned_until: Some(Timespec {
+                            sec: row_u64(r, 2)?,
+                            nsec: row_u32(r, 3)?,
+                        }),
+                    })
+                },
+            )?);
             let mut stale_ro_pins = Vec::new();
-            let s4 = self
+            let ro_pins = self
                 .db
-                .prepare("SELECT pin_id, volume, root FROM ro_pins")?;
-            while s4.step_row()? {
-                let pin_id = s4.col_str(0)?;
-                let vol = VolumeId(s4.col_str(1)?);
-                let root = s4.col_digest(2)?;
+                .query_all("SELECT pin_id, volume, root FROM ro_pins", [], |r| {
+                    Ok((row_str(r, 0)?, VolumeId(row_str(r, 1)?), row_digest(r, 2)?))
+                })?;
+            for (pin_id, vol, root) in ro_pins {
                 let lpath = self.ro_pin_lock_path(&pin_id);
                 match try_flock_exclusive(&lpath) {
                     Err(Errno::EBUSY) => {
@@ -2534,12 +2329,10 @@ impl HeadStore for NativeSqliteHeadStore {
                     }
                 }
             }
-            drop(s4);
             for (pin_id, lpath) in stale_ro_pins {
-                if let Ok(del) = self.db.prepare("DELETE FROM ro_pins WHERE pin_id = ?1") {
-                    let _ = del.bind_str(1, &pin_id);
-                    let _ = del.step_done();
-                }
+                let _ = self
+                    .db
+                    .execute("DELETE FROM ro_pins WHERE pin_id = ?1", params![&pin_id]);
                 let _ = fs::remove_file(&lpath);
             }
             Ok(out)
@@ -2549,13 +2342,17 @@ impl HeadStore for NativeSqliteHeadStore {
     fn list_indexed_packs(&self) -> BoxFuture<'_, HashSet<PackId>> {
         Box::pin(async move {
             let mut out = HashSet::new();
-            let s1 = self.db.prepare("SELECT pack_id FROM packs")?;
-            while s1.step_row()? {
-                out.insert(s1.col_pack_id(0)?);
+            for pid in self
+                .db
+                .query_all("SELECT pack_id FROM packs", [], |r| row_pack_id(r, 0))?
+            {
+                out.insert(pid);
             }
-            let s2 = self.db.prepare("SELECT DISTINCT pack_id FROM blocks")?;
-            while s2.step_row()? {
-                out.insert(s2.col_pack_id(0)?);
+            for pid in self
+                .db
+                .query_all("SELECT DISTINCT pack_id FROM blocks", [], |r| row_pack_id(r, 0))?
+            {
+                out.insert(pid);
             }
             Ok(out)
         })
@@ -2567,24 +2364,29 @@ impl HeadStore for NativeSqliteHeadStore {
         grace_window_secs: u64,
     ) -> BoxFuture<'_, usize> {
         Box::pin(async move {
-            let mut candidates = Vec::new();
-            let s = self.db.prepare(
-                "SELECT volume, incarnation, fence, updated_sec, updated_nsec FROM heads \
-                 WHERE ephemeral_if_unmodified = 1 AND modified = 0",
-            )?;
-            while s.step_row()? {
-                let vol = VolumeId(s.col_str(0)?);
-                let inc = s.col_u64(1);
-                let fence = s.col_u64(2);
-                let updated = Timespec {
-                    sec: s.col_u64(3),
-                    nsec: s.col_u32(4),
-                };
-                if ts_expired(updated, now, grace_window_secs) {
-                    candidates.push((vol, inc, fence));
-                }
-            }
-            drop(s);
+            let candidates: Vec<(VolumeId, u64, u64)> = self
+                .db
+                .query_all(
+                    "SELECT volume, incarnation, fence, updated_sec, updated_nsec FROM heads \
+                     WHERE ephemeral_if_unmodified = 1 AND modified = 0",
+                    [],
+                    |r| {
+                        Ok((
+                            VolumeId(row_str(r, 0)?),
+                            row_u64(r, 1)?,
+                            row_u64(r, 2)?,
+                            Timespec {
+                                sec: row_u64(r, 3)?,
+                                nsec: row_u32(r, 4)?,
+                            },
+                        ))
+                    },
+                )?
+                .into_iter()
+                .filter_map(|(vol, inc, fence, updated)| {
+                    ts_expired(updated, now, grace_window_secs).then_some((vol, inc, fence))
+                })
+                .collect();
 
             let mut pruned = 0usize;
             for (vol, inc, fence) in candidates {
@@ -2628,94 +2430,105 @@ impl HeadStore for NativeSqliteHeadStore {
         Box::pin(async move {
             self.with_txn(|| {
                 // Expire grace pins when `pinned_until <= now`.
-                let del_pins = self.db.prepare(
+                self.db.execute(
                     "DELETE FROM grace_pins WHERE pinned_until_sec < ?1 \
                      OR (pinned_until_sec = ?1 AND pinned_until_nsec <= ?2)",
+                    params![now.sec as i64, i64::from(now.nsec)],
                 )?;
-                del_pins.bind_u64(1, now.sec)?;
-                del_pins.bind_u64(2, u64::from(now.nsec))?;
-                del_pins.step_done()?;
 
-                let mut dead_nodes = Vec::new();
-                let sn = self
+                let dead_nodes: Vec<Digest> = self
                     .db
-                    .prepare("SELECT digest, created_sec, created_nsec FROM nodes")?;
-                while sn.step_row()? {
-                    let d = sn.col_digest(0)?;
-                    let ts = Timespec {
-                        sec: sn.col_u64(1),
-                        nsec: sn.col_u32(2),
-                    };
-                    if !keep_nodes.contains(&d) && ts_expired(ts, now, grace_window_secs) {
-                        dead_nodes.push(d);
-                    }
-                }
-                drop(sn);
-                for d in &dead_nodes {
-                    let del_vn = self
+                    .query_all("SELECT digest, created_sec, created_nsec FROM nodes", [], |r| {
+                        Ok((
+                            row_digest(r, 0)?,
+                            Timespec {
+                                sec: row_u64(r, 1)?,
+                                nsec: row_u32(r, 2)?,
+                            },
+                        ))
+                    })?
+                    .into_iter()
+                    .filter_map(|(d, ts)| {
+                        (!keep_nodes.contains(&d) && ts_expired(ts, now, grace_window_secs))
+                            .then_some(d)
+                    })
+                    .collect();
+                if !dead_nodes.is_empty() {
+                    let mut del_vn = self
                         .db
                         .prepare("DELETE FROM volume_nodes WHERE digest = ?1")?;
-                    del_vn.bind_blob(1, d)?;
-                    del_vn.step_done()?;
-                    let del = self.db.prepare("DELETE FROM nodes WHERE digest = ?1")?;
-                    del.bind_blob(1, d)?;
-                    del.step_done()?;
-                }
-
-                let mut dead_packs = Vec::new();
-                let sp = self
-                    .db
-                    .prepare("SELECT pack_id, created_sec, created_nsec FROM packs")?;
-                while sp.step_row()? {
-                    let pid = sp.col_pack_id(0)?;
-                    let ts = Timespec {
-                        sec: sp.col_u64(1),
-                        nsec: sp.col_u32(2),
-                    };
-                    if !keep_packs.contains(&pid) && ts_expired(ts, now, grace_window_secs) {
-                        dead_packs.push(pid);
+                    let mut del_n = self.db.prepare("DELETE FROM nodes WHERE digest = ?1")?;
+                    for d in &dead_nodes {
+                        del_vn.execute(params![d.as_slice()]).map_err(map_sqlite_err)?;
+                        del_n.execute(params![d.as_slice()]).map_err(map_sqlite_err)?;
                     }
                 }
-                drop(sp);
-                for pid in &dead_packs {
-                    let db1 = self.db.prepare("DELETE FROM blocks WHERE pack_id = ?1")?;
-                    db1.bind_str(1, &pid.0)?;
-                    db1.step_done()?;
-                    let dp = self.db.prepare("DELETE FROM packs WHERE pack_id = ?1")?;
-                    dp.bind_str(1, &pid.0)?;
-                    dp.step_done()?;
+
+                let dead_packs: Vec<PackId> = self
+                    .db
+                    .query_all("SELECT pack_id, created_sec, created_nsec FROM packs", [], |r| {
+                        Ok((
+                            row_pack_id(r, 0)?,
+                            Timespec {
+                                sec: row_u64(r, 1)?,
+                                nsec: row_u32(r, 2)?,
+                            },
+                        ))
+                    })?
+                    .into_iter()
+                    .filter_map(|(pid, ts)| {
+                        (!keep_packs.contains(&pid) && ts_expired(ts, now, grace_window_secs))
+                            .then_some(pid)
+                    })
+                    .collect();
+                if !dead_packs.is_empty() {
+                    let mut del_b = self.db.prepare("DELETE FROM blocks WHERE pack_id = ?1")?;
+                    let mut del_p = self.db.prepare("DELETE FROM packs WHERE pack_id = ?1")?;
+                    for pid in &dead_packs {
+                        del_b.execute(params![&pid.0]).map_err(map_sqlite_err)?;
+                        del_p.execute(params![&pid.0]).map_err(map_sqlite_err)?;
+                    }
                 }
 
                 // Prune aged receipts whose epoch is no longer a live head's current epoch.
-                let mut live_epochs: HashMap<String, u64> = HashMap::new();
-                let sh = self.db.prepare("SELECT volume, epoch FROM heads")?;
-                while sh.step_row()? {
-                    live_epochs.insert(sh.col_str(0)?, sh.col_u64(1));
-                }
-                drop(sh);
-                let mut dead_receipts: Vec<Vec<u8>> = Vec::new();
-                let sr = self
+                let live_epochs: HashMap<String, u64> = self
                     .db
-                    .prepare("SELECT op_id, volume, epoch, created_sec FROM receipts")?;
-                while sr.step_row()? {
-                    let op_id = sr.col_blob(0);
-                    let vol = sr.col_str(1)?;
-                    let ep = sr.col_u64(2);
-                    let created = Timespec {
-                        sec: sr.col_u64(3),
-                        nsec: 0,
-                    };
-                    if live_epochs.get(&vol) != Some(&ep)
-                        && ts_expired(created, now, grace_window_secs)
-                    {
-                        dead_receipts.push(op_id);
+                    .query_all("SELECT volume, epoch FROM heads", [], |r| {
+                        Ok((row_str(r, 0)?, row_u64(r, 1)?))
+                    })?
+                    .into_iter()
+                    .collect();
+                let dead_receipts: Vec<Vec<u8>> = self
+                    .db
+                    .query_all(
+                        "SELECT op_id, volume, epoch, created_sec FROM receipts",
+                        [],
+                        |r| {
+                            Ok((
+                                row_blob(r, 0)?,
+                                row_str(r, 1)?,
+                                row_u64(r, 2)?,
+                                Timespec {
+                                    sec: row_u64(r, 3)?,
+                                    nsec: 0,
+                                },
+                            ))
+                        },
+                    )?
+                    .into_iter()
+                    .filter_map(|(op_id, vol, ep, created)| {
+                        (live_epochs.get(&vol) != Some(&ep)
+                            && ts_expired(created, now, grace_window_secs))
+                        .then_some(op_id)
+                    })
+                    .collect();
+                if !dead_receipts.is_empty() {
+                    let mut del_r = self.db.prepare("DELETE FROM receipts WHERE op_id = ?1")?;
+                    for op_id in &dead_receipts {
+                        del_r
+                            .execute(params![op_id.as_slice()])
+                            .map_err(map_sqlite_err)?;
                     }
-                }
-                drop(sr);
-                for op_id in &dead_receipts {
-                    let dr = self.db.prepare("DELETE FROM receipts WHERE op_id = ?1")?;
-                    dr.bind_blob(1, op_id)?;
-                    dr.step_done()?;
                 }
 
                 Ok(dead_packs)
@@ -2989,9 +2802,6 @@ impl PackStore for NativePackStore {
     }
 }
 
-#[allow(dead_code)]
-fn _cstr_unused(_: &CStr) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3016,7 +2826,11 @@ mod tests {
         let tmp = StateDir::new();
         let path = tmp.0.join("cowfs.sqlite");
         {
-            let db = Db::open(&path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE).unwrap();
+            let db = Db::open(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+            )
+            .unwrap();
             db.exec(
                 "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
                      INSERT INTO meta VALUES ('format_version', '999');",
@@ -3055,9 +2869,12 @@ mod tests {
         assert!(panic.is_err());
         hs.with_txn(|| hs.db.exec("INSERT INTO parent VALUES (1)"))
             .unwrap();
-        let rows = hs.db.prepare("SELECT count(*) FROM child").unwrap();
-        assert!(rows.step_row().unwrap());
-        assert_eq!(rows.col_u64(0), 0);
+        let count = hs
+            .db
+            .query_opt("SELECT count(*) FROM child", [], |r| row_u64(r, 0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]
@@ -3072,9 +2889,7 @@ mod tests {
                 "INSERT INTO blocks VALUES(zeroblob(48),CAST(?1 AS TEXT),0,1,1,0)",
                 "INSERT INTO packs VALUES(CAST(?1 AS TEXT),1,1,0,0)",
             ] {
-                let stmt = hs.db.prepare(sql).unwrap();
-                stmt.bind_blob(1, invalid.as_bytes()).unwrap();
-                stmt.step_done().unwrap();
+                hs.db.execute(sql, params![invalid.as_bytes()]).unwrap();
             }
             assert_eq!(
                 vfs::now_or_never(hs.lookup_block(&cowtree::CasDigest::ZERO)).unwrap(),
@@ -3876,9 +3691,10 @@ mod tests {
             // `Errno::EIO` (without marking `indexed_volumes`) if a committed descendant is missing!
             hs.with_txn(|| {
                 hs.invalidate_volume_node_index_in_txn(&child_vol)?;
-                let del = hs.db.prepare("DELETE FROM nodes WHERE digest = ?1")?;
-                del.bind_blob(1, inherited_leaf_digest)?;
-                del.step_done()
+                hs.db.execute(
+                    "DELETE FROM nodes WHERE digest = ?1",
+                    params![inherited_leaf_digest.as_slice()],
+                )
             })
             .unwrap();
             let lease2 = hs
@@ -3908,11 +3724,10 @@ mod tests {
             );
             let is_indexed = hs
                 .with_txn(|| {
-                    let s = hs
-                        .db
-                        .prepare("SELECT 1 FROM indexed_volumes WHERE volume = ?1")?;
-                    s.bind_str(1, &child_vol.0)?;
-                    s.step_row()
+                    hs.db.exists(
+                        "SELECT 1 FROM indexed_volumes WHERE volume = ?1",
+                        params![&child_vol.0],
+                    )
                 })
                 .unwrap();
             assert!(

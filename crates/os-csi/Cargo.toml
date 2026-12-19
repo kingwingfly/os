@@ -28,5 +28,17 @@ sha2 = { workspace = true, default-features = true }
 tokio = { workspace = true, features = ["rt", "net", "time", "sync", "io-util", "signal", "macros"] }
 vfs = { package = "os-vfs", path = "../vfs" }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+prost.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+tower.workspace = true
+
 [dev-dependencies]
 cowtree = { package = "os-cowtree", path = "../cowtree", features = ["test-store"] }

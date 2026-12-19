@@ -1,22 +1,28 @@
-//! Zero-dependency HTTP/1.1 client (with cookie jar and streaming/aborted PUT),
-//! RFC 6455 WebSocket client, and RFC 9964 ML-DSA-87 (+ RS256 test fixture) JWT/JWK helpers
-//! over `std::net::TcpStream`.
+//! HTTP/1.1 client (`hyper` + `http-body-util` + `url`, with cookie jar and streaming/aborted PUT),
+//! RFC 6455 WebSocket client (`tungstenite`), and RFC 9964 ML-DSA-87 (+ RS256 test fixture)
+//! JWT/JWK helpers over `std::net::TcpStream`.
 use super::{CdpError, Result};
-use base64::{
-    Engine as _,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use bytes::Bytes;
+use http::{HeaderName, HeaderValue, Method};
+use http_body_util::{BodyExt, Empty, Full};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::error::Error as StdError;
+use std::future::Future;
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::pin::{Pin, pin};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
+use tungstenite::client::IntoClientRequest;
+use tungstenite::protocol::{CloseFrame, WebSocketConfig};
+use tungstenite::{Message, WebSocket};
 use url::Url;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
-const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedUrl {
@@ -434,19 +440,72 @@ impl HttpClient {
             }
             None => None,
         };
-        let head = self.build_request_head(method, &parsed, headers, content_length);
-        stream.write_all(&head)?;
-        if let Some(bytes) = body
-            && !bytes.is_empty()
-        {
-            stream.write_all(bytes)?;
-        }
-        stream.flush()?;
-        let response = read_http_response(&mut stream, method.eq_ignore_ascii_case("HEAD"))?;
+        let req = self.build_hyper_request(method, &parsed, headers, content_length, body)?;
+        let response = run_hyper_sync(&mut stream, req)?;
         for cookie in response.headers_all("Set-Cookie") {
             self.cookies.apply_set_cookie(cookie);
         }
         Ok(response)
+    }
+
+    fn build_hyper_request(
+        &self,
+        method: &str,
+        parsed: &ParsedUrl,
+        headers: &[(&str, &str)],
+        content_length: Option<usize>,
+        body: Option<&[u8]>,
+    ) -> Result<http::Request<Full<Bytes>>> {
+        let mut merged: Vec<(String, String)> = Vec::new();
+        let has_header = |list: &[(String, String)], name: &str| {
+            list.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+        };
+        let has_explicit = |name: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+
+        for (k, v) in &self.default_headers {
+            if !has_explicit(k) {
+                merged.push((k.clone(), v.clone()));
+            }
+        }
+        for (k, v) in headers {
+            merged.push(((*k).to_owned(), (*v).to_owned()));
+        }
+
+        let http_method = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
+            .map_err(|e| CdpError::Message(format!("invalid HTTP method {method:?}: {e}")))?;
+        let mut builder = http::Request::builder()
+            .method(http_method)
+            .uri(&parsed.path_and_query);
+        if !has_header(&merged, "Host") {
+            builder = builder.header("Host", parsed.host_header());
+        }
+        if !has_header(&merged, "Connection") {
+            builder = builder.header("Connection", "close");
+        }
+        if !has_header(&merged, "Accept-Encoding") {
+            builder = builder.header("Accept-Encoding", "identity");
+        }
+        if !has_header(&merged, "Cookie")
+            && let Some(cookie) = self.cookies.header_value()
+        {
+            builder = builder.header("Cookie", cookie);
+        }
+        if let Some(len) = content_length
+            && !has_header(&merged, "Content-Length")
+        {
+            builder = builder.header("Content-Length", len.to_string());
+        }
+        for (k, v) in merged {
+            let name = HeaderName::from_bytes(k.as_bytes())
+                .map_err(|e| CdpError::Message(format!("invalid HTTP header name {k:?}: {e}")))?;
+            let val = HeaderValue::from_str(&v)
+                .map_err(|e| CdpError::Message(format!("invalid HTTP header value {v:?}: {e}")))?;
+            builder = builder.header(name, val);
+        }
+        let body_bytes = body.map(Bytes::copy_from_slice).unwrap_or_default();
+        builder
+            .body(Full::new(body_bytes))
+            .map_err(|e| CdpError::Message(format!("build HTTP request: {e}")))
     }
 
     pub fn get(&mut self, url_or_path: &str, headers: &[(&str, &str)]) -> Result<HttpResponse> {
@@ -633,7 +692,18 @@ impl StreamingRequest {
     pub fn finish(mut self, timeout: Duration) -> Result<HttpResponse> {
         self.stream.set_read_timeout(Some(timeout))?;
         self.stream.flush()?;
-        read_http_response(&mut self.stream, self.is_head)
+        let dummy_method = if self.is_head {
+            Method::HEAD
+        } else {
+            Method::PUT
+        };
+        let dummy_req = http::Request::builder()
+            .method(dummy_method)
+            .uri("/")
+            .header("Connection", "close")
+            .body(Empty::<Bytes>::new())
+            .map_err(|e| CdpError::Message(format!("build response reader request: {e}")))?;
+        run_hyper_sync_io(ResponseOnlySyncIo::new(&mut self.stream), dummy_req)
     }
 
     pub fn abort(self) {
@@ -642,206 +712,269 @@ impl StreamingRequest {
     }
 }
 
-fn read_http_line(reader: &mut impl BufRead) -> Result<String> {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).map_err(map_io_timeout)?;
-    if n == 0 {
-        return Err(CdpError::Io(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "unexpected EOF while reading HTTP header line",
-        )));
-    }
-    Ok(line)
+/// Runtime-agnostic synchronous `hyper::rt::{Read, Write}` adapter over any blocking `Read + Write`.
+///
+/// Defers blocking reads until the HTTP/1.1 request has been flushed (`poll_flush`), preventing
+/// `hyper`'s eager idle/pre-write `poll_read` probe from deadlocking on a blocking socket.
+pub(crate) struct SyncIo<'a, S> {
+    inner: &'a mut S,
+    request_flushed: bool,
 }
 
-fn map_io_timeout(err: io::Error) -> CdpError {
-    if matches!(
-        err.kind(),
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-    ) {
-        CdpError::Timeout(err.to_string())
-    } else {
-        CdpError::Io(err)
-    }
-}
-
-type HttpHead = (u16, String, Vec<(String, String)>);
-
-fn read_http_head(reader: &mut impl BufRead) -> Result<HttpHead> {
-    // Skip any 100-Continue interim responses.
-    loop {
-        let status_line = read_http_line(reader)?;
-        let trimmed = status_line.trim_end_matches(['\r', '\n']);
-        let mut parts = trimmed.splitn(3, ' ');
-        let version = parts.next().unwrap_or("");
-        let status_str = parts.next().unwrap_or("");
-        let reason = parts.next().unwrap_or("").to_owned();
-        if !version.starts_with("HTTP/1.") {
-            return Err(CdpError::Message(format!(
-                "invalid HTTP status line: {trimmed:?}"
-            )));
+impl<'a, S> SyncIo<'a, S> {
+    pub(crate) fn new(inner: &'a mut S) -> Self {
+        Self {
+            inner,
+            request_flushed: false,
         }
-        let status: u16 = status_str
-            .parse()
-            .map_err(|_| CdpError::Message(format!("invalid HTTP status code: {trimmed:?}")))?;
-        let mut headers = Vec::new();
+    }
+}
+
+impl<S: Read + Unpin> hyper::rt::Read for SyncIo<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        mut buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.request_flushed {
+            return Poll::Pending;
+        }
+        let mut tmp = [0u8; 8192];
+        let max_len = buf.remaining().min(tmp.len());
         loop {
-            let line = read_http_line(reader)?;
-            if line == "\r\n" || line == "\n" {
-                break;
-            }
-            let line = line.trim_end_matches(['\r', '\n']);
-            if let Some((name, value)) = line.split_once(':') {
-                headers.push((name.trim().to_owned(), value.trim().to_owned()));
+            match self.inner.read(&mut tmp[..max_len]) {
+                Ok(n) => {
+                    buf.put_slice(&tmp[..n]);
+                    return Poll::Ready(Ok(()));
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Poll::Ready(Err(e)),
             }
         }
-        if status == 100 {
-            continue;
-        }
-        return Ok((status, reason, headers));
     }
 }
 
-fn read_chunked_body(reader: &mut impl BufRead) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let size_line = read_http_line(reader)?;
-        let size_hex = size_line
-            .trim()
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let size = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| CdpError::Message(format!("invalid chunk size line: {size_line:?}")))?;
-        if size == 0 {
-            // Consume optional trailer headers until blank line.
-            loop {
-                let trailer = read_http_line(reader)?;
-                if trailer == "\r\n" || trailer == "\n" {
-                    break;
+impl<S: Write + Unpin> hyper::rt::Write for SyncIo<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            match self.inner.write(buf) {
+                Ok(n) => return Poll::Ready(Ok(n)),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            match self.inner.flush() {
+                Ok(()) => {
+                    self.request_flushed = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let _ = self.inner.flush();
+        self.request_flushed = true;
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Sync `hyper` IO wrapper that sinks writes (request already transmitted) and reads the HTTP/1.1
+/// response from an already-written `TcpStream`.
+struct ResponseOnlySyncIo<'a> {
+    inner: &'a mut TcpStream,
+    request_flushed: bool,
+}
+
+impl<'a> ResponseOnlySyncIo<'a> {
+    fn new(inner: &'a mut TcpStream) -> Self {
+        Self {
+            inner,
+            request_flushed: false,
+        }
+    }
+}
+
+impl hyper::rt::Read for ResponseOnlySyncIo<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        mut buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.request_flushed {
+            return Poll::Pending;
+        }
+        let mut tmp = [0u8; 8192];
+        let max_len = buf.remaining().min(tmp.len());
+        loop {
+            match self.inner.read(&mut tmp[..max_len]) {
+                Ok(n) => {
+                    buf.put_slice(&tmp[..n]);
+                    return Poll::Ready(Ok(()));
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+}
+
+impl hyper::rt::Write for ResponseOnlySyncIo<'_> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.request_flushed = true;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.request_flushed = true;
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn map_hyper_err(err: hyper::Error) -> CdpError {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(&err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<io::Error>() {
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) {
+                return CdpError::Timeout(io_err.to_string());
+            }
+            return CdpError::Io(io::Error::new(io_err.kind(), io_err.to_string()));
+        }
+        cur = e.source();
+    }
+    CdpError::Message(format!("HTTP error: {err}"))
+}
+
+fn run_hyper_sync(
+    stream: &mut TcpStream,
+    req: http::Request<Full<Bytes>>,
+) -> Result<HttpResponse> {
+    run_hyper_sync_io(SyncIo::new(stream), req)
+}
+
+fn run_hyper_sync_io<T, B>(io: T, req: http::Request<B>) -> Result<HttpResponse>
+where
+    T: hyper::rt::Read + hyper::rt::Write + Unpin,
+    B: hyper::body::Body<Data = Bytes> + Unpin + 'static,
+    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+{
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    let (mut sender, conn) = {
+        let mut hs = pin!(
+            hyper::client::conn::http1::Builder::new()
+                .title_case_headers(true)
+                .handshake(io)
+        );
+        match hs.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => res.map_err(map_hyper_err)?,
+            Poll::Pending => {
+                return Err(CdpError::Message(
+                    "unexpected pending state during HTTP/1.1 handshake".into(),
+                ));
+            }
+        }
+    };
+
+    let mut conn = pin!(conn);
+    let mut conn_done = false;
+    let resp = {
+        let mut send_fut = pin!(sender.send_request(req));
+        loop {
+            if let Poll::Ready(res) = send_fut.as_mut().poll(&mut cx) {
+                break res.map_err(map_hyper_err)?;
+            }
+            if !conn_done {
+                match conn.as_mut().poll(&mut cx) {
+                    Poll::Ready(Ok(())) => conn_done = true,
+                    Poll::Ready(Err(e)) => return Err(map_hyper_err(e)),
+                    Poll::Pending => {}
                 }
             }
-            return Ok(out);
+            if let Poll::Ready(res) = send_fut.as_mut().poll(&mut cx) {
+                break res.map_err(map_hyper_err)?;
+            }
+            if conn_done {
+                return Err(CdpError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed before HTTP response headers",
+                )));
+            }
         }
-        let start = out.len();
-        out.resize(start + size, 0);
-        reader
-            .read_exact(&mut out[start..])
-            .map_err(map_io_timeout)?;
-        // Trailing CRLF after chunk payload.
-        let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf).map_err(map_io_timeout)?;
-        if &crlf != b"\r\n" {
-            return Err(CdpError::Message("expected CRLF after chunk payload".into()));
-        }
-    }
-}
-
-fn read_http_response(stream: &mut TcpStream, is_head: bool) -> Result<HttpResponse> {
-    let mut reader = BufReader::new(stream);
-    let (status, reason, headers) = read_http_head(&mut reader)?;
-    let no_body = is_head || (100..200).contains(&status) || status == 204 || status == 304;
-    let body = if no_body {
-        Vec::new()
-    } else if headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("Transfer-Encoding")
-            && v.to_ascii_lowercase().contains("chunked")
-    }) {
-        read_chunked_body(&mut reader)?
-    } else if let Some((_, len_str)) = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
-    {
-        let len: usize = len_str
-            .parse()
-            .map_err(|_| CdpError::Message(format!("invalid Content-Length: {len_str:?}")))?;
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf).map_err(map_io_timeout)?;
-        buf
-    } else {
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).map_err(map_io_timeout)?;
-        buf
     };
+    drop(sender);
+
+    let (parts, body) = resp.into_parts();
+    let status = parts.status.as_u16();
+    let reason = parts.status.canonical_reason().unwrap_or("").to_owned();
+    let headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_owned(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+
+    let body_bytes = {
+        let mut collect_fut = pin!(body.collect());
+        loop {
+            if let Poll::Ready(res) = collect_fut.as_mut().poll(&mut cx) {
+                break res.map_err(map_hyper_err)?.to_bytes().to_vec();
+            }
+            if !conn_done {
+                match conn.as_mut().poll(&mut cx) {
+                    Poll::Ready(Ok(())) => conn_done = true,
+                    Poll::Ready(Err(e)) => return Err(map_hyper_err(e)),
+                    Poll::Pending => {}
+                }
+            }
+            if let Poll::Ready(res) = collect_fut.as_mut().poll(&mut cx) {
+                break res.map_err(map_hyper_err)?.to_bytes().to_vec();
+            }
+            if conn_done {
+                return Err(CdpError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed before HTTP response body completed",
+                )));
+            }
+        }
+    };
+
     Ok(HttpResponse {
         status,
         reason,
         headers,
-        body,
+        body: body_bytes,
     })
 }
 
-/// Minimal pure-Rust SHA-1 (RFC 3174) used solely for RFC 6455 `Sec-WebSocket-Accept` verification.
-fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h0: u32 = 0x6745_2301;
-    let mut h1: u32 = 0xEFCD_AB89;
-    let mut h2: u32 = 0x98BA_DCFE;
-    let mut h3: u32 = 0x1032_5476;
-    let mut h4: u32 = 0xC3D2_E1F0;
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(data.len() + 72);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut w = [0u32; 80];
-    for chunk in msg.as_chunks::<64>().0 {
-        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
-                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
-    }
-
-    let mut out = [0u8; 20];
-    for (i, word) in [h0, h1, h2, h3, h4].iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
-
 pub fn ws_accept_key(client_key: &str) -> String {
-    let mut input = Vec::with_capacity(client_key.len() + WS_GUID.len());
-    input.extend_from_slice(client_key.as_bytes());
-    input.extend_from_slice(WS_GUID.as_bytes());
-    STANDARD.encode(sha1(&input))
-}
-
-fn fill_random(buf: &mut [u8]) -> Result<()> {
-    let mut f = File::open("/dev/urandom")?;
-    f.read_exact(buf)?;
-    Ok(())
+    tungstenite::handshake::derive_accept_key(client_key.as_bytes())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -853,9 +986,39 @@ pub enum WsFrame {
     Close { code: Option<u16>, reason: String },
 }
 
+struct DeadlineTcpStream {
+    inner: TcpStream,
+    read_deadline: Option<Instant>,
+}
+
+impl Read for DeadlineTcpStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.read_deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "reading WebSocket frame",
+                ));
+            }
+            self.inner.set_read_timeout(Some(remaining))?;
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl Write for DeadlineTcpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 pub struct WsClient {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    ws: WebSocket<DeadlineTcpStream>,
 }
 
 impl WsClient {
@@ -868,94 +1031,87 @@ impl WsClient {
         headers: &[(&str, &str)],
         timeout: Duration,
     ) -> Result<Self> {
+        let deadline = Instant::now() + timeout;
         let parsed = ParsedUrl::parse(url)?;
-        let mut stream = connect_tcp(&parsed, timeout)?;
-        let mut nonce = [0u8; 16];
-        fill_random(&mut nonce)?;
-        let key = STANDARD.encode(nonce);
-
-        let has_header = |name: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
-        let mut req = String::new();
-        req.push_str(&format!("GET {} HTTP/1.1\r\n", parsed.path_and_query));
-        if !has_header("Host") {
-            req.push_str(&format!("Host: {}\r\n", parsed.host_header()));
-        }
-        req.push_str("Upgrade: websocket\r\n");
-        req.push_str("Connection: Upgrade\r\n");
-        req.push_str(&format!("Sec-WebSocket-Key: {key}\r\n"));
-        req.push_str("Sec-WebSocket-Version: 13\r\n");
+        let stream = connect_tcp(&parsed, timeout)?;
+        let mut req = url
+            .into_client_request()
+            .map_err(|e| CdpError::Message(format!("invalid WebSocket URL {url}: {e}")))?;
         for (k, v) in headers {
-            if !k.eq_ignore_ascii_case("Upgrade")
-                && !k.eq_ignore_ascii_case("Connection")
-                && !k.eq_ignore_ascii_case("Sec-WebSocket-Key")
-                && !k.eq_ignore_ascii_case("Sec-WebSocket-Version")
+            if k.eq_ignore_ascii_case("Upgrade")
+                || k.eq_ignore_ascii_case("Connection")
+                || k.eq_ignore_ascii_case("Sec-WebSocket-Key")
+                || k.eq_ignore_ascii_case("Sec-WebSocket-Version")
             {
-                req.push_str(&format!("{k}: {v}\r\n"));
+                continue;
+            }
+            let name = HeaderName::from_bytes(k.as_bytes())
+                .map_err(|e| CdpError::Message(format!("invalid WS header name {k:?}: {e}")))?;
+            let val = HeaderValue::from_str(v)
+                .map_err(|e| CdpError::Message(format!("invalid WS header value {v:?}: {e}")))?;
+            if k.eq_ignore_ascii_case("Host") {
+                req.headers_mut().insert(name, val);
+            } else {
+                req.headers_mut().append(name, val);
             }
         }
-        req.push_str("\r\n");
-        stream.write_all(req.as_bytes())?;
-        stream.flush()?;
-
-        let writer = stream.try_clone()?;
-        let mut reader = BufReader::new(stream);
-        let (status, reason, resp_headers) = read_http_head(&mut reader)?;
-        if status != 101 {
-            return Err(CdpError::Message(format!(
-                "WebSocket upgrade rejected with HTTP {status} {reason}"
-            )));
-        }
-        let expected_accept = ws_accept_key(&key);
-        let actual_accept = resp_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("Sec-WebSocket-Accept"))
-            .map(|(_, v)| v.as_str());
-        if actual_accept != Some(expected_accept.as_str()) {
-            return Err(CdpError::Message(format!(
-                "invalid Sec-WebSocket-Accept: expected {expected_accept:?}, got {actual_accept:?}"
-            )));
-        }
-        Ok(Self { reader, writer })
+        let mut cfg = WebSocketConfig::default();
+        cfg.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
+        cfg.max_frame_size = Some(MAX_WS_MESSAGE_BYTES);
+        let deadline_stream = DeadlineTcpStream {
+            inner: stream,
+            read_deadline: Some(deadline),
+        };
+        let (mut ws, _resp) =
+            tungstenite::client::client_with_config(req, deadline_stream, Some(cfg))
+                .map_err(|e| CdpError::Message(format!("WebSocket handshake failed: {e}")))?;
+        ws.get_mut().read_deadline = None;
+        Ok(Self { ws })
     }
 
-    fn send_raw(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
-        let mut mask = [0u8; 4];
-        fill_random(&mut mask)?;
-        let mut frame = Vec::with_capacity(14 + payload.len());
-        frame.push(0x80 | (opcode & 0x0F));
-        let len = payload.len();
-        if len < 126 {
-            frame.push(0x80 | (len as u8));
-        } else if len <= u16::MAX as usize {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&(len as u16).to_be_bytes());
-        } else {
-            frame.push(0x80 | 127);
-            frame.extend_from_slice(&(len as u64).to_be_bytes());
+    fn map_ws_err(err: tungstenite::Error) -> CdpError {
+        match err {
+            tungstenite::Error::Io(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                CdpError::Timeout(e.to_string())
+            }
+            tungstenite::Error::Io(e) => CdpError::Io(e),
+            tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => {
+                CdpError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "WebSocket peer closed connection",
+                ))
+            }
+            other => CdpError::Message(format!("WebSocket error: {other}")),
         }
-        frame.extend_from_slice(&mask);
-        for (i, &b) in payload.iter().enumerate() {
-            frame.push(b ^ mask[i % 4]);
-        }
-        self.writer.write_all(&frame)?;
-        self.writer.flush()?;
-        Ok(())
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<()> {
-        self.send_raw(0x1, text.as_bytes())
+        self.ws
+            .send(Message::Text(text.into()))
+            .map_err(Self::map_ws_err)
     }
 
     pub fn send_binary(&mut self, data: &[u8]) -> Result<()> {
-        self.send_raw(0x2, data)
+        self.ws
+            .send(Message::Binary(Bytes::copy_from_slice(data)))
+            .map_err(Self::map_ws_err)
     }
 
     pub fn send_ping(&mut self, payload: &[u8]) -> Result<()> {
-        self.send_raw(0x9, payload)
+        self.ws
+            .send(Message::Ping(Bytes::copy_from_slice(payload)))
+            .map_err(Self::map_ws_err)
     }
 
     pub fn send_pong(&mut self, payload: &[u8]) -> Result<()> {
-        self.send_raw(0xA, payload)
+        self.ws
+            .send(Message::Pong(Bytes::copy_from_slice(payload)))
+            .map_err(Self::map_ws_err)
     }
 
     pub fn close(&mut self) -> Result<()> {
@@ -963,180 +1119,82 @@ impl WsClient {
     }
 
     pub fn close_with_code(&mut self, code: u16, reason: &str) -> Result<()> {
-        let mut payload = Vec::with_capacity(2 + reason.len());
-        payload.extend_from_slice(&code.to_be_bytes());
-        payload.extend_from_slice(reason.as_bytes());
-        let res = self.send_raw(0x8, &payload);
-        let _ = self.writer.shutdown(Shutdown::Write);
+        let frame = CloseFrame {
+            code: code.into(),
+            reason: reason.into(),
+        };
+        match self.ws.close(Some(frame)) {
+            Ok(()) | Err(tungstenite::Error::ConnectionClosed) => {}
+            Err(e) => return Err(Self::map_ws_err(e)),
+        }
+        match self.ws.flush() {
+            Ok(()) | Err(tungstenite::Error::ConnectionClosed) => Ok(()),
+            Err(e) => Err(Self::map_ws_err(e)),
+        }
+    }
+
+    fn read_message_deadline(&mut self, deadline: Instant) -> Result<Message> {
+        self.ws.get_mut().read_deadline = Some(deadline);
+        let res = loop {
+            if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                break Err(CdpError::Timeout("reading WebSocket frame".into()));
+            }
+            match self.ws.read() {
+                Ok(msg) => break Ok(msg),
+                Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    continue;
+                }
+                Err(e) => break Err(Self::map_ws_err(e)),
+            }
+        };
+        self.ws.get_mut().read_deadline = None;
         res
     }
 
-    fn read_exact_deadline(&mut self, buf: &mut [u8], deadline: Instant) -> Result<()> {
-        let mut filled = 0;
-        while filled < buf.len() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(CdpError::Timeout("reading WebSocket frame".into()));
-            }
-            self.reader
-                .get_ref()
-                .set_read_timeout(Some(remaining))?;
-            match self.reader.read(&mut buf[filled..]) {
-                Ok(0) => {
-                    return Err(CdpError::Io(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "WebSocket peer closed connection",
-                    )));
-                }
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    return Err(CdpError::Timeout("reading WebSocket frame".into()));
-                }
-                Err(e) => return Err(CdpError::Io(e)),
-            }
-        }
-        Ok(())
-    }
-
-    fn read_single_frame(&mut self, deadline: Instant) -> Result<(bool, u8, Vec<u8>)> {
-        let mut hdr = [0u8; 2];
-        self.read_exact_deadline(&mut hdr, deadline)?;
-        let fin = (hdr[0] & 0x80) != 0;
-        let opcode = hdr[0] & 0x0F;
-        let masked = (hdr[1] & 0x80) != 0;
-        let len_code = hdr[1] & 0x7F;
-        let payload_len = match len_code {
-            0..=125 => usize::from(len_code),
-            126 => {
-                let mut ext = [0u8; 2];
-                self.read_exact_deadline(&mut ext, deadline)?;
-                usize::from(u16::from_be_bytes(ext))
-            }
-            127 => {
-                let mut ext = [0u8; 8];
-                self.read_exact_deadline(&mut ext, deadline)?;
-                usize::try_from(u64::from_be_bytes(ext))
-                    .map_err(|_| CdpError::Message("WebSocket frame length overflow".into()))?
-            }
-            _ => unreachable!(),
-        };
-        if payload_len > 64 * 1024 * 1024 {
-            return Err(CdpError::Message(format!(
-                "WebSocket frame too large: {payload_len} bytes"
-            )));
-        }
-        let mask = if masked {
-            let mut m = [0u8; 4];
-            self.read_exact_deadline(&mut m, deadline)?;
-            Some(m)
-        } else {
-            None
-        };
-        let mut payload = vec![0u8; payload_len];
-        if payload_len > 0 {
-            self.read_exact_deadline(&mut payload, deadline)?;
-        }
-        if let Some(m) = mask {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= m[i % 4];
-            }
-        }
-        Ok((fin, opcode, payload))
-    }
-
     /// Receive the next complete WebSocket message (reassembling fragmented Text/Binary frames).
-    /// Incoming Ping frames are automatically answered with Pong; control frames are returned if
-    /// standalone (`Close`, `Ping`, `Pong` via [`recv_raw_frame`]), while `recv_frame` auto-pongs
-    /// Pings and skips Pongs so callers receive application `Text`, `Binary`, or `Close` frames.
+    /// Incoming Ping frames are automatically answered with Pong and skipped, and Pong frames
+    /// are skipped so callers receive application `Text`, `Binary`, or `Close` frames.
     pub fn recv_frame(&mut self, timeout: Duration) -> Result<WsFrame> {
         let deadline = Instant::now() + timeout;
-        let mut frag_opcode: Option<u8> = None;
-        let mut frag_buf = Vec::new();
         loop {
-            let (fin, opcode, payload) = self.read_single_frame(deadline)?;
-            match opcode {
-                0x8 => {
-                    let (code, reason) = if payload.len() >= 2 {
-                        let code = u16::from_be_bytes([payload[0], payload[1]]);
-                        let reason = String::from_utf8_lossy(&payload[2..]).into_owned();
-                        (Some(code), reason)
-                    } else {
-                        (None, String::new())
+            match self.read_message_deadline(deadline)? {
+                Message::Text(t) => return Ok(WsFrame::Text(t.to_string())),
+                Message::Binary(b) => return Ok(WsFrame::Binary(b.to_vec())),
+                Message::Ping(_) => {
+                    // tungstenite already enqueued the matching Pong on read(); flush immediately.
+                    let _ = self.ws.flush();
+                }
+                Message::Pong(_) | Message::Frame(_) => {}
+                Message::Close(frame) => {
+                    let (code, reason) = match frame {
+                        Some(f) => (Some(u16::from(f.code)), f.reason.to_string()),
+                        None => (None, String::new()),
                     };
                     return Ok(WsFrame::Close { code, reason });
                 }
-                0x9 => {
-                    let _ = self.send_pong(&payload);
-                    continue;
-                }
-                0xA => continue,
-                0x1 | 0x2 => {
-                    if fin {
-                        return decode_data_frame(opcode, payload);
-                    }
-                    frag_opcode = Some(opcode);
-                    frag_buf = payload;
-                }
-                0x0 => {
-                    let Some(op) = frag_opcode else {
-                        return Err(CdpError::Message(
-                            "unexpected WebSocket continuation frame".into(),
-                        ));
-                    };
-                    frag_buf.extend_from_slice(&payload);
-                    if fin {
-                        let full = std::mem::take(&mut frag_buf);
-                        return decode_data_frame(op, full);
-                    }
-                }
-                other => {
-                    return Err(CdpError::Message(format!(
-                        "unsupported WebSocket opcode {other:#x}"
-                    )));
-                }
             }
         }
     }
 
-    /// Receive a single WebSocket frame including control frames (`Ping`/`Pong`/`Close`).
+    /// Receive the next WebSocket message including control frames (`Ping`/`Pong`/`Close`).
     pub fn recv_raw_frame(&mut self, timeout: Duration) -> Result<WsFrame> {
         let deadline = Instant::now() + timeout;
-        let (_fin, opcode, payload) = self.read_single_frame(deadline)?;
-        match opcode {
-            0x1 => decode_data_frame(0x1, payload),
-            0x2 => Ok(WsFrame::Binary(payload)),
-            0x8 => {
-                let (code, reason) = if payload.len() >= 2 {
-                    let code = u16::from_be_bytes([payload[0], payload[1]]);
-                    let reason = String::from_utf8_lossy(&payload[2..]).into_owned();
-                    (Some(code), reason)
-                } else {
-                    (None, String::new())
-                };
-                Ok(WsFrame::Close { code, reason })
+        loop {
+            match self.read_message_deadline(deadline)? {
+                Message::Text(t) => return Ok(WsFrame::Text(t.to_string())),
+                Message::Binary(b) => return Ok(WsFrame::Binary(b.to_vec())),
+                Message::Ping(p) => return Ok(WsFrame::Ping(p.to_vec())),
+                Message::Pong(p) => return Ok(WsFrame::Pong(p.to_vec())),
+                Message::Close(frame) => {
+                    let (code, reason) = match frame {
+                        Some(f) => (Some(u16::from(f.code)), f.reason.to_string()),
+                        None => (None, String::new()),
+                    };
+                    return Ok(WsFrame::Close { code, reason });
+                }
+                Message::Frame(_) => {}
             }
-            0x9 => Ok(WsFrame::Ping(payload)),
-            0xA => Ok(WsFrame::Pong(payload)),
-            other => Err(CdpError::Message(format!(
-                "unsupported WebSocket opcode {other:#x}"
-            ))),
         }
-    }
-}
-
-fn decode_data_frame(opcode: u8, payload: Vec<u8>) -> Result<WsFrame> {
-    if opcode == 0x1 {
-        let text = String::from_utf8(payload)
-            .map_err(|e| CdpError::Message(format!("invalid UTF-8 in WebSocket text frame: {e}")))?;
-        Ok(WsFrame::Text(text))
-    } else {
-        Ok(WsFrame::Binary(payload))
     }
 }
 
@@ -1390,6 +1448,7 @@ pub fn sign_rs256_test_jwt(kid: &str, claims_json: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;

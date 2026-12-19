@@ -1,965 +1,131 @@
-//! Bounded gRPC-over-HTTP/2 cleartext (h2c) server and client over Unix domain sockets (`0600`).
-//!
-//! Implements RFC 7540 HTTP/2 framing (`SETTINGS`, `PING`, `WINDOW_UPDATE`, `HEADERS`,
-//! `CONTINUATION`, `DATA`, `RST_STREAM`, `GOAWAY`) and RFC 7541 HPACK (full 61-entry static
-//! table, per-connection dynamic table, and complete Appendix B Huffman decoder) with a strict
-//! `4 MiB` per-message cap and zero extra external crates.
+//! Bounded gRPC-over-HTTP/2 cleartext (h2c) server and client (`tonic` + `tonic-prost`)
+//! over `0600` Unix domain sockets.
 
 use crate::proto::*;
 use crate::spec::*;
+use bytes::{Buf, BufMut};
+use futures_util::Stream;
+use http::uri::PathAndQuery;
+use hyper_util::rt::TokioIo;
 use os_nbd::server::validate_safe_unix_socket_path;
 pub use os_nbd::server::{OwnedUnixListener, SocketOwner, bind_unix_socket_0600};
-use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::future::Future;
 use std::io;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::net::UnixStream;
 use tokio::sync::watch;
-
-const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-
-const FRAME_DATA: u8 = 0x0;
-const FRAME_HEADERS: u8 = 0x1;
-const FRAME_RST_STREAM: u8 = 0x3;
-const FRAME_SETTINGS: u8 = 0x4;
-const FRAME_PING: u8 = 0x6;
-const FRAME_GOAWAY: u8 = 0x7;
-const FRAME_WINDOW_UPDATE: u8 = 0x8;
-const FRAME_CONTINUATION: u8 = 0x9;
-
-const FLAG_END_STREAM: u8 = 0x1;
-const FLAG_ACK: u8 = 0x1;
-const FLAG_END_HEADERS: u8 = 0x4;
-const FLAG_PADDED: u8 = 0x8;
-const FLAG_PRIORITY: u8 = 0x20;
-
-const DEFAULT_H2_MAX_FRAME_SIZE: usize = 16_384;
-const DEFAULT_H2_INITIAL_WINDOW_SIZE: i64 = 65_535;
-const MAX_H2_WINDOW_SIZE: i64 = 0x7fff_ffff;
-const MAX_H2_FRAME_PAYLOAD: usize = 64 * 1024;
-const MAX_HEADER_BLOCK_BYTES: usize = 64 * 1024;
-const INITIAL_WINDOW_SIZE: u32 = 4 * 1024 * 1024 + 65_536;
-
-/// RFC 9113 peer `SETTINGS` and connection/stream send flow-control state (`CLOUD2-P2-15`).
-struct H2FlowControl {
-    peer_max_frame_size: usize,
-    peer_initial_window_size: i64,
-    conn_send_window: i64,
-}
-
-impl Default for H2FlowControl {
-    fn default() -> Self {
-        Self {
-            peer_max_frame_size: DEFAULT_H2_MAX_FRAME_SIZE,
-            peer_initial_window_size: DEFAULT_H2_INITIAL_WINDOW_SIZE,
-            conn_send_window: DEFAULT_H2_INITIAL_WINDOW_SIZE,
-        }
-    }
-}
-
-impl H2FlowControl {
-    fn apply_settings(
-        &mut self,
-        payload: &[u8],
-        stream_windows: &mut HashMap<u32, i64>,
-    ) -> io::Result<()> {
-        if !payload.len().is_multiple_of(6) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "SETTINGS frame length is not a multiple of 6",
-            ));
-        }
-        for chunk in payload.as_chunks::<6>().0 {
-            let id = u16::from_be_bytes([chunk[0], chunk[1]]);
-            let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
-            match id {
-                0x04 => {
-                    // SETTINGS_INITIAL_WINDOW_SIZE
-                    if val > MAX_H2_WINDOW_SIZE as u32 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "SETTINGS_INITIAL_WINDOW_SIZE exceeds 2^31-1",
-                        ));
-                    }
-                    let new_init = i64::from(val);
-                    let delta = new_init - self.peer_initial_window_size;
-                    self.peer_initial_window_size = new_init;
-                    for w in stream_windows.values_mut() {
-                        *w = w.checked_add(delta).ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::InvalidData, "stream window overflow")
-                        })?;
-                        if *w > MAX_H2_WINDOW_SIZE {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "stream window exceeds 2^31-1",
-                            ));
-                        }
-                    }
-                }
-                0x05 => {
-                    // SETTINGS_MAX_FRAME_SIZE
-                    if !(DEFAULT_H2_MAX_FRAME_SIZE as u32..=16_777_215).contains(&val) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "SETTINGS_MAX_FRAME_SIZE out of RFC 9113 bounds",
-                        ));
-                    }
-                    self.peer_max_frame_size = (val as usize).min(MAX_H2_FRAME_PAYLOAD);
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    fn apply_window_update(
-        &mut self,
-        stream_id: u32,
-        payload: &[u8],
-        stream_windows: &mut HashMap<u32, i64>,
-    ) -> io::Result<()> {
-        if payload.len() != 4 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "WINDOW_UPDATE payload length must be 4",
-            ));
-        }
-        let inc = i64::from(
-            u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) & 0x7fff_ffff,
-        );
-        if inc == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "WINDOW_UPDATE increment must be non-zero",
-            ));
-        }
-        if stream_id == 0 {
-            self.conn_send_window += inc;
-            if self.conn_send_window > MAX_H2_WINDOW_SIZE {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "connection send window overflow",
-                ));
-            }
-        } else if let Some(w) = stream_windows.get_mut(&stream_id) {
-            *w += inc;
-            if *w > MAX_H2_WINDOW_SIZE {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "stream send window overflow",
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// RFC 7541 HPACK Static Table (1-indexed, 61 entries)
-// ---------------------------------------------------------------------------
-
-const HPACK_STATIC: &[(&str, &str)] = &[
-    (":authority", ""),
-    (":method", "GET"),
-    (":method", "POST"),
-    (":path", "/"),
-    (":path", "/index.html"),
-    (":scheme", "http"),
-    (":scheme", "https"),
-    (":status", "200"),
-    (":status", "204"),
-    (":status", "206"),
-    (":status", "304"),
-    (":status", "400"),
-    (":status", "404"),
-    (":status", "500"),
-    ("accept-charset", ""),
-    ("accept-encoding", "gzip, deflate"),
-    ("accept-language", ""),
-    ("accept-ranges", ""),
-    ("accept", ""),
-    ("access-control-allow-origin", ""),
-    ("age", ""),
-    ("allow", ""),
-    ("authorization", ""),
-    ("cache-control", ""),
-    ("content-disposition", ""),
-    ("content-encoding", ""),
-    ("content-language", ""),
-    ("content-length", ""),
-    ("content-location", ""),
-    ("content-range", ""),
-    ("content-type", ""),
-    ("cookie", ""),
-    ("date", ""),
-    ("etag", ""),
-    ("expect", ""),
-    ("expires", ""),
-    ("from", ""),
-    ("host", ""),
-    ("if-match", ""),
-    ("if-modified-since", ""),
-    ("if-none-match", ""),
-    ("if-range", ""),
-    ("if-unmodified-since", ""),
-    ("last-modified", ""),
-    ("link", ""),
-    ("location", ""),
-    ("max-forwards", ""),
-    ("proxy-authenticate", ""),
-    ("proxy-authorization", ""),
-    ("range", ""),
-    ("referer", ""),
-    ("refresh", ""),
-    ("retry-after", ""),
-    ("server", ""),
-    ("set-cookie", ""),
-    ("strict-transport-security", ""),
-    ("transfer-encoding", ""),
-    ("user-agent", ""),
-    ("vary", ""),
-    ("via", ""),
-    ("www-authenticate", ""),
-];
-
-// RFC 7541 Appendix B Huffman code table (symbols 0..=255 + EOS 256): (code, bit_len).
-const HUFFMAN_TABLE: [(u32, u8); 257] = [
-    (0x1ff8, 13),
-    (0x7fffd8, 23),
-    (0xfffffe2, 28),
-    (0xfffffe3, 28),
-    (0xfffffe4, 28),
-    (0xfffffe5, 28),
-    (0xfffffe6, 28),
-    (0xfffffe7, 28),
-    (0xfffffe8, 28),
-    (0xffffea, 24),
-    (0x3ffffffc, 30),
-    (0xfffffe9, 28),
-    (0xfffffea, 28),
-    (0x3ffffffd, 30),
-    (0xfffffeb, 28),
-    (0xfffffec, 28),
-    (0xfffffed, 28),
-    (0xfffffee, 28),
-    (0xfffffef, 28),
-    (0xffffff0, 28),
-    (0xffffff1, 28),
-    (0xffffff2, 28),
-    (0x3ffffffe, 30),
-    (0xffffff3, 28),
-    (0xffffff4, 28),
-    (0xffffff5, 28),
-    (0xffffff6, 28),
-    (0xffffff7, 28),
-    (0xffffff8, 28),
-    (0xffffff9, 28),
-    (0xffffffa, 28),
-    (0xffffffb, 28),
-    (0x14, 6),
-    (0x3f8, 10),
-    (0x3f9, 10),
-    (0xffa, 12),
-    (0x1ff9, 13),
-    (0x15, 6),
-    (0xf8, 8),
-    (0x7fa, 11),
-    (0x3fa, 10),
-    (0x3fb, 10),
-    (0xf9, 8),
-    (0x7fb, 11),
-    (0xfa, 8),
-    (0x16, 6),
-    (0x17, 6),
-    (0x18, 6),
-    (0x0, 5),
-    (0x1, 5),
-    (0x2, 5),
-    (0x19, 6),
-    (0x1a, 6),
-    (0x1b, 6),
-    (0x1c, 6),
-    (0x1d, 6),
-    (0x1e, 6),
-    (0x1f, 6),
-    (0x5c, 7),
-    (0xfb, 8),
-    (0x7ffc, 15),
-    (0x20, 6),
-    (0xffb, 12),
-    (0x3fc, 10),
-    (0x1ffa, 13),
-    (0x21, 6),
-    (0x5d, 7),
-    (0x5e, 7),
-    (0x5f, 7),
-    (0x60, 7),
-    (0x61, 7),
-    (0x62, 7),
-    (0x63, 7),
-    (0x64, 7),
-    (0x65, 7),
-    (0x66, 7),
-    (0x67, 7),
-    (0x68, 7),
-    (0x69, 7),
-    (0x6a, 7),
-    (0x6b, 7),
-    (0x6c, 7),
-    (0x6d, 7),
-    (0x6e, 7),
-    (0x6f, 7),
-    (0x70, 7),
-    (0x71, 7),
-    (0x72, 7),
-    (0xfc, 8),
-    (0x73, 7),
-    (0xfd, 8),
-    (0x1ffb, 13),
-    (0x7fff0, 19),
-    (0x1ffc, 13),
-    (0x3ffc, 14),
-    (0x22, 6),
-    (0x7ffd, 15),
-    (0x3, 5),
-    (0x23, 6),
-    (0x4, 5),
-    (0x24, 6),
-    (0x5, 5),
-    (0x25, 6),
-    (0x26, 6),
-    (0x27, 6),
-    (0x6, 5),
-    (0x74, 7),
-    (0x75, 7),
-    (0x28, 6),
-    (0x29, 6),
-    (0x2a, 6),
-    (0x7, 5),
-    (0x2b, 6),
-    (0x76, 7),
-    (0x2c, 6),
-    (0x8, 5),
-    (0x9, 5),
-    (0x2d, 6),
-    (0x77, 7),
-    (0x78, 7),
-    (0x79, 7),
-    (0x7a, 7),
-    (0x7b, 7),
-    (0x7ffe, 15),
-    (0x7fc, 11),
-    (0x3ffd, 14),
-    (0x1ffd, 13),
-    (0xffffffc, 28),
-    (0xfffe6, 20),
-    (0x3fffd2, 22),
-    (0xfffe7, 20),
-    (0xfffe8, 20),
-    (0x3fffd3, 22),
-    (0x3fffd4, 22),
-    (0x3fffd5, 22),
-    (0x7fffd9, 23),
-    (0x3fffd6, 22),
-    (0x7fffda, 23),
-    (0x7fffdb, 23),
-    (0x7fffdc, 23),
-    (0x7fffdd, 23),
-    (0x7fffde, 23),
-    (0xffffeb, 24),
-    (0x7fffdf, 23),
-    (0xffffec, 24),
-    (0xffffed, 24),
-    (0x3fffd7, 22),
-    (0x7fffe0, 23),
-    (0xffffee, 24),
-    (0x7fffe1, 23),
-    (0x7fffe2, 23),
-    (0x7fffe3, 23),
-    (0x7fffe4, 23),
-    (0x1fffdc, 21),
-    (0x3fffd8, 22),
-    (0x7fffe5, 23),
-    (0x3fffd9, 22),
-    (0x7fffe6, 23),
-    (0x7fffe7, 23),
-    (0xffffef, 24),
-    (0x3fffda, 22),
-    (0x1fffdd, 21),
-    (0xfffe9, 20),
-    (0x3fffdb, 22),
-    (0x3fffdc, 22),
-    (0x7fffe8, 23),
-    (0x7fffe9, 23),
-    (0x1fffde, 21),
-    (0x7fffea, 23),
-    (0x3fffdd, 22),
-    (0x3fffde, 22),
-    (0xfffff0, 24),
-    (0x1fffdf, 21),
-    (0x3fffdf, 22),
-    (0x7fffeb, 23),
-    (0x7fffec, 23),
-    (0x1fffe0, 21),
-    (0x1fffe1, 21),
-    (0x3fffe0, 22),
-    (0x1fffe2, 21),
-    (0x7fffed, 23),
-    (0x3fffe1, 22),
-    (0x7fffee, 23),
-    (0x7fffef, 23),
-    (0xfffea, 20),
-    (0x3fffe2, 22),
-    (0x3fffe3, 22),
-    (0x3fffe4, 22),
-    (0x7ffff0, 23),
-    (0x3fffe5, 22),
-    (0x3fffe6, 22),
-    (0x7ffff1, 23),
-    (0x3ffffe0, 26),
-    (0x3ffffe1, 26),
-    (0xfffeb, 20),
-    (0x7fff1, 19),
-    (0x3fffe7, 22),
-    (0x7ffff2, 23),
-    (0x3fffe8, 22),
-    (0x1ffffec, 25),
-    (0x3ffffe2, 26),
-    (0x3ffffe3, 26),
-    (0x3ffffe4, 26),
-    (0x7ffffde, 27),
-    (0x7ffffdf, 27),
-    (0x3ffffe5, 26),
-    (0xfffff1, 24),
-    (0x1ffffed, 25),
-    (0x7fff2, 19),
-    (0x1fffe3, 21),
-    (0x3ffffe6, 26),
-    (0x7ffffe0, 27),
-    (0x7ffffe1, 27),
-    (0x3ffffe7, 26),
-    (0x7ffffe2, 27),
-    (0xfffff2, 24),
-    (0x1fffe4, 21),
-    (0x1fffe5, 21),
-    (0x3ffffe8, 26),
-    (0x3ffffe9, 26),
-    (0xffffffd, 28),
-    (0x7ffffe3, 27),
-    (0x7ffffe4, 27),
-    (0x7ffffe5, 27),
-    (0xfffec, 20),
-    (0xfffff3, 24),
-    (0xfffed, 20),
-    (0x1fffe6, 21),
-    (0x3fffe9, 22),
-    (0x1fffe7, 21),
-    (0x1fffe8, 21),
-    (0x7ffff3, 23),
-    (0x3fffea, 22),
-    (0x3fffeb, 22),
-    (0x1ffffee, 25),
-    (0x1ffffef, 25),
-    (0xfffff4, 24),
-    (0xfffff5, 24),
-    (0x3ffffea, 26),
-    (0x7ffff4, 23),
-    (0x3ffffeb, 26),
-    (0x7ffffe6, 27),
-    (0x3ffffec, 26),
-    (0x3ffffed, 26),
-    (0x7ffffe7, 27),
-    (0x7ffffe8, 27),
-    (0x7ffffe9, 27),
-    (0x7ffffea, 27),
-    (0x7ffffeb, 27),
-    (0xffffffe, 28),
-    (0x7ffffec, 27),
-    (0x7ffffed, 27),
-    (0x7ffffee, 27),
-    (0x7ffffef, 27),
-    (0x7fffff0, 27),
-    (0x3ffffee, 26),
-    (0x3fffffff, 30),
-];
-
-struct HuffNode {
-    children: [u16; 2],
-    symbol: i16, // -1 internal, 0..=255 byte, 256 EOS
-}
-
-fn huffman_trie() -> &'static [HuffNode] {
-    static TRIE: std::sync::OnceLock<Vec<HuffNode>> = std::sync::OnceLock::new();
-    TRIE.get_or_init(|| {
-        let mut nodes = vec![HuffNode {
-            children: [0, 0],
-            symbol: -1,
-        }];
-        for (sym, &(code, len)) in HUFFMAN_TABLE.iter().enumerate() {
-            let mut cur = 0usize;
-            for bit_idx in (0..len).rev() {
-                let bit = ((code >> bit_idx) & 1) as usize;
-                let mut next = nodes[cur].children[bit] as usize;
-                if next == 0 {
-                    next = nodes.len();
-                    nodes.push(HuffNode {
-                        children: [0, 0],
-                        symbol: -1,
-                    });
-                    nodes[cur].children[bit] = next as u16;
-                }
-                cur = next;
-            }
-            nodes[cur].symbol = sym as i16;
-        }
-        nodes
-    })
-}
-
-pub fn hpack_huffman_decode(input: &[u8]) -> io::Result<Vec<u8>> {
-    let trie = huffman_trie();
-    let mut out = Vec::with_capacity(input.len() * 2);
-    let mut node = 0usize;
-    let mut bits_in_current = 0u8;
-    let mut current_bits = 0u8;
-    for &byte in input {
-        for shift in (0..8).rev() {
-            let bit = ((byte >> shift) & 1) as usize;
-            let next = trie[node].children[bit] as usize;
-            if next == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid HPACK Huffman sequence",
-                ));
-            }
-            node = next;
-            bits_in_current += 1;
-            current_bits = (current_bits << 1) | (bit as u8);
-            let sym = trie[node].symbol;
-            if sym >= 0 {
-                if sym == 256 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unexpected EOS in HPACK Huffman stream",
-                    ));
-                }
-                out.push(sym as u8);
-                node = 0;
-                bits_in_current = 0;
-                current_bits = 0;
-            }
-        }
-    }
-    // RFC 7541 §5.2: trailing padding must be <= 7 bits and all 1s (MSB of EOS).
-    if bits_in_current > 7
-        || (bits_in_current > 0 && current_bits != ((1u8 << bits_in_current) - 1))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid HPACK Huffman padding",
-        ));
-    }
-    Ok(out)
-}
-
-struct HpackDecoder {
-    dynamic: VecDeque<(String, String)>,
-    dynamic_size: usize,
-    max_dynamic_size: usize,
-}
-
-impl HpackDecoder {
-    fn new(max_dynamic_size: usize) -> Self {
-        Self {
-            dynamic: VecDeque::new(),
-            dynamic_size: 0,
-            max_dynamic_size,
-        }
-    }
-
-    fn set_max_size(&mut self, max_size: usize) {
-        self.max_dynamic_size = max_size;
-        while self.dynamic_size > self.max_dynamic_size {
-            if let Some((k, v)) = self.dynamic.pop_back() {
-                self.dynamic_size = self.dynamic_size.saturating_sub(k.len() + v.len() + 32);
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn insert(&mut self, name: String, value: String) {
-        let entry_size = name.len() + value.len() + 32;
-        if entry_size > self.max_dynamic_size {
-            self.dynamic.clear();
-            self.dynamic_size = 0;
-            return;
-        }
-        while self.dynamic_size + entry_size > self.max_dynamic_size {
-            if let Some((k, v)) = self.dynamic.pop_back() {
-                self.dynamic_size = self.dynamic_size.saturating_sub(k.len() + v.len() + 32);
-            } else {
-                break;
-            }
-        }
-        self.dynamic.push_front((name, value));
-        self.dynamic_size += entry_size;
-    }
-
-    fn lookup(&self, idx: usize) -> io::Result<(String, String)> {
-        if idx == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "HPACK index 0 invalid",
-            ));
-        }
-        if idx <= HPACK_STATIC.len() {
-            let (k, v) = HPACK_STATIC[idx - 1];
-            return Ok((k.to_string(), v.to_string()));
-        }
-        let dyn_idx = idx - HPACK_STATIC.len() - 1;
-        self.dynamic
-            .get(dyn_idx)
-            .cloned()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "HPACK index out of range"))
-    }
-
-    fn decode_int(buf: &[u8], pos: &mut usize, prefix_bits: u8) -> io::Result<usize> {
-        if *pos >= buf.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated HPACK integer",
-            ));
-        }
-        let mask = ((1u16 << prefix_bits) - 1) as u8;
-        let mut val = (buf[*pos] & mask) as usize;
-        *pos += 1;
-        if val < mask as usize {
-            return Ok(val);
-        }
-        let mut shift = 0u32;
-        loop {
-            if *pos >= buf.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated HPACK multi-byte integer",
-                ));
-            }
-            let b = buf[*pos];
-            *pos += 1;
-            let chunk = ((b & 0x7f) as usize)
-                .checked_shl(shift)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "HPACK int overflow"))?;
-            val = val
-                .checked_add(chunk)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "HPACK int overflow"))?;
-            if (b & 0x80) == 0 {
-                return Ok(val);
-            }
-            shift += 7;
-            if shift > 28 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HPACK integer too large",
-                ));
-            }
-        }
-    }
-
-    fn decode_str(buf: &[u8], pos: &mut usize) -> io::Result<String> {
-        if *pos >= buf.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated HPACK string",
-            ));
-        }
-        let huffman = (buf[*pos] & 0x80) != 0;
-        let len = Self::decode_int(buf, pos, 7)?;
-        let end = pos
-            .checked_add(len)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "HPACK string overflow"))?;
-        if end > buf.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated HPACK string bytes",
-            ));
-        }
-        let raw = &buf[*pos..end];
-        *pos = end;
-        let decoded = if huffman {
-            hpack_huffman_decode(raw)?
-        } else {
-            raw.to_vec()
-        };
-        String::from_utf8(decoded)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 HPACK header"))
-    }
-
-    fn decode_block(&mut self, buf: &[u8]) -> io::Result<Vec<(String, String)>> {
-        let mut pos = 0usize;
-        let mut out = Vec::new();
-        while pos < buf.len() {
-            let b = buf[pos];
-            if (b & 0x80) != 0 {
-                // Indexed Header Field
-                let idx = Self::decode_int(buf, &mut pos, 7)?;
-                out.push(self.lookup(idx)?);
-            } else if (b & 0xc0) == 0x40 {
-                // Literal Header Field with Incremental Indexing
-                let idx = Self::decode_int(buf, &mut pos, 6)?;
-                let name = if idx == 0 {
-                    Self::decode_str(buf, &mut pos)?
-                } else {
-                    self.lookup(idx)?.0
-                };
-                let value = Self::decode_str(buf, &mut pos)?;
-                self.insert(name.clone(), value.clone());
-                out.push((name, value));
-            } else if (b & 0xe0) == 0x20 {
-                // Dynamic Table Size Update
-                let new_size = Self::decode_int(buf, &mut pos, 5)?;
-                if new_size > 65_536 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "HPACK dynamic table size exceeds limit",
-                    ));
-                }
-                self.set_max_size(new_size);
-            } else {
-                // Literal Header Field without Indexing (0000xxxx) or Never Indexed (0001xxxx)
-                let idx = Self::decode_int(buf, &mut pos, 4)?;
-                let name = if idx == 0 {
-                    Self::decode_str(buf, &mut pos)?
-                } else {
-                    self.lookup(idx)?.0
-                };
-                let value = Self::decode_str(buf, &mut pos)?;
-                out.push((name, value));
-            }
-        }
-        Ok(out)
-    }
-}
-
-fn hpack_encode_int(out: &mut Vec<u8>, prefix_bits: u8, prefix_mask: u8, mut val: usize) {
-    let max_prefix = ((1u16 << prefix_bits) - 1) as usize;
-    if val < max_prefix {
-        out.push(prefix_mask | (val as u8));
-        return;
-    }
-    out.push(prefix_mask | (max_prefix as u8));
-    val -= max_prefix;
-    while val >= 128 {
-        out.push(((val & 0x7f) as u8) | 0x80);
-        val >>= 7;
-    }
-    out.push(val as u8);
-}
-
-fn hpack_encode_str(out: &mut Vec<u8>, s: &str) {
-    hpack_encode_int(out, 7, 0x00, s.len());
-    out.extend_from_slice(s.as_bytes());
-}
-
-fn hpack_encode_headers(headers: &[(&str, &str)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for &(k, v) in headers {
-        if let Some(pos) = HPACK_STATIC.iter().position(|&(sk, sv)| sk == k && sv == v) {
-            hpack_encode_int(&mut out, 7, 0x80, pos + 1);
-        } else if let Some(pos) = HPACK_STATIC.iter().position(|&(sk, _)| sk == k) {
-            hpack_encode_int(&mut out, 4, 0x00, pos + 1);
-            hpack_encode_str(&mut out, v);
-        } else {
-            out.push(0x00);
-            hpack_encode_str(&mut out, k);
-            hpack_encode_str(&mut out, v);
-        }
-    }
-    out
-}
-
-fn percent_encode_grpc_message(msg: &str) -> String {
-    let mut out = String::with_capacity(msg.len());
-    for b in msg.bytes() {
-        if (0x20..=0x7e).contains(&b) && b != b'%' {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn percent_decode_grpc_message(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-// ---------------------------------------------------------------------------
-// HTTP/2 Frame I/O
-// ---------------------------------------------------------------------------
-
-struct H2Frame {
-    frame_type: u8,
-    flags: u8,
-    stream_id: u32,
-    payload: Vec<u8>,
-}
-
-async fn read_h2_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<H2Frame>> {
-    let mut hdr = [0u8; 9];
-    match r.read_exact(&mut hdr).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
-    if len > MAX_H2_FRAME_PAYLOAD {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("HTTP/2 frame payload {len} exceeds {MAX_H2_FRAME_PAYLOAD}"),
-        ));
-    }
-    let frame_type = hdr[3];
-    let flags = hdr[4];
-    let stream_id = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) & 0x7fff_ffff;
-    let mut payload = vec![0u8; len];
-    if !payload.is_empty() {
-        r.read_exact(&mut payload).await?;
-    }
-    Ok(Some(H2Frame {
-        frame_type,
-        flags,
-        stream_id,
-        payload,
-    }))
-}
-
-async fn write_h2_frame<W: AsyncWrite + Unpin>(
-    w: &mut W,
-    frame_type: u8,
-    flags: u8,
-    stream_id: u32,
-    payload: &[u8],
-) -> io::Result<()> {
-    let len = payload.len();
-    let mut hdr = [0u8; 9];
-    hdr[0] = ((len >> 16) & 0xff) as u8;
-    hdr[1] = ((len >> 8) & 0xff) as u8;
-    hdr[2] = (len & 0xff) as u8;
-    hdr[3] = frame_type;
-    hdr[4] = flags;
-    hdr[5..9].copy_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
-    w.write_all(&hdr).await?;
-    if !payload.is_empty() {
-        w.write_all(payload).await?;
-    }
-    Ok(())
-}
+use tonic::body::Body as TonicBody;
+use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
+use tonic::server::{NamedService, UnaryService};
+use tonic::transport::{Channel, Endpoint, Server, Uri};
+use tonic::{Code, Request, Response, Status};
+use tonic_prost::{ProstCodec, ProstDecoder, ProstEncoder};
+use tower::Service;
 
 const MAX_CONCURRENT_STREAMS: usize = 64;
 const MAX_GRPC_ERROR_MSG_BYTES: usize = 4096;
-const H2_ERR_REFUSED_STREAM: u32 = 7;
+const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
-async fn write_initial_settings<W: AsyncWrite + Unpin>(w: &mut W) -> io::Result<()> {
-    let mut payload = Vec::with_capacity(18);
-    // SETTINGS_MAX_CONCURRENT_STREAMS (0x03) = 64
-    payload.extend_from_slice(&0x0003u16.to_be_bytes());
-    payload.extend_from_slice(&(MAX_CONCURRENT_STREAMS as u32).to_be_bytes());
-    // SETTINGS_INITIAL_WINDOW_SIZE (0x04)
-    payload.extend_from_slice(&0x0004u16.to_be_bytes());
-    payload.extend_from_slice(&INITIAL_WINDOW_SIZE.to_be_bytes());
-    // SETTINGS_MAX_FRAME_SIZE (0x05) = 65536
-    payload.extend_from_slice(&0x0005u16.to_be_bytes());
-    payload.extend_from_slice(&(MAX_H2_FRAME_PAYLOAD as u32).to_be_bytes());
-    write_h2_frame(w, FRAME_SETTINGS, 0, 0, &payload).await?;
-    // Connection-level window update so large client messages never stall.
-    let delta = INITIAL_WINDOW_SIZE.saturating_sub(65_535);
-    write_h2_frame(w, FRAME_WINDOW_UPDATE, 0, 0, &delta.to_be_bytes()).await?;
-    w.flush().await
+fn truncate_grpc_error_message(msg: &str) -> &str {
+    // Percent-encoding expands each byte at most 3x; cap raw UTF-8 bytes so encoded output <= 4096.
+    let max_raw = MAX_GRPC_ERROR_MSG_BYTES / 3;
+    if msg.len() <= max_raw {
+        return msg;
+    }
+    let mut end = max_raw;
+    while end > 0 && !msg.is_char_boundary(end) {
+        end -= 1;
+    }
+    &msg[..end]
 }
 
-fn strip_header_block(frame_type: u8, flags: u8, payload: &[u8]) -> io::Result<&[u8]> {
-    let mut start = 0usize;
-    let mut end = payload.len();
-    if frame_type == FRAME_HEADERS {
-        if (flags & FLAG_PADDED) != 0 {
-            if payload.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "empty padded HEADERS",
-                ));
+fn csi_error_to_status(err: CsiError) -> Status {
+    let code = Code::from_i32(err.code.as_u32() as i32);
+    Status::new(code, truncate_grpc_error_message(&err.message))
+}
+
+fn status_to_csi_error(status: Status) -> CsiError {
+    if status.code() == Code::OutOfRange && status.message().contains("length too large") {
+        return CsiError::resource_exhausted(status.message());
+    }
+    let code = CsiStatusCode::from_u32(status.code() as u32);
+    CsiError::new(code, status.message())
+}
+
+/// Wrapper around `tonic_prost::ProstCodec` that preserves CSI error-code parity:
+/// - Malformed protobuf payloads return `INVALID_ARGUMENT` (instead of `tonic-prost`'s `INTERNAL`).
+/// - Encoded payloads exceeding `MAX_GRPC_MESSAGE_BYTES` return `RESOURCE_EXHAUSTED`.
+struct CsiProstCodec<T, U>(ProstCodec<T, U>);
+
+impl<T, U> Default for CsiProstCodec<T, U> {
+    fn default() -> Self {
+        Self(ProstCodec::default())
+    }
+}
+
+impl<T, U> Clone for CsiProstCodec<T, U> {
+    fn clone(&self) -> Self {
+        Self(ProstCodec::default())
+    }
+}
+
+struct CsiProstEncoder<T>(ProstEncoder<T>);
+struct CsiProstDecoder<U>(ProstDecoder<U>);
+
+impl<T: prost::Message> Encoder for CsiProstEncoder<T> {
+    type Item = T;
+    type Error = Status;
+
+    fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+        if item.encoded_len() > MAX_GRPC_MESSAGE_BYTES {
+            return Err(Status::resource_exhausted("gRPC message exceeds 4 MiB"));
+        }
+        self.0.encode(item, dst)
+    }
+}
+
+impl<U: prost::Message + Default> Decoder for CsiProstDecoder<U> {
+    type Item = U;
+    type Error = Status;
+
+    fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+        self.0.decode(src).map_err(|status| {
+            if status.code() == Code::Internal {
+                Status::invalid_argument(status.message())
+            } else {
+                status
             }
-            let pad_len = payload[0] as usize;
-            start += 1;
-            end = end.checked_sub(pad_len).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid HEADERS pad length")
-            })?;
-        }
-        if (flags & FLAG_PRIORITY) != 0 {
-            start += 5;
-        }
+        })
     }
-    if start > end {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "malformed HEADERS frame",
-        ));
-    }
-    Ok(&payload[start..end])
 }
 
-fn strip_data_payload(flags: u8, payload: &[u8]) -> io::Result<&[u8]> {
-    if (flags & FLAG_PADDED) != 0 {
-        if payload.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "empty padded DATA",
-            ));
-        }
-        let pad_len = payload[0] as usize;
-        let end = payload
-            .len()
-            .checked_sub(pad_len)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid DATA pad length"))?;
-        if 1 > end {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid DATA padding",
-            ));
-        }
-        Ok(&payload[1..end])
-    } else {
-        Ok(payload)
+impl<T, U> Codec for CsiProstCodec<T, U>
+where
+    T: prost::Message + Send + 'static,
+    U: prost::Message + Default + Send + 'static,
+{
+    type Encode = T;
+    type Decode = U;
+    type Encoder = CsiProstEncoder<T>;
+    type Decoder = CsiProstDecoder<U>;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        CsiProstEncoder(self.0.encoder())
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        CsiProstDecoder(self.0.decoder())
     }
 }
 
 // ---------------------------------------------------------------------------
-// CSI Service Router + Server Handle
+// CSI Service Router + Tonic Services + Server Handle
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
@@ -1172,6 +338,332 @@ impl CsiServiceRouter {
     }
 }
 
+type TonicBoxFuture =
+    Pin<Box<dyn Future<Output = Result<http::Response<TonicBody>, Infallible>> + Send>>;
+
+async fn handle_unary<PbReq, PbResp, F, Fut>(
+    req: http::Request<TonicBody>,
+    handler: F,
+) -> Result<http::Response<TonicBody>, Infallible>
+where
+    PbReq: prost::Message + Default + 'static,
+    PbResp: prost::Message + 'static,
+    F: FnOnce(PbReq) -> Fut + Send + 'static,
+    Fut: Future<Output = CsiResult<PbResp>> + Send + 'static,
+{
+    struct OnceUnary<F, PbReq, PbResp>(Option<F>, PhantomData<fn(PbReq) -> PbResp>);
+
+    impl<PbReq, PbResp, F, Fut> UnaryService<PbReq> for OnceUnary<F, PbReq, PbResp>
+    where
+        PbReq: Send + 'static,
+        PbResp: Send + 'static,
+        F: FnOnce(PbReq) -> Fut + Send + 'static,
+        Fut: Future<Output = CsiResult<PbResp>> + Send + 'static,
+    {
+        type Response = PbResp;
+        type Future = Pin<Box<dyn Future<Output = Result<Response<PbResp>, Status>> + Send>>;
+
+        fn call(&mut self, request: Request<PbReq>) -> Self::Future {
+            let f = self.0.take().expect("tonic unary handler called once");
+            Box::pin(async move {
+                f(request.into_inner())
+                    .await
+                    .map(Response::new)
+                    .map_err(csi_error_to_status)
+            })
+        }
+    }
+
+    let codec = CsiProstCodec::<PbResp, PbReq>::default();
+    let mut grpc = tonic::server::Grpc::new(codec)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let resp = grpc.unary(OnceUnary(Some(handler), PhantomData), req).await;
+    if let Some(status) = Status::from_header_map(resp.headers())
+        && status.code() == Code::OutOfRange
+        && status.message().contains("length too large")
+    {
+        return Ok(Status::resource_exhausted("gRPC message exceeds 4 MiB").into_http());
+    }
+    Ok(resp)
+}
+
+fn unimplemented_response(path: &str) -> TonicBoxFuture {
+    let msg = format!("unknown CSI method {path}");
+    Box::pin(async move { Ok(Status::unimplemented(msg).into_http()) })
+}
+
+#[derive(Clone)]
+struct IdentityGrpcServer(CsiServiceRouter);
+
+impl NamedService for IdentityGrpcServer {
+    const NAME: &'static str = "csi.v1.Identity";
+}
+
+impl Service<http::Request<TonicBody>> for IdentityGrpcServer {
+    type Response = http::Response<TonicBody>;
+    type Error = Infallible;
+    type Future = TonicBoxFuture;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: http::Request<TonicBody>) -> Self::Future {
+        let identity = Arc::clone(&self.0.identity);
+        match req.uri().path() {
+            "/csi.v1.Identity/GetPluginInfo" => Box::pin(handle_unary(req, move |_: PbEmpty| async move {
+                identity
+                    .get_plugin_info(GetPluginInfoRequest {})
+                    .await
+                    .map(|r| PbGetPluginInfoResponse::from(&r))
+            })),
+            "/csi.v1.Identity/GetPluginCapabilities" => {
+                Box::pin(handle_unary(req, move |_: PbEmpty| async move {
+                    identity
+                        .get_plugin_capabilities(GetPluginCapabilitiesRequest {})
+                        .await
+                        .map(|r| PbGetPluginCapabilitiesResponse::from(&r))
+                }))
+            }
+            "/csi.v1.Identity/Probe" => Box::pin(handle_unary(req, move |_: PbEmpty| async move {
+                identity
+                    .probe(ProbeRequest {})
+                    .await
+                    .map(|r| PbProbeResponse::from(&r))
+            })),
+            other => unimplemented_response(other),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ControllerGrpcServer(CsiServiceRouter);
+
+impl NamedService for ControllerGrpcServer {
+    const NAME: &'static str = "csi.v1.Controller";
+}
+
+impl Service<http::Request<TonicBody>> for ControllerGrpcServer {
+    type Response = http::Response<TonicBody>;
+    type Error = Infallible;
+    type Future = TonicBoxFuture;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: http::Request<TonicBody>) -> Self::Future {
+        let Some(ctrl) = self.0.controller.clone() else {
+            return Box::pin(async {
+                Ok(Status::unimplemented("Controller service not enabled").into_http())
+            });
+        };
+        match req.uri().path() {
+            "/csi.v1.Controller/CreateVolume" => Box::pin(handle_unary(
+                req,
+                move |r: PbCreateVolumeRequest| async move {
+                    ctrl.create_volume(r.into())
+                        .await
+                        .map(|resp| PbCreateVolumeResponse::from(&resp))
+                },
+            )),
+            "/csi.v1.Controller/DeleteVolume" => Box::pin(handle_unary(
+                req,
+                move |r: PbDeleteVolumeRequest| async move {
+                    ctrl.delete_volume(r.into()).await.map(|_| PbEmpty {})
+                },
+            )),
+            "/csi.v1.Controller/ControllerPublishVolume" => Box::pin(handle_unary(
+                req,
+                move |r: PbControllerPublishVolumeRequest| async move {
+                    ctrl.controller_publish_volume(r.into())
+                        .await
+                        .map(|resp| PbControllerPublishVolumeResponse::from(&resp))
+                },
+            )),
+            "/csi.v1.Controller/ControllerUnpublishVolume" => Box::pin(handle_unary(
+                req,
+                move |r: PbControllerUnpublishVolumeRequest| async move {
+                    ctrl.controller_unpublish_volume(r.into())
+                        .await
+                        .map(|_| PbEmpty {})
+                },
+            )),
+            "/csi.v1.Controller/ValidateVolumeCapabilities" => Box::pin(handle_unary(
+                req,
+                move |r: PbValidateVolumeCapabilitiesRequest| async move {
+                    ctrl.validate_volume_capabilities(r.into())
+                        .await
+                        .map(|resp| PbValidateVolumeCapabilitiesResponse::from(&resp))
+                },
+            )),
+            "/csi.v1.Controller/ListVolumes" => Box::pin(handle_unary(
+                req,
+                move |r: PbListVolumesRequest| async move {
+                    ctrl.list_volumes(r.into())
+                        .await
+                        .map(|resp| PbListVolumesResponse::from(&resp))
+                },
+            )),
+            "/csi.v1.Controller/ControllerGetCapabilities" => {
+                Box::pin(handle_unary(req, move |_: PbEmpty| async move {
+                    ctrl.controller_get_capabilities(ControllerGetCapabilitiesRequest {})
+                        .await
+                        .map(|resp| PbControllerGetCapabilitiesResponse::from(&resp))
+                }))
+            }
+            "/csi.v1.Controller/CreateSnapshot" => Box::pin(handle_unary(
+                req,
+                move |r: PbCreateSnapshotRequest| async move {
+                    ctrl.create_snapshot(r.into())
+                        .await
+                        .map(|resp| PbCreateSnapshotResponse::from(&resp))
+                },
+            )),
+            "/csi.v1.Controller/DeleteSnapshot" => Box::pin(handle_unary(
+                req,
+                move |r: PbDeleteSnapshotRequest| async move {
+                    ctrl.delete_snapshot(r.into()).await.map(|_| PbEmpty {})
+                },
+            )),
+            "/csi.v1.Controller/ListSnapshots" => Box::pin(handle_unary(
+                req,
+                move |r: PbListSnapshotsRequest| async move {
+                    ctrl.list_snapshots(r.into())
+                        .await
+                        .map(|resp| PbListSnapshotsResponse::from(&resp))
+                },
+            )),
+            other => unimplemented_response(other),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct NodeGrpcServer(CsiServiceRouter);
+
+impl NamedService for NodeGrpcServer {
+    const NAME: &'static str = "csi.v1.Node";
+}
+
+impl Service<http::Request<TonicBody>> for NodeGrpcServer {
+    type Response = http::Response<TonicBody>;
+    type Error = Infallible;
+    type Future = TonicBoxFuture;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: http::Request<TonicBody>) -> Self::Future {
+        let Some(node) = self.0.node.clone() else {
+            return Box::pin(async {
+                Ok(Status::unimplemented("Node service not enabled").into_http())
+            });
+        };
+        match req.uri().path() {
+            "/csi.v1.Node/NodeStageVolume" => Box::pin(handle_unary(
+                req,
+                move |r: PbNodeStageVolumeRequest| async move {
+                    node.node_stage_volume(r.into()).await.map(|_| PbEmpty {})
+                },
+            )),
+            "/csi.v1.Node/NodeUnstageVolume" => Box::pin(handle_unary(
+                req,
+                move |r: PbNodeUnstageVolumeRequest| async move {
+                    node.node_unstage_volume(r.into()).await.map(|_| PbEmpty {})
+                },
+            )),
+            "/csi.v1.Node/NodePublishVolume" => Box::pin(handle_unary(
+                req,
+                move |r: PbNodePublishVolumeRequest| async move {
+                    node.node_publish_volume(r.into()).await.map(|_| PbEmpty {})
+                },
+            )),
+            "/csi.v1.Node/NodeUnpublishVolume" => Box::pin(handle_unary(
+                req,
+                move |r: PbNodeUnpublishVolumeRequest| async move {
+                    node.node_unpublish_volume(r.into())
+                        .await
+                        .map(|_| PbEmpty {})
+                },
+            )),
+            "/csi.v1.Node/NodeGetVolumeStats" => Box::pin(handle_unary(
+                req,
+                move |r: PbNodeGetVolumeStatsRequest| async move {
+                    node.node_get_volume_stats(r.into())
+                        .await
+                        .map(|resp| PbNodeGetVolumeStatsResponse::from(&resp))
+                },
+            )),
+            "/csi.v1.Node/NodeGetCapabilities" => {
+                Box::pin(handle_unary(req, move |_: PbEmpty| async move {
+                    node.node_get_capabilities(NodeGetCapabilitiesRequest {})
+                        .await
+                        .map(|resp| PbNodeGetCapabilitiesResponse::from(&resp))
+                }))
+            }
+            "/csi.v1.Node/NodeGetInfo" => {
+                Box::pin(handle_unary(req, move |_: PbEmpty| async move {
+                    node.node_get_info(NodeGetInfoRequest {})
+                        .await
+                        .map(|resp| PbNodeGetInfoResponse::from(&resp))
+                }))
+            }
+            other => unimplemented_response(other),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct NativeNodeGrpcServer(CsiServiceRouter);
+
+impl NamedService for NativeNodeGrpcServer {
+    const NAME: &'static str = "os.csi.NativeNode";
+}
+
+impl Service<http::Request<TonicBody>> for NativeNodeGrpcServer {
+    type Response = http::Response<TonicBody>;
+    type Error = Infallible;
+    type Future = TonicBoxFuture;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: http::Request<TonicBody>) -> Self::Future {
+        let Some(node) = self.0.node.clone() else {
+            return Box::pin(async {
+                Ok(Status::unimplemented("Node service not enabled").into_http())
+            });
+        };
+        match req.uri().path() {
+            "/os.csi.NativeNode/PublishForShim" => Box::pin(handle_unary(
+                req,
+                move |r: PbNodePublishVolumeRequest| async move {
+                    node.publish_for_shim(r.into()).await.map(|_| PbEmpty {})
+                },
+            )),
+            other => unimplemented_response(other),
+        }
+    }
+}
+
+struct OwnedUnixListenerStream(OwnedUnixListener);
+
+impl Stream for OwnedUnixListenerStream {
+    type Item = io::Result<UnixStream>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.0.poll_accept(cx) {
+            Poll::Ready(Ok((stream, _))) => Poll::Ready(Some(Ok(stream))),
+            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 pub struct CsiGrpcServerHandle {
     socket_path: PathBuf,
     shutdown_tx: watch::Sender<bool>,
@@ -1182,9 +674,24 @@ impl CsiGrpcServerHandle {
     pub fn bind_and_spawn(socket_path: PathBuf, router: CsiServiceRouter) -> io::Result<Self> {
         validate_safe_unix_socket_path(&socket_path)?;
         let listener = bind_unix_socket_0600(&socket_path)?;
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let task = tokio::spawn(async move {
-            run_grpc_accept_loop(listener, router, shutdown_rx).await;
+            let shutdown = async move {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let _ = Server::builder()
+                .concurrency_limit_per_connection(MAX_CONCURRENT_STREAMS)
+                .max_concurrent_streams(MAX_CONCURRENT_STREAMS as u32)
+                .add_service(IdentityGrpcServer(router.clone()))
+                .add_service(ControllerGrpcServer(router.clone()))
+                .add_service(NodeGrpcServer(router.clone()))
+                .add_service(NativeNodeGrpcServer(router))
+                .serve_with_incoming_shutdown(OwnedUnixListenerStream(listener), shutdown)
+                .await;
         });
         Ok(Self {
             socket_path,
@@ -1199,7 +706,12 @@ impl CsiGrpcServerHandle {
 
     pub async fn shutdown(&mut self) {
         let _ = self.shutdown_tx.send(true);
-        if let Some(t) = self.task.take() {
+        if let Some(mut t) = self.task.take()
+            && tokio::time::timeout(SERVER_SHUTDOWN_GRACE, &mut t)
+                .await
+                .is_err()
+        {
+            t.abort();
             let _ = t.await;
         }
     }
@@ -1214,685 +726,162 @@ impl Drop for CsiGrpcServerHandle {
     }
 }
 
-async fn run_grpc_accept_loop(
-    listener: OwnedUnixListener,
-    router: CsiServiceRouter,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    loop {
-        tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-            }
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((stream, _)) => {
-                        let r = router.clone();
-                        let s = shutdown_rx.clone();
-                        tokio::spawn(async move {
-                            let _ = handle_h2c_connection(stream, r, s).await;
-                        });
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-    }
-}
-
-struct StreamAccum {
-    path: String,
-    header_block: Vec<u8>,
-    headers_complete: bool,
-    end_stream: bool,
-    data: Vec<u8>,
-}
-
-async fn write_header_block_chunked<W: AsyncWrite + Unpin>(
-    stream: &mut W,
-    stream_id: u32,
-    end_stream: bool,
-    block: &[u8],
-    max_frame_size: usize,
-) -> io::Result<()> {
-    let limit = max_frame_size.max(DEFAULT_H2_MAX_FRAME_SIZE);
-    let end_flag = if end_stream { FLAG_END_STREAM } else { 0 };
-    if block.len() <= limit {
-        return write_h2_frame(
-            stream,
-            FRAME_HEADERS,
-            FLAG_END_HEADERS | end_flag,
-            stream_id,
-            block,
-        )
-        .await;
-    }
-    let chunks: Vec<&[u8]> = block.chunks(limit).collect();
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let is_last = idx + 1 == chunks.len();
-        if idx == 0 {
-            let flags = end_flag | if is_last { FLAG_END_HEADERS } else { 0 };
-            write_h2_frame(stream, FRAME_HEADERS, flags, stream_id, chunk).await?;
-        } else {
-            let flags = if is_last { FLAG_END_HEADERS } else { 0 };
-            write_h2_frame(stream, FRAME_CONTINUATION, flags, stream_id, chunk).await?;
-        }
-    }
-    Ok(())
-}
-
-/// Write a DATA payload respecting RFC 9113 peer `SETTINGS_MAX_FRAME_SIZE` and both connection
-/// and stream flow-control windows, reading incoming control frames whenever a window hits zero.
-/// Returns `Ok(true)` if the full payload was sent, or `Ok(false)` if the stream was reset/closed.
-async fn write_data_flow_controlled<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    stream_id: u32,
-    payload: &[u8],
-    end_stream_on_last: bool,
-    flow: &mut H2FlowControl,
-    stream_windows: &mut HashMap<u32, i64>,
-    pending_frames: &mut VecDeque<H2Frame>,
-) -> io::Result<bool> {
-    if payload.is_empty() {
-        if end_stream_on_last {
-            write_h2_frame(stream, FRAME_DATA, FLAG_END_STREAM, stream_id, &[]).await?;
-        }
-        return Ok(true);
-    }
-    let mut offset = 0usize;
-    while offset < payload.len() {
-        loop {
-            let Some(&sw) = stream_windows.get(&stream_id) else {
-                return Ok(false);
-            };
-            let avail = flow.conn_send_window.min(sw);
-            if avail > 0 {
-                break;
-            }
-            stream.flush().await?;
-            let Some(frame) = read_h2_frame(stream).await? else {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "peer closed connection while awaiting WINDOW_UPDATE",
-                ));
-            };
-            match frame.frame_type {
-                FRAME_SETTINGS => {
-                    if (frame.flags & FLAG_ACK) == 0 {
-                        flow.apply_settings(&frame.payload, stream_windows)?;
-                        write_h2_frame(stream, FRAME_SETTINGS, FLAG_ACK, 0, &[]).await?;
-                        stream.flush().await?;
-                    }
-                }
-                FRAME_WINDOW_UPDATE => {
-                    flow.apply_window_update(frame.stream_id, &frame.payload, stream_windows)?;
-                }
-                FRAME_PING => {
-                    if (frame.flags & FLAG_ACK) == 0 && frame.payload.len() == 8 {
-                        write_h2_frame(stream, FRAME_PING, FLAG_ACK, 0, &frame.payload).await?;
-                        stream.flush().await?;
-                    }
-                }
-                FRAME_RST_STREAM if frame.stream_id == stream_id => {
-                    stream_windows.remove(&stream_id);
-                    return Ok(false);
-                }
-                FRAME_GOAWAY => {
-                    pending_frames.push_back(frame);
-                    return Ok(false);
-                }
-                _ => {
-                    pending_frames.push_back(frame);
-                }
-            }
-        }
-        let sw = *stream_windows.get(&stream_id).unwrap_or(&0);
-        let avail = flow.conn_send_window.min(sw).max(0) as usize;
-        let remaining = payload.len() - offset;
-        let send_len = remaining.min(flow.peer_max_frame_size).min(avail);
-        let is_last = offset + send_len == payload.len();
-        let flags = if is_last && end_stream_on_last {
-            FLAG_END_STREAM
-        } else {
-            0
-        };
-        write_h2_frame(
-            stream,
-            FRAME_DATA,
-            flags,
-            stream_id,
-            &payload[offset..offset + send_len],
-        )
-        .await?;
-        flow.conn_send_window -= send_len as i64;
-        if let Some(w) = stream_windows.get_mut(&stream_id) {
-            *w -= send_len as i64;
-        }
-        offset += send_len;
-    }
-    Ok(true)
-}
-
-async fn send_grpc_response<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    stream_id: u32,
-    result: CsiResult<Vec<u8>>,
-    flow: &mut H2FlowControl,
-    stream_windows: &mut HashMap<u32, i64>,
-    pending_frames: &mut VecDeque<H2Frame>,
-) -> io::Result<()> {
-    let out = match result {
-        Ok(msg) => {
-            let framed = match encode_grpc_frame(&msg) {
-                Ok(f) => f,
-                Err(e) => {
-                    stream_windows.remove(&stream_id);
-                    return send_grpc_error(stream, stream_id, e, flow.peer_max_frame_size).await;
-                }
-            };
-            let resp_headers =
-                hpack_encode_headers(&[(":status", "200"), ("content-type", "application/grpc")]);
-            write_header_block_chunked(
-                stream,
-                stream_id,
-                false,
-                &resp_headers,
-                flow.peer_max_frame_size,
-            )
-            .await?;
-            let sent = write_data_flow_controlled(
-                stream,
-                stream_id,
-                &framed,
-                false,
-                flow,
-                stream_windows,
-                pending_frames,
-            )
-            .await?;
-            if sent {
-                let trailers = hpack_encode_headers(&[("grpc-status", "0")]);
-                write_header_block_chunked(
-                    stream,
-                    stream_id,
-                    true,
-                    &trailers,
-                    flow.peer_max_frame_size,
-                )
-                .await?;
-            }
-            stream.flush().await
-        }
-        Err(e) => send_grpc_error(stream, stream_id, e, flow.peer_max_frame_size).await,
-    };
-    stream_windows.remove(&stream_id);
-    out
-}
-
-fn truncate_grpc_error_message(msg: &str) -> &str {
-    // Percent-encoding expands each byte at most 3x; cap raw UTF-8 bytes so encoded output <= 4096.
-    let max_raw = MAX_GRPC_ERROR_MSG_BYTES / 3;
-    if msg.len() <= max_raw {
-        return msg;
-    }
-    let mut end = max_raw;
-    while end > 0 && !msg.is_char_boundary(end) {
-        end -= 1;
-    }
-    &msg[..end]
-}
-
-async fn send_grpc_error<W: AsyncWrite + Unpin>(
-    stream: &mut W,
-    stream_id: u32,
-    err: CsiError,
-    max_frame_size: usize,
-) -> io::Result<()> {
-    let status_str = err.code.as_u32().to_string();
-    let msg_enc = percent_encode_grpc_message(truncate_grpc_error_message(&err.message));
-    let headers = hpack_encode_headers(&[
-        (":status", "200"),
-        ("content-type", "application/grpc"),
-        ("grpc-status", &status_str),
-        ("grpc-message", &msg_enc),
-    ]);
-    write_header_block_chunked(stream, stream_id, true, &headers, max_frame_size).await?;
-    stream.flush().await
-}
-
-async fn handle_h2c_connection<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
-    router: CsiServiceRouter,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> io::Result<()> {
-    let mut preface = [0u8; 24];
-    stream.read_exact(&mut preface).await?;
-    if &preface != H2_PREFACE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid HTTP/2 connection preface",
-        ));
-    }
-    write_initial_settings(&mut stream).await?;
-
-    let mut hpack = HpackDecoder::new(4096);
-    let mut streams: HashMap<u32, StreamAccum> = HashMap::new();
-    let mut flow = H2FlowControl::default();
-    let mut stream_windows: HashMap<u32, i64> = HashMap::new();
-    let mut pending_frames: VecDeque<H2Frame> = VecDeque::new();
-
-    loop {
-        let frame = if let Some(queued) = pending_frames.pop_front() {
-            queued
-        } else {
-            tokio::select! {
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        break;
-                    }
-                    continue;
-                }
-                f = read_h2_frame(&mut stream) => {
-                    match f? {
-                        Some(f) => f,
-                        None => break,
-                    }
-                }
-            }
-        };
-
-        match frame.frame_type {
-            FRAME_SETTINGS => {
-                if (frame.flags & FLAG_ACK) == 0 {
-                    flow.apply_settings(&frame.payload, &mut stream_windows)?;
-                    write_h2_frame(&mut stream, FRAME_SETTINGS, FLAG_ACK, 0, &[]).await?;
-                    stream.flush().await?;
-                }
-            }
-            FRAME_PING => {
-                if (frame.flags & FLAG_ACK) == 0 && frame.payload.len() == 8 {
-                    write_h2_frame(&mut stream, FRAME_PING, FLAG_ACK, 0, &frame.payload).await?;
-                    stream.flush().await?;
-                }
-            }
-            FRAME_WINDOW_UPDATE => {
-                flow.apply_window_update(frame.stream_id, &frame.payload, &mut stream_windows)?;
-            }
-            FRAME_RST_STREAM => {
-                streams.remove(&frame.stream_id);
-                stream_windows.remove(&frame.stream_id);
-            }
-            FRAME_GOAWAY => break,
-            FRAME_HEADERS | FRAME_CONTINUATION => {
-                let sid = frame.stream_id;
-                if sid == 0 {
-                    continue;
-                }
-                if !streams.contains_key(&sid) {
-                    if frame.frame_type == FRAME_CONTINUATION {
-                        continue;
-                    }
-                    if streams.len() >= MAX_CONCURRENT_STREAMS {
-                        write_h2_frame(
-                            &mut stream,
-                            FRAME_RST_STREAM,
-                            0,
-                            sid,
-                            &H2_ERR_REFUSED_STREAM.to_be_bytes(),
-                        )
-                        .await?;
-                        stream.flush().await?;
-                        continue;
-                    }
-                    stream_windows.insert(sid, flow.peer_initial_window_size);
-                }
-                let frag = strip_header_block(frame.frame_type, frame.flags, &frame.payload)?;
-                let entry = streams.entry(sid).or_insert_with(|| StreamAccum {
-                    path: String::new(),
-                    header_block: Vec::new(),
-                    headers_complete: false,
-                    end_stream: false,
-                    data: Vec::new(),
-                });
-                if entry.header_block.len() + frag.len() > MAX_HEADER_BLOCK_BYTES {
-                    streams.remove(&sid);
-                    stream_windows.remove(&sid);
-                    send_grpc_error(
-                        &mut stream,
-                        sid,
-                        CsiError::resource_exhausted("HTTP/2 header block exceeds limit"),
-                        flow.peer_max_frame_size,
-                    )
-                    .await?;
-                    continue;
-                }
-                entry.header_block.extend_from_slice(frag);
-                if frame.frame_type == FRAME_HEADERS && (frame.flags & FLAG_END_STREAM) != 0 {
-                    entry.end_stream = true;
-                }
-                if (frame.flags & FLAG_END_HEADERS) != 0 {
-                    let decoded = hpack.decode_block(&entry.header_block)?;
-                    entry.header_block.clear();
-                    for (k, v) in decoded {
-                        if k == ":path" {
-                            entry.path = v;
-                        }
-                    }
-                    entry.headers_complete = true;
-                }
-                if entry.end_stream && entry.headers_complete {
-                    let acc = streams.remove(&sid).unwrap();
-                    let res = match decode_grpc_frame(&acc.data) {
-                        Ok(body) => router.dispatch(&acc.path, body).await,
-                        Err(_) if acc.data.is_empty() => router.dispatch(&acc.path, &[]).await,
-                        Err(e) => Err(e),
-                    };
-                    send_grpc_response(
-                        &mut stream,
-                        sid,
-                        res,
-                        &mut flow,
-                        &mut stream_windows,
-                        &mut pending_frames,
-                    )
-                    .await?;
-                }
-            }
-            FRAME_DATA => {
-                let sid = frame.stream_id;
-                if sid == 0 {
-                    continue;
-                }
-                let full_len = frame.payload.len() as u32;
-                let data_slice = strip_data_payload(frame.flags, &frame.payload)?;
-                let has_stream = streams.contains_key(&sid);
-                if full_len > 0 {
-                    // RFC 7540 §6.9.1: replenish flow-control window by full DATA frame payload
-                    // length (including padding), skipping stream updates on unknown/closed streams.
-                    write_h2_frame(
-                        &mut stream,
-                        FRAME_WINDOW_UPDATE,
-                        0,
-                        0,
-                        &full_len.to_be_bytes(),
-                    )
-                    .await?;
-                    if has_stream {
-                        write_h2_frame(
-                            &mut stream,
-                            FRAME_WINDOW_UPDATE,
-                            0,
-                            sid,
-                            &full_len.to_be_bytes(),
-                        )
-                        .await?;
-                    }
-                    stream.flush().await?;
-                }
-                if !has_stream {
-                    continue;
-                }
-                let mut oversize = false;
-                if let Some(entry) = streams.get_mut(&sid) {
-                    if entry.data.len() + data_slice.len() > MAX_GRPC_MESSAGE_BYTES + 5 {
-                        oversize = true;
-                    } else {
-                        entry.data.extend_from_slice(data_slice);
-                    }
-                }
-                if oversize {
-                    streams.remove(&sid);
-                    stream_windows.remove(&sid);
-                    send_grpc_error(
-                        &mut stream,
-                        sid,
-                        CsiError::resource_exhausted("gRPC request exceeds 4 MiB"),
-                        flow.peer_max_frame_size,
-                    )
-                    .await?;
-                    continue;
-                }
-                if (frame.flags & FLAG_END_STREAM) != 0
-                    && let Some(acc) = streams.remove(&sid)
-                {
-                    let res = match decode_grpc_frame(&acc.data) {
-                        Ok(body) => router.dispatch(&acc.path, body).await,
-                        Err(e) => Err(e),
-                    };
-                    send_grpc_response(
-                        &mut stream,
-                        sid,
-                        res,
-                        &mut flow,
-                        &mut stream_windows,
-                        &mut pending_frames,
-                    )
-                    .await?;
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
-// gRPC-h2c Unix Client
+// Tonic gRPC-h2c Unix Client
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Default)]
+struct RawBytesCodec;
+
+#[derive(Clone, Default)]
+struct RawBytesEncoder;
+
+#[derive(Clone, Default)]
+struct RawBytesDecoder;
+
+impl Encoder for RawBytesEncoder {
+    type Item = Vec<u8>;
+    type Error = Status;
+
+    fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+        dst.put_slice(&item);
+        Ok(())
+    }
+}
+
+impl Decoder for RawBytesDecoder {
+    type Item = Vec<u8>;
+    type Error = Status;
+
+    fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+        let len = src.remaining();
+        let mut out = vec![0u8; len];
+        src.copy_to_slice(&mut out);
+        Ok(Some(out))
+    }
+}
+
+impl Codec for RawBytesCodec {
+    type Encode = Vec<u8>;
+    type Decode = Vec<u8>;
+    type Encoder = RawBytesEncoder;
+    type Decoder = RawBytesDecoder;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        RawBytesEncoder
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        RawBytesDecoder
+    }
+}
+
+#[derive(Clone)]
 pub struct CsiGrpcClient {
-    stream: UnixStream,
-    hpack: HpackDecoder,
-    next_stream_id: u32,
-    flow: H2FlowControl,
-    stream_windows: HashMap<u32, i64>,
-    pending_frames: VecDeque<H2Frame>,
+    channel: Channel,
 }
 
 impl CsiGrpcClient {
     pub async fn connect_unix(path: &Path) -> io::Result<Self> {
-        let mut stream = UnixStream::connect(path).await?;
-        stream.write_all(H2_PREFACE).await?;
-        write_initial_settings(&mut stream).await?;
-        Ok(Self {
-            stream,
-            hpack: HpackDecoder::new(4096),
-            next_stream_id: 1,
-            flow: H2FlowControl::default(),
-            stream_windows: HashMap::new(),
-            pending_frames: VecDeque::new(),
-        })
+        let initial = UnixStream::connect(path).await?;
+        let first = Arc::new(tokio::sync::Mutex::new(Some(initial)));
+        let path_buf = path.to_path_buf();
+        let channel = Endpoint::try_from("http://localhost")
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?
+            .connect_with_connector(tower::service_fn(move |_: Uri| {
+                let first = Arc::clone(&first);
+                let path_buf = path_buf.clone();
+                async move {
+                    if let Some(stream) = first.lock().await.take() {
+                        return Ok::<_, io::Error>(TokioIo::new(stream));
+                    }
+                    UnixStream::connect(&path_buf).await.map(TokioIo::new)
+                }
+            }))
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        Ok(Self { channel })
+    }
+
+    async fn call_pb<PbReq, PbResp>(&mut self, path: &'static str, req: PbReq) -> CsiResult<PbResp>
+    where
+        PbReq: prost::Message + 'static,
+        PbResp: prost::Message + Default + 'static,
+    {
+        let mut grpc = tonic::client::Grpc::new(self.channel.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        grpc.ready()
+            .await
+            .map_err(|e| CsiError::unavailable(format!("gRPC channel not ready: {e}")))?;
+        let resp = grpc
+            .unary(
+                Request::new(req),
+                PathAndQuery::from_static(path),
+                CsiProstCodec::<PbReq, PbResp>::default(),
+            )
+            .await
+            .map_err(status_to_csi_error)?;
+        Ok(resp.into_inner())
     }
 
     pub async fn unary(&mut self, method_path: &str, req_proto: &[u8]) -> CsiResult<Vec<u8>> {
-        let sid = self.next_stream_id;
-        self.next_stream_id = self.next_stream_id.wrapping_add(2);
-        let framed = encode_grpc_frame(req_proto)?;
-        let req_headers = hpack_encode_headers(&[
-            (":method", "POST"),
-            (":scheme", "http"),
-            (":path", method_path),
-            (":authority", "localhost"),
-            ("content-type", "application/grpc"),
-            ("te", "trailers"),
-        ]);
-        self.stream_windows
-            .insert(sid, self.flow.peer_initial_window_size);
-        write_header_block_chunked(
-            &mut self.stream,
-            sid,
-            false,
-            &req_headers,
-            self.flow.peer_max_frame_size,
-        )
-        .await
-        .map_err(|e| CsiError::unavailable(format!("h2 write headers: {e}")))?;
-
-        let sent = write_data_flow_controlled(
-            &mut self.stream,
-            sid,
-            &framed,
-            true,
-            &mut self.flow,
-            &mut self.stream_windows,
-            &mut self.pending_frames,
-        )
-        .await
-        .map_err(|e| CsiError::unavailable(format!("h2 write data: {e}")))?;
-        self.stream_windows.remove(&sid);
-        if !sent {
-            return Err(CsiError::unavailable("stream reset while sending request"));
+        if req_proto.len() > MAX_GRPC_MESSAGE_BYTES {
+            return Err(CsiError::resource_exhausted("gRPC message exceeds 4 MiB"));
         }
-        self.stream
-            .flush()
+        let pq = PathAndQuery::try_from(method_path).map_err(|e| {
+            CsiError::invalid_argument(format!("invalid gRPC method path {method_path:?}: {e}"))
+        })?;
+        let mut grpc = tonic::client::Grpc::new(self.channel.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        grpc.ready()
             .await
-            .map_err(|e| CsiError::unavailable(format!("h2 flush: {e}")))?;
-
-        let mut resp_data = Vec::new();
-        let mut grpc_status: Option<u32> = None;
-        let mut grpc_message = String::new();
-        let mut header_buf = Vec::new();
-        let mut client_end_stream = false;
-
-        loop {
-            let frame = if let Some(queued) = self.pending_frames.pop_front() {
-                queued
-            } else {
-                read_h2_frame(&mut self.stream)
-                    .await
-                    .map_err(|e| CsiError::unavailable(format!("h2 read: {e}")))?
-                    .ok_or_else(|| CsiError::unavailable("server closed h2c connection"))?
-            };
-            match frame.frame_type {
-                FRAME_SETTINGS => {
-                    if (frame.flags & FLAG_ACK) == 0 {
-                        self.flow
-                            .apply_settings(&frame.payload, &mut self.stream_windows)
-                            .map_err(|e| CsiError::internal(format!("bad peer SETTINGS: {e}")))?;
-                        let _ = write_h2_frame(&mut self.stream, FRAME_SETTINGS, FLAG_ACK, 0, &[])
-                            .await;
-                        let _ = self.stream.flush().await;
-                    }
-                }
-                FRAME_PING => {
-                    if (frame.flags & FLAG_ACK) == 0 && frame.payload.len() == 8 {
-                        let _ = write_h2_frame(
-                            &mut self.stream,
-                            FRAME_PING,
-                            FLAG_ACK,
-                            0,
-                            &frame.payload,
-                        )
-                        .await;
-                        let _ = self.stream.flush().await;
-                    }
-                }
-                FRAME_WINDOW_UPDATE => {
-                    self.flow
-                        .apply_window_update(
-                            frame.stream_id,
-                            &frame.payload,
-                            &mut self.stream_windows,
-                        )
-                        .map_err(|e| CsiError::internal(format!("bad peer WINDOW_UPDATE: {e}")))?;
-                }
-                FRAME_HEADERS | FRAME_CONTINUATION if frame.stream_id == sid => {
-                    let frag = strip_header_block(frame.frame_type, frame.flags, &frame.payload)
-                        .map_err(|e| CsiError::internal(format!("bad response headers: {e}")))?;
-                    if header_buf.len() + frag.len() > MAX_HEADER_BLOCK_BYTES {
-                        return Err(CsiError::resource_exhausted(
-                            "HTTP/2 response header block exceeds limit",
-                        ));
-                    }
-                    header_buf.extend_from_slice(frag);
-                    if frame.frame_type == FRAME_HEADERS && (frame.flags & FLAG_END_STREAM) != 0 {
-                        client_end_stream = true;
-                    }
-                    if (frame.flags & FLAG_END_HEADERS) != 0 {
-                        let decoded = self
-                            .hpack
-                            .decode_block(&header_buf)
-                            .map_err(|e| CsiError::internal(format!("hpack decode: {e}")))?;
-                        header_buf.clear();
-                        for (k, v) in decoded {
-                            if k == "grpc-status" {
-                                grpc_status = v.parse::<u32>().ok();
-                            } else if k == "grpc-message" {
-                                grpc_message = percent_decode_grpc_message(&v);
-                            }
-                        }
-                        if client_end_stream {
-                            break;
-                        }
-                    }
-                }
-                FRAME_DATA if frame.stream_id == sid => {
-                    let full_len = frame.payload.len() as u32;
-                    let slice = strip_data_payload(frame.flags, &frame.payload)
-                        .map_err(|e| CsiError::internal(format!("bad data frame: {e}")))?;
-                    if resp_data.len() + slice.len() > MAX_GRPC_MESSAGE_BYTES + 5 {
-                        return Err(CsiError::resource_exhausted("gRPC response exceeds 4 MiB"));
-                    }
-                    resp_data.extend_from_slice(slice);
-                    if full_len > 0 {
-                        let inc = full_len.to_be_bytes();
-                        let _ =
-                            write_h2_frame(&mut self.stream, FRAME_WINDOW_UPDATE, 0, 0, &inc).await;
-                        let _ = write_h2_frame(&mut self.stream, FRAME_WINDOW_UPDATE, 0, sid, &inc)
-                            .await;
-                        let _ = self.stream.flush().await;
-                    }
-                    if (frame.flags & FLAG_END_STREAM) != 0 {
-                        break;
-                    }
-                }
-                FRAME_RST_STREAM if frame.stream_id == sid => {
-                    return Err(CsiError::unavailable("stream reset by server"));
-                }
-                _ => {}
-            }
-        }
-
-        let code = grpc_status.unwrap_or(CsiStatusCode::Unknown.as_u32());
-        if code != CsiStatusCode::Ok.as_u32() {
-            return Err(CsiError::new(CsiStatusCode::from_u32(code), grpc_message));
-        }
-        if resp_data.is_empty() {
-            return Ok(Vec::new());
-        }
-        Ok(decode_grpc_frame(&resp_data)?.to_vec())
+            .map_err(|e| CsiError::unavailable(format!("gRPC channel not ready: {e}")))?;
+        let resp = grpc
+            .unary(Request::new(req_proto.to_vec()), pq, RawBytesCodec)
+            .await
+            .map_err(status_to_csi_error)?;
+        Ok(resp.into_inner())
     }
 
     pub async fn get_plugin_info(&mut self) -> CsiResult<GetPluginInfoResponse> {
-        let raw = self.unary("/csi.v1.Identity/GetPluginInfo", &[]).await?;
-        decode_get_plugin_info_resp(&raw)
+        let resp: PbGetPluginInfoResponse = self
+            .call_pb("/csi.v1.Identity/GetPluginInfo", PbEmpty {})
+            .await?;
+        Ok(resp.into())
+    }
+
+    pub async fn get_plugin_capabilities(&mut self) -> CsiResult<GetPluginCapabilitiesResponse> {
+        let resp: PbGetPluginCapabilitiesResponse = self
+            .call_pb("/csi.v1.Identity/GetPluginCapabilities", PbEmpty {})
+            .await?;
+        Ok(resp.into())
     }
 
     pub async fn probe(&mut self) -> CsiResult<ProbeResponse> {
-        let raw = self.unary("/csi.v1.Identity/Probe", &[]).await?;
-        decode_probe_resp(&raw)
+        let resp: PbProbeResponse = self.call_pb("/csi.v1.Identity/Probe", PbEmpty {}).await?;
+        Ok(resp.into())
     }
 
     pub async fn create_volume(
         &mut self,
         req: &CreateVolumeRequest,
     ) -> CsiResult<CreateVolumeResponse> {
-        let raw = self
-            .unary(
+        let resp: PbCreateVolumeResponse = self
+            .call_pb(
                 "/csi.v1.Controller/CreateVolume",
-                &encode_create_volume_req(req),
+                PbCreateVolumeRequest::from(req),
             )
             .await?;
-        decode_create_volume_resp(&raw)
+        Ok(resp.into())
     }
 
     pub async fn delete_volume(&mut self, req: &DeleteVolumeRequest) -> CsiResult<()> {
-        let _ = self
-            .unary(
+        let _: PbEmpty = self
+            .call_pb(
                 "/csi.v1.Controller/DeleteVolume",
-                &encode_delete_volume_req(req),
+                PbDeleteVolumeRequest::from(req),
             )
             .await?;
         Ok(())
@@ -1902,59 +891,81 @@ impl CsiGrpcClient {
         &mut self,
         req: &ControllerPublishVolumeRequest,
     ) -> CsiResult<ControllerPublishVolumeResponse> {
-        let raw = self
-            .unary(
+        let resp: PbControllerPublishVolumeResponse = self
+            .call_pb(
                 "/csi.v1.Controller/ControllerPublishVolume",
-                &encode_controller_publish_req(req),
+                PbControllerPublishVolumeRequest::from(req),
             )
             .await?;
-        decode_controller_publish_resp(&raw)
+        Ok(resp.into())
     }
 
     pub async fn controller_unpublish_volume(
         &mut self,
         req: &ControllerUnpublishVolumeRequest,
     ) -> CsiResult<()> {
-        let _ = self
-            .unary(
+        let _: PbEmpty = self
+            .call_pb(
                 "/csi.v1.Controller/ControllerUnpublishVolume",
-                &encode_controller_unpublish_req(req),
+                PbControllerUnpublishVolumeRequest::from(req),
             )
             .await?;
         Ok(())
+    }
+
+    pub async fn validate_volume_capabilities(
+        &mut self,
+        req: &ValidateVolumeCapabilitiesRequest,
+    ) -> CsiResult<ValidateVolumeCapabilitiesResponse> {
+        let resp: PbValidateVolumeCapabilitiesResponse = self
+            .call_pb(
+                "/csi.v1.Controller/ValidateVolumeCapabilities",
+                PbValidateVolumeCapabilitiesRequest::from(req),
+            )
+            .await?;
+        Ok(resp.into())
     }
 
     pub async fn list_volumes(
         &mut self,
         req: &ListVolumesRequest,
     ) -> CsiResult<ListVolumesResponse> {
-        let raw = self
-            .unary(
+        let resp: PbListVolumesResponse = self
+            .call_pb(
                 "/csi.v1.Controller/ListVolumes",
-                &encode_list_volumes_req(req),
+                PbListVolumesRequest::from(req),
             )
             .await?;
-        decode_list_volumes_resp(&raw)
+        Ok(resp.into())
+    }
+
+    pub async fn controller_get_capabilities(
+        &mut self,
+    ) -> CsiResult<ControllerGetCapabilitiesResponse> {
+        let resp: PbControllerGetCapabilitiesResponse = self
+            .call_pb("/csi.v1.Controller/ControllerGetCapabilities", PbEmpty {})
+            .await?;
+        Ok(resp.into())
     }
 
     pub async fn create_snapshot(
         &mut self,
         req: &CreateSnapshotRequest,
     ) -> CsiResult<CreateSnapshotResponse> {
-        let raw = self
-            .unary(
+        let resp: PbCreateSnapshotResponse = self
+            .call_pb(
                 "/csi.v1.Controller/CreateSnapshot",
-                &encode_create_snapshot_req(req),
+                PbCreateSnapshotRequest::from(req),
             )
             .await?;
-        decode_create_snapshot_resp(&raw)
+        Ok(resp.into())
     }
 
     pub async fn delete_snapshot(&mut self, req: &DeleteSnapshotRequest) -> CsiResult<()> {
-        let _ = self
-            .unary(
+        let _: PbEmpty = self
+            .call_pb(
                 "/csi.v1.Controller/DeleteSnapshot",
-                &encode_delete_snapshot_req(req),
+                PbDeleteSnapshotRequest::from(req),
             )
             .await?;
         Ok(())
@@ -1964,37 +975,40 @@ impl CsiGrpcClient {
         &mut self,
         req: &ListSnapshotsRequest,
     ) -> CsiResult<ListSnapshotsResponse> {
-        let raw = self
-            .unary(
+        let resp: PbListSnapshotsResponse = self
+            .call_pb(
                 "/csi.v1.Controller/ListSnapshots",
-                &encode_list_snapshots_req(req),
+                PbListSnapshotsRequest::from(req),
             )
             .await?;
-        decode_list_snapshots_resp(&raw)
+        Ok(resp.into())
     }
 
     pub async fn node_stage_volume(&mut self, req: &NodeStageVolumeRequest) -> CsiResult<()> {
-        let _ = self
-            .unary("/csi.v1.Node/NodeStageVolume", &encode_node_stage_req(req))
+        let _: PbEmpty = self
+            .call_pb(
+                "/csi.v1.Node/NodeStageVolume",
+                PbNodeStageVolumeRequest::from(req),
+            )
             .await?;
         Ok(())
     }
 
     pub async fn node_unstage_volume(&mut self, req: &NodeUnstageVolumeRequest) -> CsiResult<()> {
-        let _ = self
-            .unary(
+        let _: PbEmpty = self
+            .call_pb(
                 "/csi.v1.Node/NodeUnstageVolume",
-                &encode_node_unstage_req(req),
+                PbNodeUnstageVolumeRequest::from(req),
             )
             .await?;
         Ok(())
     }
 
     pub async fn node_publish_volume(&mut self, req: &NodePublishVolumeRequest) -> CsiResult<()> {
-        let _ = self
-            .unary(
+        let _: PbEmpty = self
+            .call_pb(
                 "/csi.v1.Node/NodePublishVolume",
-                &encode_node_publish_req(req),
+                PbNodePublishVolumeRequest::from(req),
             )
             .await?;
         Ok(())
@@ -2002,11 +1016,12 @@ impl CsiGrpcClient {
 
     /// Request a fenced private descriptor for a shim-managed guest on this node.
     pub async fn publish_for_shim(&mut self, req: &NodePublishVolumeRequest) -> CsiResult<()> {
-        self.unary(
-            "/os.csi.NativeNode/PublishForShim",
-            &encode_node_publish_req(req),
-        )
-        .await?;
+        let _: PbEmpty = self
+            .call_pb(
+                "/os.csi.NativeNode/PublishForShim",
+                PbNodePublishVolumeRequest::from(req),
+            )
+            .await?;
         Ok(())
     }
 
@@ -2014,160 +1029,381 @@ impl CsiGrpcClient {
         &mut self,
         req: &NodeUnpublishVolumeRequest,
     ) -> CsiResult<()> {
-        let _ = self
-            .unary(
+        let _: PbEmpty = self
+            .call_pb(
                 "/csi.v1.Node/NodeUnpublishVolume",
-                &encode_node_unpublish_req(req),
+                PbNodeUnpublishVolumeRequest::from(req),
             )
             .await?;
         Ok(())
     }
 
+    pub async fn node_get_capabilities(&mut self) -> CsiResult<NodeGetCapabilitiesResponse> {
+        let resp: PbNodeGetCapabilitiesResponse = self
+            .call_pb("/csi.v1.Node/NodeGetCapabilities", PbEmpty {})
+            .await?;
+        Ok(resp.into())
+    }
+
     pub async fn node_get_info(&mut self) -> CsiResult<NodeGetInfoResponse> {
-        let raw = self.unary("/csi.v1.Node/NodeGetInfo", &[]).await?;
-        decode_node_get_info_resp(&raw)
+        let resp: PbNodeGetInfoResponse = self
+            .call_pb("/csi.v1.Node/NodeGetInfo", PbEmpty {})
+            .await?;
+        Ok(resp.into())
     }
 
     pub async fn node_get_volume_stats(
         &mut self,
         req: &NodeGetVolumeStatsRequest,
     ) -> CsiResult<NodeGetVolumeStatsResponse> {
-        let raw = self
-            .unary(
+        let resp: PbNodeGetVolumeStatsResponse = self
+            .call_pb(
                 "/csi.v1.Node/NodeGetVolumeStats",
-                &encode_node_volume_stats_req(req),
+                PbNodeGetVolumeStatsRequest::from(req),
             )
             .await?;
-        decode_node_volume_stats_resp(&raw)
+        Ok(resp.into())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    #[test]
-    fn rfc7541_huffman_test_vectors_decode_exact() {
-        // RFC 7541 C.4.1 / C.4.2 / C.6.1 official wire test vectors.
-        let v1 = [
-            0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
-        ];
-        assert_eq!(hpack_huffman_decode(&v1).unwrap(), b"www.example.com");
+    struct TestIdentity {
+        manifest: BTreeMap<String, String>,
+        probe_err: Option<CsiError>,
+    }
 
-        let v2 = [0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbf];
-        assert_eq!(hpack_huffman_decode(&v2).unwrap(), b"no-cache");
+    impl CsiIdentity for TestIdentity {
+        fn get_plugin_info<'a>(
+            &'a self,
+            _req: GetPluginInfoRequest,
+        ) -> BoxFuture<'a, CsiResult<GetPluginInfoResponse>> {
+            let manifest = self.manifest.clone();
+            Box::pin(async move {
+                Ok(GetPluginInfoResponse {
+                    name: "test.csi.os.local".into(),
+                    vendor_version: "1.9.0".into(),
+                    manifest,
+                })
+            })
+        }
 
-        let v3 = [0x25, 0xa8, 0x49, 0xe9, 0x5b, 0xa9, 0x7d, 0x7f];
-        assert_eq!(hpack_huffman_decode(&v3).unwrap(), b"custom-key");
+        fn get_plugin_capabilities<'a>(
+            &'a self,
+            _req: GetPluginCapabilitiesRequest,
+        ) -> BoxFuture<'a, CsiResult<GetPluginCapabilitiesResponse>> {
+            Box::pin(async {
+                Ok(GetPluginCapabilitiesResponse {
+                    service_capabilities: vec![
+                        PluginServiceCapability::ControllerService,
+                        PluginServiceCapability::VolumeAccessibilityConstraints,
+                    ],
+                })
+            })
+        }
 
-        let v4 = [0x25, 0xa8, 0x49, 0xe9, 0x5b, 0xb8, 0xe8, 0xb4, 0xbf];
-        assert_eq!(hpack_huffman_decode(&v4).unwrap(), b"custom-value");
+        fn probe<'a>(&'a self, _req: ProbeRequest) -> BoxFuture<'a, CsiResult<ProbeResponse>> {
+            let probe_err = self.probe_err.clone();
+            Box::pin(async move {
+                if let Some(err) = probe_err {
+                    return Err(err);
+                }
+                Ok(ProbeResponse { ready: Some(true) })
+            })
+        }
+    }
 
-        let v5 = [0xae, 0xc3, 0x77, 0x1a, 0x4b];
-        assert_eq!(hpack_huffman_decode(&v5).unwrap(), b"private");
+    fn temp_sock_path(tag: &str) -> (PathBuf, PathBuf) {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = PathBuf::from("/tmp").join(format!(
+            "os-csi-tonic-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("csi.sock");
+        (dir, sock)
     }
 
     #[test]
-    fn hpack_dynamic_table_and_huffman_block_decode() {
-        let mut dec = HpackDecoder::new(4096);
-        // RFC 7541 C.4.1 request block: :method GET, :scheme http, :path /, :authority www.example.com (Huffman)
-        let block = [
-            0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab,
-            0x90, 0xf4, 0xff,
-        ];
-        let hdrs = dec.decode_block(&block).unwrap();
-        assert_eq!(
-            hdrs,
-            vec![
-                (":method".into(), "GET".into()),
-                (":scheme".into(), "http".into()),
-                (":path".into(), "/".into()),
-                (":authority".into(), "www.example.com".into()),
-            ]
-        );
-        // Dynamic entry 62 now resolves to (:authority, www.example.com).
-        let hdrs2 = dec.decode_block(&[0xbe]).unwrap();
-        assert_eq!(hdrs2, vec![(":authority".into(), "www.example.com".into())]);
-    }
-
-    #[test]
-    fn percent_decode_handles_multibyte_utf8_after_percent_without_panicking() {
-        // P0-1 regression: `%` followed by ASCII + multi-byte UTF-8 must never slice mid-char.
-        assert_eq!(percent_decode_grpc_message("%a\u{00e9}"), "%a\u{00e9}");
-        assert_eq!(percent_decode_grpc_message("ok%20%25%2F"), "ok %/");
-        assert!(
-            truncate_grpc_error_message(&"\u{00e9}".repeat(2000)).len()
-                <= MAX_GRPC_ERROR_MSG_BYTES / 3
-        );
+    fn truncate_grpc_error_message_respects_utf8_boundaries() {
+        let wide = "\u{00e9}".repeat(2000);
+        let truncated = truncate_grpc_error_message(&wide);
+        assert!(truncated.len() <= MAX_GRPC_ERROR_MSG_BYTES / 3);
+        assert!(truncated.chars().all(|c| c == '\u{00e9}'));
     }
 
     #[tokio::test]
-    async fn h2_respects_default_16kib_frame_limit_and_window_update_flow_control() {
-        let (mut srv, mut cli) = tokio::io::duplex(256 * 1024);
-        let payload: Vec<u8> = (0..80_000usize).map(|i| (i % 251) as u8).collect();
-        let expected = payload.clone();
+    async fn tonic_unix_round_trip_large_payload_and_concurrent_streams() {
+        let (dir, sock) = temp_sock_path("large");
 
-        let server_task = tokio::spawn(async move {
-            let mut flow = H2FlowControl::default();
-            let mut stream_windows = HashMap::from([(1u32, flow.peer_initial_window_size)]);
-            let mut pending = VecDeque::new();
-            send_grpc_response(
-                &mut srv,
-                1,
-                Ok(payload),
-                &mut flow,
-                &mut stream_windows,
-                &mut pending,
-            )
+        // > 80 KiB response exercises HTTP/2 16 KiB frame splitting and 65,535-byte flow control.
+        let big_val = "x".repeat(80_000);
+        let mut manifest = BTreeMap::new();
+        manifest.insert("blob".into(), big_val.clone());
+
+        let router = CsiServiceRouter::new(
+            Arc::new(TestIdentity {
+                manifest,
+                probe_err: None,
+            }),
+            None,
+            None,
+        );
+        let mut server = CsiGrpcServerHandle::bind_and_spawn(sock.clone(), router).unwrap();
+        let mut client = CsiGrpcClient::connect_unix(&sock).await.unwrap();
+
+        let info = client.get_plugin_info().await.unwrap();
+        assert_eq!(info.name, "test.csi.os.local");
+        assert_eq!(info.vendor_version, "1.9.0");
+        assert_eq!(
+            info.manifest.get("blob").map(String::as_str),
+            Some(big_val.as_str())
+        );
+
+        let caps = client.get_plugin_capabilities().await.unwrap();
+        assert_eq!(
+            caps.service_capabilities,
+            vec![
+                PluginServiceCapability::ControllerService,
+                PluginServiceCapability::VolumeAccessibilityConstraints,
+            ]
+        );
+        assert_eq!(client.probe().await.unwrap().ready, Some(true));
+
+        // Concurrent multiplexed RPCs over the same tonic HTTP/2 channel succeed.
+        let mut c1 = client.clone();
+        let mut c2 = client.clone();
+        let (r1, r2) = tokio::join!(c1.get_plugin_info(), c2.get_plugin_capabilities());
+        assert_eq!(r1.unwrap().name, "test.csi.os.local");
+        assert_eq!(r2.unwrap().service_capabilities.len(), 2);
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tonic_unix_propagates_utf8_status_and_disabled_services() {
+        let (dir, sock) = temp_sock_path("status");
+        let router = CsiServiceRouter::new(
+            Arc::new(TestIdentity {
+                manifest: BTreeMap::new(),
+                probe_err: Some(CsiError::new(
+                    CsiStatusCode::FailedPrecondition,
+                    "not ready: %a\u{00e9} / cafe\u{0301}",
+                )),
+            }),
+            None,
+            None,
+        );
+        let mut server = CsiGrpcServerHandle::bind_and_spawn(sock.clone(), router).unwrap();
+        let mut client = CsiGrpcClient::connect_unix(&sock).await.unwrap();
+
+        let err = client.probe().await.unwrap_err();
+        assert_eq!(err.code, CsiStatusCode::FailedPrecondition);
+        assert_eq!(err.message, "not ready: %a\u{00e9} / cafe\u{0301}");
+
+        let unimpl_ctrl = client
+            .list_volumes(&ListVolumesRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(unimpl_ctrl.code, CsiStatusCode::Unimplemented);
+        assert!(unimpl_ctrl.message.contains("Controller service not enabled"));
+
+        let unimpl_node = client.node_get_info().await.unwrap_err();
+        assert_eq!(unimpl_node.code, CsiStatusCode::Unimplemented);
+        assert!(unimpl_node.message.contains("Node service not enabled"));
+
+        let unimpl_method = client
+            .unary("/csi.v1.Identity/UnknownMethod", &[])
+            .await
+            .unwrap_err();
+        assert_eq!(unimpl_method.code, CsiStatusCode::Unimplemented);
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tonic_unix_enforces_4mib_message_size_cap_client_and_server() {
+        let (dir, sock) = temp_sock_path("cap");
+        let router = CsiServiceRouter::new(
+            Arc::new(TestIdentity {
+                manifest: BTreeMap::new(),
+                probe_err: None,
+            }),
+            None,
+            None,
+        );
+        let mut server = CsiGrpcServerHandle::bind_and_spawn(sock.clone(), router).unwrap();
+        let mut client = CsiGrpcClient::connect_unix(&sock).await.unwrap();
+
+        // Raw `unary` round-trip succeeds for valid small request.
+        let raw_resp = client
+            .unary("/csi.v1.Identity/GetPluginInfo", &[])
             .await
             .unwrap();
+        let decoded = decode_get_plugin_info_resp(&raw_resp).unwrap();
+        assert_eq!(decoded.name, "test.csi.os.local");
+
+        // Oversized (> 4 MiB) payload fails closed on client guard.
+        let huge = vec![0u8; MAX_GRPC_MESSAGE_BYTES + 1];
+        let cap_err = client
+            .unary("/csi.v1.Identity/GetPluginInfo", &huge)
+            .await
+            .unwrap_err();
+        assert_eq!(cap_err.code, CsiStatusCode::ResourceExhausted);
+
+        // Oversized (> 4 MiB) payload sent directly (bypassing client guard) is rejected
+        // by the tonic server with RESOURCE_EXHAUSTED.
+        let mut raw_grpc = tonic::client::Grpc::new(client.channel.clone())
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES + 1024)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES + 1024);
+        raw_grpc.ready().await.unwrap();
+        let srv_cap_status = raw_grpc
+            .unary(
+                Request::new(huge),
+                PathAndQuery::from_static("/csi.v1.Identity/GetPluginInfo"),
+                RawBytesCodec,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            status_to_csi_error(srv_cap_status).code,
+            CsiStatusCode::ResourceExhausted
+        );
+
+        // Malformed protobuf wire bytes sent to the server return INVALID_ARGUMENT.
+        let bad_pb_err = client
+            .unary("/csi.v1.Identity/GetPluginInfo", &[0xff; 16])
+            .await
+            .unwrap_err();
+        assert_eq!(bad_pb_err.code, CsiStatusCode::InvalidArgument);
+
+        // Bounded shutdown completes promptly even when a peer stalls mid-connection.
+        let _stalled_peer = UnixStream::connect(&sock).await.unwrap();
+        let start = tokio::time::Instant::now();
+        server.shutdown().await;
+        assert!(
+            start.elapsed() < SERVER_SHUTDOWN_GRACE + Duration::from_secs(2),
+            "bounded shutdown took too long: {:?}",
+            start.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prost_csi_v19_wire_fixtures_match_official_spec() {
+        // Official CSI v1.9.0 csi.proto wire fixtures:
+        // ProbeResponse: field 1 = google.protobuf.BoolValue { field 1 = bool value }
+        assert_eq!(encode_probe_resp(&ProbeResponse { ready: None }), b"");
+        assert_eq!(
+            encode_probe_resp(&ProbeResponse { ready: Some(false) }),
+            &[0x0a, 0x00]
+        );
+        assert_eq!(
+            encode_probe_resp(&ProbeResponse { ready: Some(true) }),
+            &[0x0a, 0x02, 0x08, 0x01]
+        );
+        assert_eq!(decode_probe_resp(&[0x0a, 0x00]).unwrap().ready, Some(false));
+        assert_eq!(
+            decode_probe_resp(&[0x0a, 0x02, 0x08, 0x01]).unwrap().ready,
+            Some(true)
+        );
+
+        // ControllerServiceCapability.RPC.Type.SINGLE_NODE_MULTI_WRITER == 13 (0x0d) in CSI v1.9.
+        let caps_wire = encode_controller_get_caps_resp(&ControllerGetCapabilitiesResponse {
+            capabilities: vec![ControllerRpcCapability::SingleNodeMultiWriter],
         });
+        assert_eq!(caps_wire, &[0x0a, 0x04, 0x0a, 0x02, 0x08, 0x0d]);
+        assert_eq!(
+            decode_controller_get_caps_resp(&[0x0a, 0x04, 0x0a, 0x02, 0x08, 0x0d])
+                .unwrap()
+                .capabilities,
+            vec![ControllerRpcCapability::SingleNodeMultiWriter]
+        );
 
-        // Client uses RFC 9113 defaults: 16,384 max frame size, 65,535 flow-control window.
-        let hdr = read_h2_frame(&mut cli).await.unwrap().unwrap();
-        assert_eq!(hdr.frame_type, FRAME_HEADERS);
-        assert_eq!(hdr.stream_id, 1);
+        // NodeGetInfoResponse: field 1 = node_id ("n1"), field 2 = max_volumes_per_node (42)
+        let node_info_wire = [0x0a, 0x02, b'n', b'1', 0x10, 42];
+        let decoded_info = decode_node_get_info_resp(&node_info_wire).unwrap();
+        assert_eq!(decoded_info.node_id, "n1");
+        assert_eq!(decoded_info.max_volumes_per_node, 42);
+        assert_eq!(encode_node_get_info_resp(&decoded_info), node_info_wire);
+    }
 
-        let mut received = Vec::new();
-        let mut frame_sizes = Vec::new();
-        let mut sent_window_update = false;
-
-        loop {
-            let frame = read_h2_frame(&mut cli).await.unwrap().unwrap();
-            match frame.frame_type {
-                FRAME_DATA => {
-                    assert!(
-                        frame.payload.len() <= DEFAULT_H2_MAX_FRAME_SIZE,
-                        "frame length {} exceeded RFC 9113 default 16384",
-                        frame.payload.len()
-                    );
-                    frame_sizes.push(frame.payload.len());
-                    received.extend_from_slice(&frame.payload);
-                    if received.len() == DEFAULT_H2_INITIAL_WINDOW_SIZE as usize
-                        && !sent_window_update
-                    {
-                        sent_window_update = true;
-                        let inc = 65_536u32.to_be_bytes();
-                        write_h2_frame(&mut cli, FRAME_WINDOW_UPDATE, 0, 0, &inc)
-                            .await
-                            .unwrap();
-                        write_h2_frame(&mut cli, FRAME_WINDOW_UPDATE, 0, 1, &inc)
-                            .await
-                            .unwrap();
-                        cli.flush().await.unwrap();
-                    }
-                }
-                FRAME_HEADERS => {
-                    assert_ne!(frame.flags & FLAG_END_STREAM, 0);
-                    break;
-                }
-                other => panic!("unexpected frame type {other}"),
-            }
+    #[test]
+    fn prost_csi_v19_wire_round_trip_preserves_all_nested_fields() {
+        // BoolValue tri-state: None, Some(false), Some(true)
+        for ready in [None, Some(false), Some(true)] {
+            let wire = encode_probe_resp(&ProbeResponse { ready });
+            assert_eq!(decode_probe_resp(&wire).unwrap().ready, ready);
         }
 
-        server_task.await.unwrap();
-        assert!(sent_window_update, "sender must pause at 65535 until WINDOW_UPDATE");
-        assert!(frame_sizes.len() >= 5);
-        assert_eq!(decode_grpc_frame(&received).unwrap(), expected.as_slice());
+        // CreateVolumeRequest with Block + Mount caps, parameters, secrets, content source
+        let req = CreateVolumeRequest {
+            name: "vol-prost".into(),
+            capacity_range: Some(CapacityRange {
+                required_bytes: 1024 * 1024,
+                limit_bytes: 2 * 1024 * 1024,
+            }),
+            volume_capabilities: vec![
+                VolumeCapability::block(AccessMode::SingleNodeWriter),
+                VolumeCapability {
+                    access_type: AccessType::Mount {
+                        fs_type: "cowfs".into(),
+                        mount_flags: vec!["noatime".into(), "ro".into()],
+                    },
+                    access_mode: AccessMode::MultiNodeReaderOnly,
+                },
+            ],
+            parameters: BTreeMap::from([("tier".into(), "fast".into())]),
+            secrets: BTreeMap::from([("tok".into(), "s".into())]),
+            volume_content_source: Some(VolumeContentSource::Snapshot {
+                snapshot_id: "snap-1".into(),
+            }),
+        };
+        assert_eq!(
+            decode_create_volume_req(&encode_create_volume_req(&req)).unwrap(),
+            req
+        );
+
+        // NodeGetVolumeStatsResponse + NodeGetInfoResponse + ListVolumesResponse
+        let stats = NodeGetVolumeStatsResponse {
+            usage: vec![
+                VolumeUsage {
+                    available: 100,
+                    total: 200,
+                    used: 100,
+                    unit: VolumeUsageUnit::Bytes,
+                },
+                VolumeUsage {
+                    available: 10,
+                    total: 20,
+                    used: 10,
+                    unit: VolumeUsageUnit::Inodes,
+                },
+            ],
+        };
+        assert_eq!(
+            decode_node_volume_stats_resp(&encode_node_volume_stats_resp(&stats)).unwrap(),
+            stats
+        );
+
+        let info = NodeGetInfoResponse {
+            node_id: "node-7".into(),
+            max_volumes_per_node: 128,
+            accessible_topology: Some(Topology {
+                segments: BTreeMap::from([("topology.os/node".into(), "node-7".into())]),
+            }),
+        };
+        assert_eq!(
+            decode_node_get_info_resp(&encode_node_get_info_resp(&info)).unwrap(),
+            info
+        );
     }
 }

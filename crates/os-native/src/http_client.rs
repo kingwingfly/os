@@ -1,22 +1,29 @@
-//! Bounded HTTP/1.1 + RFC-6455 client WebSocket over `tokio::net::TcpStream` and native TLS 1.3
-//! (`tokio-rustls`) for `os-native` kubelet control-plane, OCI registry, overlay uplink, and
-//! remote-volume calls.
+//! Bounded HTTP/1.1 (`hyper`) + RFC-6455 client WebSocket (`tokio-tungstenite`) over
+//! `tokio::net::TcpStream` and native TLS 1.3 (`tokio-rustls`) for `os-native` kubelet
+//! control-plane, OCI registry, overlay uplink, and remote-volume calls.
 
-use crate::dev_backend::fill_os_random;
-use crate::seat_server::{
-    WS_HDR_LINE_MAX, WsEvent, WsFragState, read_bounded_line, ws_accept_key, ws_read_event,
-    ws_write_frame,
-};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64;
+use crate::seat_server::FRAME_TEXT_MAX;
+use bytes::Bytes;
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
+use http::header::{CONNECTION, CONTENT_LENGTH, HOST, HeaderName, HeaderValue};
+use http::{Method, Request};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper_util::rt::TokioIo;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::error::{Error as WsError, ProtocolError};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 pub const DEFAULT_HTTP_MAX_BODY: usize = 64 * 1024 * 1024;
 const MAX_HEADER_LINES: usize = 128;
@@ -180,87 +187,70 @@ impl ParsedHttpUrl {
             ));
         }
 
-        let (tls, rest) = if let Some(r) = raw.strip_prefix("http://") {
-            (false, r)
-        } else if let Some(r) = raw.strip_prefix("ws://") {
-            (false, r)
-        } else if let Some(r) = raw.strip_prefix("https://") {
-            (true, r)
-        } else if let Some(r) = raw.strip_prefix("wss://") {
-            (true, r)
-        } else {
-            return Err(format!(
-                "invalid URL '{raw}': expected http://, https://, ws://, or wss://"
-            ));
+        let parsed = url::Url::parse(raw).map_err(|e| format!("invalid URL '{raw}': {e}"))?;
+        let tls = match parsed.scheme() {
+            "http" | "ws" => false,
+            "https" | "wss" => true,
+            _ => {
+                return Err(format!(
+                    "invalid URL '{raw}': expected http://, https://, ws://, or wss://"
+                ));
+            }
         };
 
-        let (authority, path_and_query) = match rest.find(['/', '?']) {
-            Some(idx) => {
-                let auth = &rest[..idx];
-                let pq = &rest[idx..];
-                let pq = if pq.starts_with('/') {
-                    pq.to_string()
-                } else {
-                    format!("/{pq}")
-                };
-                (auth, pq)
-            }
-            None => (rest, "/".to_string()),
-        };
-        if authority.is_empty() {
+        let raw_authority = raw
+            .split_once("://")
+            .map(|(_, rest)| rest.split(['/', '?']).next().unwrap_or(""))
+            .unwrap_or("");
+        if raw_authority.is_empty() {
             return Err(format!("missing host in URL '{raw}'"));
         }
-        if authority.contains('@') {
+        if raw_authority.contains('@')
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
             return Err(format!("userinfo not permitted in URL '{raw}'"));
+        }
+        if parsed.port() == Some(0) {
+            return Err(format!("invalid port 0 in '{raw}'"));
         }
 
         let default_port = if tls { 443u16 } else { 80u16 };
-        let (host, port, host_header) = if let Some(after_lbr) = authority.strip_prefix('[') {
-            let close = after_lbr
-                .find(']')
-                .ok_or_else(|| format!("unterminated IPv6 host in '{raw}'"))?;
-            let ip = &after_lbr[..close];
-            if ip.is_empty() || ip.parse::<std::net::Ipv6Addr>().is_err() {
-                return Err(format!("invalid IPv6 host in '{raw}'"));
+        let port = parsed.port_or_known_default().unwrap_or(default_port);
+        let (host, host_header) = match parsed.host() {
+            Some(url::Host::Ipv6(ip)) => {
+                let hh = if port == default_port {
+                    format!("[{ip}]")
+                } else {
+                    format!("[{ip}]:{port}")
+                };
+                (ip.to_string(), hh)
             }
-            let tail = &after_lbr[close + 1..];
-            let port = if let Some(p) = tail.strip_prefix(':') {
-                p.parse::<u16>()
-                    .map_err(|_| format!("invalid port in '{raw}'"))?
-            } else if tail.is_empty() {
-                default_port
-            } else {
-                return Err(format!("invalid authority in '{raw}'"));
-            };
-            if port == 0 {
-                return Err(format!("invalid port 0 in '{raw}'"));
+            Some(url::Host::Ipv4(ip)) => {
+                let h = ip.to_string();
+                let hh = if port == default_port {
+                    h.clone()
+                } else {
+                    format!("{h}:{port}")
+                };
+                (h, hh)
             }
-            let hh = if port == default_port {
-                format!("[{ip}]")
-            } else {
-                format!("[{ip}]:{port}")
-            };
-            (ip.to_string(), port, hh)
-        } else if let Some((h, p)) = authority.rsplit_once(':') {
-            if h.is_empty() || h.contains(':') {
-                return Err(format!("invalid host in '{raw}'"));
+            Some(url::Host::Domain(d)) if !d.is_empty() => {
+                let h = d.to_string();
+                let hh = if port == default_port {
+                    h.clone()
+                } else {
+                    format!("{h}:{port}")
+                };
+                (h, hh)
             }
-            let port = p
-                .parse::<u16>()
-                .map_err(|_| format!("invalid port in '{raw}'"))?;
-            if port == 0 {
-                return Err(format!("invalid port 0 in '{raw}'"));
-            }
-            let hh = if port == default_port {
-                h.to_string()
-            } else {
-                format!("{h}:{port}")
-            };
-            (h.to_string(), port, hh)
-        } else {
-            (authority.to_string(), default_port, authority.to_string())
+            _ => return Err(format!("missing host in URL '{raw}'")),
         };
 
+        let path_and_query = match parsed.query() {
+            Some(q) => format!("{}?{q}", parsed.path()),
+            None => parsed.path().to_string(),
+        };
         let origin_scheme = if tls { "https" } else { "http" };
         let origin = format!("{origin_scheme}://{host_header}");
         Ok(Self {
@@ -425,14 +415,13 @@ impl HttpClient {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Result<HttpResponse, String> {
-        let mut req_head = String::with_capacity(256 + headers.len() * 48);
-        req_head.push_str(method);
-        req_head.push(' ');
-        req_head.push_str(&parsed.path_and_query);
-        req_head.push_str(" HTTP/1.1\r\n");
-        req_head.push_str("Host: ");
-        req_head.push_str(&parsed.host_header);
-        req_head.push_str("\r\nConnection: close\r\n");
+        let http_method = Method::from_bytes(method.as_bytes())
+            .map_err(|_| format!("invalid HTTP method {method:?}"))?;
+        let mut builder = Request::builder()
+            .method(http_method)
+            .uri(&parsed.path_and_query)
+            .header(HOST, &parsed.host_header)
+            .header(CONNECTION, "close");
 
         let mut has_content_length = false;
         for (k, v) in headers {
@@ -442,38 +431,29 @@ impl HttpClient {
             if k.eq_ignore_ascii_case("content-length") {
                 has_content_length = true;
             }
-            // Reject CR/LF header injection.
             if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
                 return Err("invalid CRLF in HTTP header".into());
             }
-            req_head.push_str(k);
-            req_head.push_str(": ");
-            req_head.push_str(v);
-            req_head.push_str("\r\n");
+            let name = HeaderName::from_bytes(k.as_bytes())
+                .map_err(|e| format!("invalid HTTP header name {k:?}: {e}"))?;
+            let val = HeaderValue::from_str(v)
+                .map_err(|e| format!("invalid HTTP header value for {k:?}: {e}"))?;
+            builder = builder.header(name, val);
         }
         if !has_content_length && (!body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH")) {
-            req_head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            builder = builder.header(CONTENT_LENGTH, body.len().to_string());
         }
-        req_head.push_str("\r\n");
+        let req = builder
+            .body(Full::new(Bytes::copy_from_slice(body)))
+            .map_err(|e| format!("build HTTP request: {e}"))?;
 
         let require_loopback = !parsed.tls
             && (self.require_loopback_cleartext
                 || is_loopback_host(&parsed.host)
                 || has_sensitive_auth_header(headers));
-        let mut stream = self.connect_stream(parsed, require_loopback).await?;
+        let stream = self.connect_stream(parsed, require_loopback).await?;
         let is_tls = matches!(stream, MaybeTlsStream::Tls(_));
-        let result = round_trip_http_stream(
-            &mut stream,
-            method,
-            req_head.as_bytes(),
-            body,
-            self.max_body_bytes,
-        )
-        .await;
-        if is_tls {
-            let _ = tokio::time::timeout(TLS_SHUTDOWN_TIMEOUT, stream.shutdown()).await;
-        }
-        result
+        round_trip_http_stream(stream, is_tls, method, req, self.max_body_bytes).await
     }
 
     /// Connect to an RFC-6455 WebSocket endpoint (`ws://` or `wss://`) with optional custom HTTP
@@ -497,28 +477,22 @@ impl HttpClient {
         parsed: &ParsedHttpUrl,
         extra_headers: &[(String, String)],
     ) -> Result<WsClientConn, String> {
-        let mut nonce = [0u8; 16];
-        fill_os_random(&mut nonce).map_err(|e| format!("WebSocket nonce: {e:?}"))?;
-        let key = B64.encode(nonce);
-        let mut req = format!(
-            "GET {} HTTP/1.1\r\n\
-             Host: {}\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Key: {key}\r\n\
-             Sec-WebSocket-Version: 13\r\n",
-            parsed.path_and_query, parsed.host_header
-        );
+        let scheme = if parsed.tls { "wss" } else { "ws" };
+        let ws_uri = format!("{scheme}://{}{}", parsed.host_header, parsed.path_and_query);
+        let mut req = ws_uri
+            .as_str()
+            .into_client_request()
+            .map_err(|e| format!("invalid WS request {ws_uri:?}: {e}"))?;
         for (k, v) in extra_headers {
             if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
                 return Err("invalid CRLF in WS header".into());
             }
-            req.push_str(k);
-            req.push_str(": ");
-            req.push_str(v);
-            req.push_str("\r\n");
+            let name = HeaderName::from_bytes(k.as_bytes())
+                .map_err(|e| format!("invalid WS header name {k:?}: {e}"))?;
+            let val = HeaderValue::from_str(v)
+                .map_err(|e| format!("invalid WS header value for {k:?}: {e}"))?;
+            req.headers_mut().append(name, val);
         }
-        req.push_str("\r\n");
 
         let require_loopback = !parsed.tls
             && (self.require_loopback_cleartext
@@ -528,247 +502,180 @@ impl HttpClient {
             .connect_stream(parsed, require_loopback)
             .await
             .map_err(|e| format!("ws {e}"))?;
-        let is_tls = matches!(stream, MaybeTlsStream::Tls(_));
-        let (r, mut w) = tokio::io::split(stream);
-        let mut reader = BufReader::new(r);
 
-        w.write_all(req.as_bytes())
+        let cfg = WebSocketConfig::default()
+            .max_message_size(Some(FRAME_TEXT_MAX))
+            .max_frame_size(Some(FRAME_TEXT_MAX));
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let wrapped = ShutdownableStream {
+            inner: stream,
+            shutdown_requested: Arc::clone(&shutdown_requested),
+        };
+        let (ws, _resp) = tokio_tungstenite::client_async_with_config(req, wrapped, Some(cfg))
             .await
-            .map_err(|e| format!("ws handshake write: {e}"))?;
-        w.flush()
-            .await
-            .map_err(|e| format!("ws handshake flush: {e}"))?;
-
-        let mut status_line = String::new();
-        let mut status_ok = false;
-        let mut accept_ok = false;
-        let mut saw_end = false;
-        let expected_accept = ws_accept_key(&key);
-        for i in 0..MAX_HEADER_LINES {
-            let Some(line) = read_bounded_line(&mut reader, WS_HDR_LINE_MAX)
-                .await
-                .map_err(|e| format!("ws handshake read: {e}"))?
-            else {
-                if is_tls {
-                    let _ = tokio::time::timeout(TLS_SHUTDOWN_TIMEOUT, w.shutdown()).await;
-                }
-                return Err("unexpected EOF in WS handshake response".into());
-            };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                saw_end = true;
-                break;
-            }
-            if i == 0 {
-                status_line = trimmed.to_string();
-                if trimmed.contains(" 101 ") || trimmed.ends_with(" 101") {
-                    status_ok = true;
-                }
-            } else if let Some((k, v)) = trimmed.split_once(':')
-                && k.eq_ignore_ascii_case("sec-websocket-accept")
-                && v.trim() == expected_accept
-            {
-                accept_ok = true;
-            }
-        }
-        if !saw_end || !status_ok || !accept_ok {
-            if is_tls {
-                let _ = tokio::time::timeout(TLS_SHUTDOWN_TIMEOUT, w.shutdown()).await;
-            }
-            return Err(format!("websocket upgrade rejected ({status_line})"));
-        }
+            .map_err(|e| format!("websocket upgrade rejected ({e})"))?;
 
         Ok(WsClientConn {
-            reader,
-            writer: w,
-            frag_buf: None,
+            inner: ws,
+            shutdown_requested,
         })
     }
 }
 
 async fn round_trip_http_stream(
-    stream: &mut MaybeTlsStream,
+    stream: MaybeTlsStream,
+    is_tls: bool,
     method: &str,
-    req_head: &[u8],
-    body: &[u8],
+    req: Request<Full<Bytes>>,
     max_body_bytes: usize,
 ) -> Result<HttpResponse, String> {
-    stream
-        .write_all(req_head)
+    let (mut sender, mut conn) = hyper::client::conn::http1::Builder::new()
+        .max_headers(MAX_HEADER_LINES)
+        .title_case_headers(true)
+        .handshake(TokioIo::new(stream))
         .await
-        .map_err(|e| format!("http write headers: {e}"))?;
-    if !body.is_empty() {
-        stream
-            .write_all(body)
-            .await
-            .map_err(|e| format!("http write body: {e}"))?;
-    }
-    stream
-        .flush()
-        .await
-        .map_err(|e| format!("http flush: {e}"))?;
+        .map_err(|e| format!("http1 handshake: {e}"))?;
 
-    let mut reader = BufReader::new(stream);
-    let status_line = read_bounded_line(&mut reader, WS_HDR_LINE_MAX)
-        .await
-        .map_err(|e| format!("http read status: {e}"))?
-        .ok_or_else(|| "unexpected EOF reading HTTP status line".to_string())?;
-    let mut parts = status_line.split_whitespace();
-    let _proto = parts
-        .next()
-        .ok_or_else(|| format!("malformed HTTP status line: {status_line:?}"))?;
-    let status_str = parts
-        .next()
-        .ok_or_else(|| format!("missing HTTP status code: {status_line:?}"))?;
-    let status = status_str
-        .parse::<u16>()
-        .map_err(|_| format!("invalid HTTP status code: {status_str:?}"))?;
-
-    let mut resp_headers: Vec<(String, String)> = Vec::new();
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    let mut saw_end = false;
-    for _ in 0..MAX_HEADER_LINES {
-        let Some(line) = read_bounded_line(&mut reader, WS_HDR_LINE_MAX)
-            .await
-            .map_err(|e| format!("http read header: {e}"))?
-        else {
-            break;
-        };
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            saw_end = true;
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_string();
-            let val = v.trim().to_string();
-            if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<usize>().ok();
-            } else if key.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
+    let mut conn_done: Option<Result<(), hyper::Error>> = None;
+    let resp_res = {
+        let send_fut = sender.send_request(req);
+        tokio::pin!(send_fut);
+        loop {
+            if conn_done.is_some() {
+                break send_fut.await;
             }
-            resp_headers.push((key, val));
-        }
-    }
-    if !saw_end {
-        return Err("HTTP response headers exceeded limit or truncated".into());
-    }
-
-    let resp_body =
-        if method.eq_ignore_ascii_case("HEAD") || matches!(status, 100..=199 | 204 | 304) {
-            Vec::new()
-        } else if chunked {
-            read_chunked_body(&mut reader, max_body_bytes).await?
-        } else if let Some(len) = content_length {
-            if len > max_body_bytes {
-                return Err(format!("HTTP body {len} exceeds max {max_body_bytes}"));
-            }
-            let mut buf = vec![0u8; len];
-            reader
-                .read_exact(&mut buf)
-                .await
-                .map_err(|e| format!("http read exact body: {e}"))?;
-            buf
-        } else {
-            read_to_eof_bounded(&mut reader, max_body_bytes).await?
-        };
-
-    Ok(HttpResponse {
-        status,
-        headers: resp_headers,
-        body: resp_body,
-    })
-}
-
-async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let Some(size_line) = read_bounded_line(reader, 1024)
-            .await
-            .map_err(|e| format!("http chunk size: {e}"))?
-        else {
-            return Err("unexpected EOF reading HTTP chunk size".into());
-        };
-        let hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex, 16)
-            .map_err(|_| format!("invalid HTTP chunk size: {hex:?}"))?;
-        if chunk_len == 0 {
-            // Drain optional trailing headers until blank line.
-            for _ in 0..32 {
-                let Some(line) = read_bounded_line(reader, WS_HDR_LINE_MAX)
-                    .await
-                    .map_err(|e| format!("http chunk trailer: {e}"))?
-                else {
-                    break;
-                };
-                if line.trim().is_empty() {
-                    break;
+            tokio::select! {
+                biased;
+                res = &mut send_fut => break res,
+                res = &mut conn => {
+                    conn_done = Some(res);
                 }
             }
-            break;
         }
-        if out.len().saturating_add(chunk_len) > max_bytes {
-            return Err(format!("chunked HTTP body exceeds max {max_bytes}"));
+    };
+
+    let result = match resp_res {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let resp_headers: Vec<(String, String)> = resp
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+                .collect();
+            if method.eq_ignore_ascii_case("HEAD") || matches!(status, 100..=199 | 204 | 304) {
+                Ok(HttpResponse {
+                    status,
+                    headers: resp_headers,
+                    body: Vec::new(),
+                })
+            } else if let Some(cl) = resp
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<usize>().ok())
+                && cl > max_body_bytes
+            {
+                Err(format!("HTTP body {cl} exceeds max {max_body_bytes}"))
+            } else {
+                let collect_fut = Limited::new(resp.into_body(), max_body_bytes).collect();
+                tokio::pin!(collect_fut);
+                let body_res = loop {
+                    if conn_done.is_some() {
+                        break collect_fut.await;
+                    }
+                    tokio::select! {
+                        biased;
+                        res = &mut collect_fut => break res,
+                        res = &mut conn => {
+                            conn_done = Some(res);
+                        }
+                    }
+                };
+                match body_res {
+                    Ok(collected) => Ok(HttpResponse {
+                        status,
+                        headers: resp_headers,
+                        body: collected.to_bytes().to_vec(),
+                    }),
+                    Err(err) => {
+                        if err.downcast_ref::<LengthLimitError>().is_some() {
+                            Err(format!("HTTP body exceeds max {max_body_bytes}"))
+                        } else {
+                            Err(format!("http read body: {err}"))
+                        }
+                    }
+                }
+            }
         }
-        let start = out.len();
-        out.resize(start + chunk_len, 0);
-        reader
-            .read_exact(&mut out[start..])
-            .await
-            .map_err(|e| format!("http chunk data: {e}"))?;
-        let mut crlf = [0u8; 2];
-        reader
-            .read_exact(&mut crlf)
-            .await
-            .map_err(|e| format!("http chunk crlf: {e}"))?;
+        Err(err) => Err(format!("http request: {err}")),
+    };
+
+    drop(sender);
+    let mut stream = conn.into_parts().io.into_inner();
+    if is_tls {
+        let _ = tokio::time::timeout(TLS_SHUTDOWN_TIMEOUT, stream.shutdown()).await;
     }
-    Ok(out)
+    result
 }
 
-async fn read_to_eof_bounded<R: tokio::io::AsyncRead + Unpin>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .await
-            .map_err(|e| format!("http read eof body: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > max_bytes {
-            return Err(format!("HTTP body exceeds max {max_bytes}"));
-        }
-        out.extend_from_slice(&buf[..n]);
+struct ShutdownableStream {
+    inner: MaybeTlsStream,
+    shutdown_requested: Arc<AtomicBool>,
+}
+
+impl AsyncRead for ShutdownableStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
     }
-    Ok(out)
+}
+
+impl AsyncWrite for ShutdownableStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Ready(Ok(())) => {
+                if this.shutdown_requested.load(Ordering::Acquire) {
+                    Pin::new(&mut this.inner).poll_shutdown(cx)
+                } else {
+                    Poll::Ready(Ok(()))
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
 }
 
 /// Active RFC-6455 client WebSocket connection (plain or TLS 1.3).
 pub struct WsClientConn {
-    reader: BufReader<tokio::io::ReadHalf<MaybeTlsStream>>,
-    writer: tokio::io::WriteHalf<MaybeTlsStream>,
-    frag_buf: Option<WsFragState>,
+    inner: WebSocketStream<ShutdownableStream>,
+    shutdown_requested: Arc<AtomicBool>,
 }
 
 /// Split reader half of a client WebSocket connection (for full-duplex text + binary pumping).
 pub struct WsClientReader {
-    reader: BufReader<tokio::io::ReadHalf<MaybeTlsStream>>,
-    frag_buf: Option<WsFragState>,
+    stream: SplitStream<WebSocketStream<ShutdownableStream>>,
 }
 
 /// Split writer half of a client WebSocket connection.
 pub struct WsClientWriter {
-    writer: tokio::io::WriteHalf<MaybeTlsStream>,
+    sink: SplitSink<WebSocketStream<ShutdownableStream>, Message>,
+    shutdown_requested: Arc<AtomicBool>,
 }
 
 /// High-level client WebSocket message event.
@@ -779,95 +686,140 @@ pub enum WsClientMessage {
     Close,
 }
 
+fn map_ws_err(err: WsError) -> Result<Option<WsClientMessage>, String> {
+    match err {
+        WsError::ConnectionClosed
+        | WsError::AlreadyClosed
+        | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => Ok(None),
+        other => Err(format!("ws read: {other}")),
+    }
+}
+
 impl WsClientReader {
     pub async fn recv_message(&mut self) -> Result<Option<WsClientMessage>, String> {
-        match ws_read_event(&mut self.reader, false, &mut self.frag_buf).await? {
-            Some(WsEvent::Text(s)) => Ok(Some(WsClientMessage::Text(s))),
-            Some(WsEvent::Binary(b)) => Ok(Some(WsClientMessage::Binary(b))),
-            Some(WsEvent::Ping(p)) => Ok(Some(WsClientMessage::Ping(p))),
-            Some(WsEvent::Close) => Ok(Some(WsClientMessage::Close)),
-            None => Ok(None),
+        loop {
+            match self.stream.next().await {
+                Some(Ok(Message::Text(s))) => return Ok(Some(WsClientMessage::Text(s.to_string()))),
+                Some(Ok(Message::Binary(b))) => return Ok(Some(WsClientMessage::Binary(b.to_vec()))),
+                Some(Ok(Message::Ping(p))) => return Ok(Some(WsClientMessage::Ping(p.to_vec()))),
+                Some(Ok(Message::Close(_))) => return Ok(Some(WsClientMessage::Close)),
+                Some(Ok(Message::Pong(_) | Message::Frame(_))) => continue,
+                Some(Err(e)) => return map_ws_err(e),
+                None => return Ok(None),
+            }
         }
     }
 }
 
 impl WsClientWriter {
     pub async fn send_text(&mut self, text: &str) -> Result<(), String> {
-        ws_write_frame(&mut self.writer, 0x1, text.as_bytes(), true).await
+        self.sink
+            .send(Message::Text(text.into()))
+            .await
+            .map_err(|e| format!("ws write: {e}"))
     }
 
     pub async fn send_binary(&mut self, data: &[u8]) -> Result<(), String> {
-        ws_write_frame(&mut self.writer, 0x2, data, true).await
+        self.sink
+            .send(Message::Binary(Bytes::copy_from_slice(data)))
+            .await
+            .map_err(|e| format!("ws write: {e}"))
     }
 
     pub async fn send_pong(&mut self, data: &[u8]) -> Result<(), String> {
-        ws_write_frame(&mut self.writer, 0xA, data, true).await
+        self.sink
+            .send(Message::Pong(Bytes::copy_from_slice(data)))
+            .await
+            .map_err(|e| format!("ws write: {e}"))
     }
 
     pub async fn close(&mut self) {
-        let _ = ws_write_frame(&mut self.writer, 0x8, &[], true).await;
-        let _ = tokio::time::timeout(TLS_SHUTDOWN_TIMEOUT, self.writer.shutdown()).await;
+        self.shutdown_requested.store(true, Ordering::Release);
+        let _ = tokio::time::timeout(TLS_SHUTDOWN_TIMEOUT, async {
+            let _ = self.sink.close().await;
+            let _ = self.sink.flush().await;
+        })
+        .await;
     }
 }
 
 impl WsClientConn {
     pub fn into_split(self) -> (WsClientReader, WsClientWriter) {
+        let (sink, stream) = self.inner.split();
         (
-            WsClientReader {
-                reader: self.reader,
-                frag_buf: self.frag_buf,
-            },
+            WsClientReader { stream },
             WsClientWriter {
-                writer: self.writer,
+                sink,
+                shutdown_requested: self.shutdown_requested,
             },
         )
     }
 
     pub async fn send_text(&mut self, text: &str) -> Result<(), String> {
-        ws_write_frame(&mut self.writer, 0x1, text.as_bytes(), true).await
+        self.inner
+            .send(Message::Text(text.into()))
+            .await
+            .map_err(|e| format!("ws write: {e}"))
     }
 
     pub async fn send_binary(&mut self, data: &[u8]) -> Result<(), String> {
-        ws_write_frame(&mut self.writer, 0x2, data, true).await
+        self.inner
+            .send(Message::Binary(Bytes::copy_from_slice(data)))
+            .await
+            .map_err(|e| format!("ws write: {e}"))
     }
 
     pub async fn recv_message(&mut self) -> Result<Option<WsClientMessage>, String> {
         loop {
-            match ws_read_event(&mut self.reader, false, &mut self.frag_buf).await? {
-                Some(WsEvent::Text(s)) => return Ok(Some(WsClientMessage::Text(s))),
-                Some(WsEvent::Binary(b)) => return Ok(Some(WsClientMessage::Binary(b))),
-                Some(WsEvent::Ping(p)) => {
-                    let _ = ws_write_frame(&mut self.writer, 0xA, &p, true).await;
+            match self.inner.next().await {
+                Some(Ok(Message::Text(s))) => return Ok(Some(WsClientMessage::Text(s.to_string()))),
+                Some(Ok(Message::Binary(b))) => return Ok(Some(WsClientMessage::Binary(b.to_vec()))),
+                Some(Ok(Message::Ping(p))) => {
+                    let _ = self.inner.send(Message::Pong(p)).await;
                 }
-                Some(WsEvent::Close) | None => return Ok(None),
+                Some(Ok(Message::Pong(_) | Message::Frame(_))) => continue,
+                Some(Ok(Message::Close(_))) | None => return Ok(None),
+                Some(Err(e)) => return map_ws_err(e),
             }
         }
     }
 
     pub async fn recv_text(&mut self) -> Result<Option<String>, String> {
         loop {
-            match ws_read_event(&mut self.reader, false, &mut self.frag_buf).await? {
-                Some(WsEvent::Text(s)) => return Ok(Some(s)),
-                Some(WsEvent::Binary(_)) => continue,
-                Some(WsEvent::Ping(p)) => {
-                    let _ = ws_write_frame(&mut self.writer, 0xA, &p, true).await;
+            match self.inner.next().await {
+                Some(Ok(Message::Text(s))) => return Ok(Some(s.to_string())),
+                Some(Ok(Message::Binary(_) | Message::Pong(_) | Message::Frame(_))) => continue,
+                Some(Ok(Message::Ping(p))) => {
+                    let _ = self.inner.send(Message::Pong(p)).await;
                 }
-                Some(WsEvent::Close) | None => return Ok(None),
+                Some(Ok(Message::Close(_))) | None => return Ok(None),
+                Some(Err(e)) => match map_ws_err(e)? {
+                    None => return Ok(None),
+                    Some(_) => continue,
+                },
             }
         }
     }
 
     pub async fn close(&mut self) {
-        let _ = ws_write_frame(&mut self.writer, 0x8, &[], true).await;
-        let _ = tokio::time::timeout(TLS_SHUTDOWN_TIMEOUT, self.writer.shutdown()).await;
+        self.shutdown_requested.store(true, Ordering::Release);
+        let _ = tokio::time::timeout(TLS_SHUTDOWN_TIMEOUT, async {
+            let _ = self.inner.close(None).await;
+            let _ = self.inner.get_mut().inner.shutdown().await;
+        })
+        .await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::seat_server::{
+        WS_HDR_LINE_MAX, WsEvent, read_bounded_line, ws_accept_key, ws_read_event, ws_write_frame,
+    };
     use crate::tls::test_certs::loopback_ml_dsa_87_bundle;
     use crate::tls::{os_strict_server_config, os_strict_tls_config};
+    use tokio::io::{AsyncReadExt, BufReader};
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
 
@@ -1242,6 +1194,86 @@ mod tests {
                 res.expect("server must observe clean TLS close_notify (not UnexpectedEof)"),
                 0,
                 "case {idx}: expected clean EOF after close_notify"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wss_client_sends_tls_close_notify_on_unsplit_and_split_close() {
+        let bundle = loopback_ml_dsa_87_bundle();
+        let srv_cfg =
+            os_strict_server_config(bundle.leaf_chain.clone(), bundle.clone_key()).unwrap();
+        let acceptor = TlsAcceptor::from(srv_cfg);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let srv = tokio::spawn(async move {
+            let mut eof_results = Vec::new();
+            for _ in 0..2 {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(sock).await.unwrap();
+                let mut reader = BufReader::new(&mut tls);
+                let mut ws_key = String::new();
+                loop {
+                    let line = read_bounded_line(&mut reader, WS_HDR_LINE_MAX)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let t = line.trim();
+                    if t.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = t.split_once(':')
+                        && k.eq_ignore_ascii_case("sec-websocket-key")
+                    {
+                        ws_key = v.trim().to_string();
+                    }
+                }
+                let accept = ws_accept_key(&ws_key);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                reader.get_mut().write_all(resp.as_bytes()).await.unwrap();
+                reader.get_mut().flush().await.unwrap();
+
+                let mut frag = None;
+                let evt = ws_read_event(&mut reader, true, &mut frag).await.unwrap();
+                assert!(matches!(evt, Some(WsEvent::Close)));
+
+                // Drain until TLS close_notify (clean Ok(0), not UnexpectedEof).
+                let mut eof_buf = [0u8; 8];
+                let eof_res = reader.read(&mut eof_buf).await;
+                eof_results.push(eof_res);
+                let _ = reader.into_inner().shutdown().await;
+            }
+            eof_results
+        });
+
+        let client = HttpClient::default()
+            .with_tls_config(os_strict_tls_config(bundle.root_store()).unwrap());
+
+        // Case 0: unsplit WsClientConn::close()
+        let mut ws_unsplit = client
+            .connect_ws(&format!("wss://127.0.0.1:{port}/unsplit"), &[])
+            .await
+            .expect("wss unsplit connect");
+        ws_unsplit.close().await;
+
+        // Case 1: split WsClientWriter::close()
+        let ws_split = client
+            .connect_ws(&format!("wss://127.0.0.1:{port}/split"), &[])
+            .await
+            .expect("wss split connect");
+        let (_reader, mut writer) = ws_split.into_split();
+        writer.close().await;
+
+        let eof_results = srv.await.unwrap();
+        assert_eq!(eof_results.len(), 2);
+        for (idx, res) in eof_results.into_iter().enumerate() {
+            assert_eq!(
+                res.expect("server must observe clean TLS close_notify on WSS close"),
+                0,
+                "wss case {idx}: expected clean EOF after close_notify"
             );
         }
     }
