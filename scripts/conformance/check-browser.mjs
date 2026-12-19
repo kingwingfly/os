@@ -9,7 +9,7 @@ import { join, resolve, relative, posix, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { launchBrowser } from './cdp.mjs';
 import { run } from './common.mjs';
-import { mountHandle, browserOptions, directoryProfile } from './fixtures.mjs';
+import { captureDirectoryDrop, mountHandle, browserOptions, directoryProfile } from './fixtures.mjs';
 import { ShutdownScope } from '../process.mjs';
 import { defaultDistDir } from '../paths.mjs';
 const repoRoot=fileURLToPath(new URL('../..',import.meta.url));
@@ -249,21 +249,38 @@ if(isMain) {
     await checkWasmAssetSizes();
     const dir=await mkdtemp(join(tmpdir(),'conformance-drop-'));scope.add('fixture',()=>rm(dir,{recursive:true,force:true}));
     const source=join(dir,'source');await mkdir(source);
+    const ungranted=join(dir,'ungranted');await mkdir(ungranted);
     await writeFile(join(source,'source.txt'),'unchanged');
     const server=await scope.acquire('HTTP listener',()=>new Promise(resolve=>{const s=createServer((_req,res)=>res.end('<!doctype html><title>Drop fixture</title>'));s.listen(0,'127.0.0.1',()=>resolve(s));}),s=>new Promise(resolve=>s.close(resolve)));
-    const profile=await directoryProfile(join(dir,'profile'));
+    const origin='http://127.0.0.1:'+server.address().port;
+    const profile=await directoryProfile(join(dir,'profile'),{origin,paths:[source]});
     const browser=await scope.acquire('browser',()=>launchBrowser(browserOptions({userDataDir:profile})),b=>b.close());
-    const page=await browser.newPage();await page.navigate('http://127.0.0.1:'+server.address().port);
+    const page=await browser.newPage();await page.navigate(origin);
     await page.evaluate(()=>{
       window.uploads=0;window.bubbled=0;
       // Register the application-style listener before the fixture, as in OS.
       addEventListener('drop',event=>{window.bubbled++;if(event.dataTransfer.files.length)dispatchEvent(new Event('os-files'));});
       addEventListener('os-files',()=>{window.uploads++;});
     });
+    // Negative control: an ungranted sibling directory MUST NOT inherit readwrite permission.
+    await page.evaluate(captureDirectoryDrop);
+    try {
+      await page.dispatchDragFiles(500,300,[ungranted]);
+      const ungrantedResult=await page.evaluate(async()=>{
+        const handle=await window.conformanceHandle;
+        return {kind:handle.kind,permission:await handle.queryPermission({mode:'readwrite'}),uploads:window.uploads,bubbled:window.bubbled};
+      });
+      assert.equal(ungrantedResult.kind,'directory');
+      assert.notEqual(ungrantedResult.permission,'granted','ungranted directory must not receive readwrite grant');
+      assert.equal(ungrantedResult.uploads,0);
+      assert.equal(ungrantedResult.bubbled,0);
+    } finally {
+      await page.evaluate(()=>{document.getElementById('os-conformance-drop-shield')?.remove();}).catch(()=>{});
+    }
     await mountHandle(page,source);
     const result=await page.evaluate(async()=>({kind:window.conformanceHandle.kind,permission:await window.conformanceHandle.queryPermission({mode:'readwrite'}),uploads:window.uploads,bubbled:window.bubbled}));
     assert.deepEqual(result,{kind:'directory',permission:'granted',uploads:0,bubbled:0});
     assert.equal(await readFile(join(source,'source.txt'),'utf8'),'unchanged');
-    console.log('Chromium CDP drop acquired a real directory handle without triggering upload or bubbling handlers.');
+    console.log('Chromium CDP drop acquired a real directory handle without triggering upload or bubbling handlers (and kept ungranted sibling directory gated).');
   } catch(error) {failure=error;throw error;} finally {const errors=await scope.close();if(errors.length&&!failure)throw new AggregateError(errors.map(e=>e.error),'browser gate cleanup');}
 }

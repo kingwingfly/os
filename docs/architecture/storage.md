@@ -18,15 +18,15 @@ All filesystems implement the portable Rust `vfs::Filesystem` trait (`crates/vfs
 
 ## 2. Immutable Images (`ImageFs`) & `OverlayFs`
 
-- **`ImageFs` (`crates/image`, `crates/pqc-verify`, `crates/vfs/src/fs/imagefs.rs`)**: Serves `Initramfs`, `RootTemplate`, `Base` (`/usr`), `Sysext` (`/usr`, `/opt`), and `Confext` (`/etc`).
-  - Enforces mandatory **dual PQC signatures** (`ML-DSA-87` + `SLH-DSA-SHA2-256s` over identical canonical bytes across release, image, OCI artifact, kernel, catalog DDI, delegation, and trust-rotation manifests) and per-chunk SHA-384. `official_public` catalog DDIs additionally require an offline cold-root delegation rooted in pinned `OS_IMAGE_TRUST_SHA384`.
+- **`ImageFs` & Package Bundles (`crates/image`, `crates/package`, `crates/pqc-verify`, `crates/vfs/src/fs/imagefs.rs`)**: `ImageFs` serves `Initramfs`, `RootTemplate`, `Base` (`/usr`), `Sysext` (`/usr`, `/opt`), and `Confext` (`/etc`); `crates/package` (`pacman` / `pacstrap`) verifies and stages dual-signed `DdiKind::App` bundles with read-only `nodev,nosuid` isolation descriptors.
+  - Enforces mandatory **dual PQC signatures** (`ML-DSA-87` + `SLH-DSA-SHA2-256s` over identical canonical bytes across release, image, OCI artifact, kernel, catalog DDI, package repository index, delegation, and trust-rotation manifests) and per-chunk SHA-384. `official_public` catalog DDIs additionally require an offline cold-root delegation rooted in pinned `OS_IMAGE_TRUST_SHA384`.
 - **`OverlayFs` (`crates/vfs/src/fs/overlayfs.rs`, `/dev/ext-ctl`)**:
   - Stacks ordered RO lowers (`<= 64` lowers, max depth `2`) with optional ephemeral `tmpfs` upperdir/workdir (strictly under `systemd.volatile=yes`). `OverlayFs::new_ro` enforces `ceiling_rdonly = true` (`EROFS` on writes).
   - Handles both `CharDevice("0:0")` / `trusted.overlay.opaque` and OCI `.wh.<name>` / `.wh..wh..opq` whiteouts (hidden from callers), atomic 64 KiB copy-up, open-fd redirection, and `locked_base_paths` (`/etc/os-release`, `/usr/lib/os-release`, `/etc/initrd-release`, `/usr/lib/initrd-release`, `/etc/os-trust`, `/etc/os/homed-keys`).
 
 ## 3. UEFI GPT, Virtual Block/Loop Devices, & LUKS2 Tokens
 
-- **Pure-Rust UEFI GPT (`crates/cowfs/src/gpt.rs`, `crates/os-native/src/gpt_disk.rs`)**: Protective MBR, Primary/Backup `"EFI PART"` headers + 128-entry CRC32 arrays, 1 MiB alignment, UAPI DPS Type GUIDs, and attribute bits (`FACTORY_RESET` 59, `READ_ONLY` 60, `NO_AUTO` 63). `SliceBlockBacking` mounts `BlockStore` directly over GPT slices with online `grow_to` via `systemd-repart`.
+- **Pure-Rust UEFI GPT & Partitioning Tools (`crates/cowfs/src/gpt.rs`, `crates/os-native/src/gpt_disk.rs`)**: Protective MBR, Primary/Backup `"EFI PART"` headers + 128-entry CRC32 arrays, 1 MiB alignment, UAPI DPS Type GUIDs, and attribute bits (`FACTORY_RESET` 59, `READ_ONLY` 60, `NO_AUTO` 63). `SliceBlockBacking` mounts `BlockStore` directly over GPT slices with online `grow_to` via `systemd-repart`. Interactive and scripted storage CLI tools include `lsblk`, `fdisk`, `cfdisk`, `mkfs.fat` (FAT32 ESP, `>= 33 MiB`), `mkfs.cowfs`, and `btrfs` (subvolume/snapshot/filesystem interface over `os-cowfs`).
 - **`/dev/vdN` & `/dev/loopN`**: Managed `os-cowfs` / raw LBA block devices (`VBLK_IOCTL_PAYLOAD_MAX = 10 MiB`) and dynamic file-backed loop devices (`/dev/loop-control`).
 - **LUKS2 & `dm-crypt` (`/dev/mapper/control`, `crates/luks2`, `crates/vfs/src/drivers/dmcrypt.rs`)**:
   - Strictly enforces 512-bit `aes-xts-plain64`, SHA-512 AF-split/PBKDF2, and Argon2id default (`32 MiB`, 4 iters, 1 thread). Kernel `DmCryptRegistry` retains active keys strictly in memory against pinned `FileRef`s and zeroizes on removal (`/sys/block/dm-N` exposes non-secret status).
@@ -54,4 +54,4 @@ All filesystems implement the portable Rust `vfs::Filesystem` trait (`crates/vfs
 
 `crates/vfs/src/` mirrors Linux (`vfs`/`mount`/`namespace`/`walk`, `fs/`, `drivers/`, `net/unix_sock`) with exact Linux `f_type` magics and `/proc/filesystems` registration:
 - **Mountable**: `overlay`, `proc` (`/proc/{filesystems,mounts,cmdline,uptime,version,meminfo,cpuinfo,stat,loadavg,sys/kernel/*,<pid>/*}`), `sysfs` (`/sys/{block,bus/virtio,class,devices/virtual,fs,kernel}` over `kernfs`), `cgroup2` (`/sys/fs/cgroup`), `devtmpfs` (`/dev`), `devpts` (`/dev/pts`), `tmpfs`/`ramfs` (including RO `/.extra` & `/run/credentials/<unit>/`), `mqueue` (`/dev/mqueue`), `securityfs` (`/sys/kernel/security`), and root-only `debugfs` (`/sys/kernel/debug`).
-- **Kernel-internal (`kern_mount`, never in `/proc/mounts`, `mount(2)` → `ENODEV`)**: `pipefs`, `sockfs`, `nsfs` (`/proc/<pid>/ns/*`), and `anon_inodefs` (`eventfd`, `timerfd`, `signalfd`, `epoll`, `pidfd`).
+- **Kernel-internal (`kern_mount`, never in `/proc/mounts`, `mount(2)` → `ENODEV`)**: `pipefs`, `sockfs`, `nsfs` (`/proc/<pid>/ns/*`), and `anon_inodefs` (`eventfd`, `timerfd`, `signalfd`, `epoll`, `pidfd`, `io_uring`).

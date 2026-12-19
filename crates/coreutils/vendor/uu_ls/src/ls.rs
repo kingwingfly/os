@@ -59,6 +59,70 @@ use config::{Dereference, Files, Sort};
 use dired::DiredOutput;
 use display::{display_items, display_size, should_display, show_dir_name};
 
+fn format_ls_io_error(path: &Path, err: &std::io::Error) -> String {
+    let translated = |key: &str, msg: String, fallback: String| {
+        if msg == key { fallback } else { msg }
+    };
+    #[cfg(target_os = "wasi")]
+    const EPERM_RAW: i32 = 63;
+    #[cfg(not(target_os = "wasi"))]
+    const EPERM_RAW: i32 = 1;
+    #[cfg(target_os = "wasi")]
+    const EBADF_RAW: i32 = 8;
+    #[cfg(not(target_os = "wasi"))]
+    const EBADF_RAW: i32 = 9;
+
+    match err.kind() {
+        ErrorKind::NotADirectory => translated(
+            "ls-error-not-directory",
+            translate!("ls-error-not-directory", "path" => path.quote()),
+            format!("cannot access {}: Not a directory", path.quote()),
+        ),
+        ErrorKind::NotFound => translated(
+            "ls-error-cannot-access-no-such-file",
+            translate!("ls-error-cannot-access-no-such-file", "path" => path.quote()),
+            format!("cannot access {}: No such file or directory", path.quote()),
+        ),
+        ErrorKind::PermissionDenied => match err.raw_os_error() {
+            Some(EPERM_RAW) => translated(
+                "ls-error-cannot-access-operation-not-permitted",
+                translate!("ls-error-cannot-access-operation-not-permitted", "path" => path.quote()),
+                format!("cannot access {}: Operation not permitted", path.quote()),
+            ),
+            _ => {
+                if path.is_dir() {
+                    translated(
+                        "ls-error-cannot-open-directory-permission-denied",
+                        translate!("ls-error-cannot-open-directory-permission-denied", "path" => path.quote()),
+                        format!("cannot open directory {}: Permission denied", path.quote()),
+                    )
+                } else {
+                    translated(
+                        "ls-error-cannot-access-permission-denied",
+                        translate!("ls-error-cannot-access-permission-denied", "path" => path.quote()),
+                        format!("cannot access {}: Permission denied", path.quote()),
+                    )
+                }
+            }
+        },
+        _ => {
+            if err.raw_os_error() == Some(EBADF_RAW) {
+                translated(
+                    "ls-error-cannot-open-directory-bad-descriptor",
+                    translate!("ls-error-cannot-open-directory-bad-descriptor", "path" => path.quote()),
+                    format!("cannot open directory {}: Bad file descriptor", path.quote()),
+                )
+            } else {
+                translated(
+                    "ls-error-unknown-io-error",
+                    translate!("ls-error-unknown-io-error", "path" => path.quote(), "error" => format!("{err:?}")),
+                    format!("cannot access {}: {err}", path.quote()),
+                )
+            }
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 enum LsError {
     #[error("{}", translate!("ls-error-invalid-line-width", "width" => format!("'{_0}'")))]
@@ -70,23 +134,7 @@ enum LsError {
     #[error("{}: {}", translate!("common-write-error"), strip_errno(.0))]
     WriteError(std::io::Error),
 
-    #[error("{}", match .1.kind() {
-		ErrorKind::NotADirectory => translate!("ls-error-not-directory", "path" => .0.quote()),
-        ErrorKind::NotFound => translate!("ls-error-cannot-access-no-such-file", "path" => .0.quote()),
-        ErrorKind::PermissionDenied => match .1.raw_os_error().unwrap_or(1) {
-            1 => translate!("ls-error-cannot-access-operation-not-permitted", "path" => .0.quote()),
-            _ => if .0.is_dir() {
-                translate!("ls-error-cannot-open-directory-permission-denied", "path" => .0.quote())
-            } else {
-                translate!("ls-error-cannot-access-permission-denied", "path" => .0.quote())
-            },
-        },
-        _ => if 9 == .1.raw_os_error().unwrap_or(1) {
-            translate!("ls-error-cannot-open-directory-bad-descriptor", "path" => .0.quote())
-        } else {
-            translate!("ls-error-unknown-io-error", "path" => .0.quote(), "error" => format!("{:?}", .1))
-        },
-    })]
+    #[error("{}", format_ls_io_error(.0, .1))]
     IOErrorContext(PathBuf, std::io::Error, bool),
 
     #[error("{}", translate!("ls-error-invalid-block-size", "size" => format!("'{_0}'")))]

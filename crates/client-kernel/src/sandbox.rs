@@ -1929,6 +1929,7 @@ impl CgroupBridge for SandboxCgroupBridge {
         Ok(CgroupDirInfo {
             path: snap.path,
             owner_uid: snap.owner_uid,
+            owner_gid: snap.owner_gid,
             controllers: snap.controllers,
             pids_current: snap.pids_current,
             pids_max: snap.pids_max,
@@ -2015,6 +2016,16 @@ impl CgroupBridge for SandboxCgroupBridge {
     }
 
     fn attach_pid(&self, _cred: &Cred, _pid: u32, _path: &str) -> vfs::Result<()> {
+        Err(Errno::EROFS)
+    }
+
+    fn chown_cgroup(
+        &self,
+        _cred: &Cred,
+        _path: &str,
+        _uid: Option<u32>,
+        _gid: Option<u32>,
+    ) -> vfs::Result<()> {
         Err(Errno::EROFS)
     }
 }

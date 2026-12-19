@@ -263,7 +263,7 @@ fn try_forward_to_existing(uid: u32, tab: Option<&str>) -> Result<bool, Errno> {
     let mut bytes = serde_json::to_vec(&req).map_err(|_| Errno::EINVAL)?;
     bytes.push(b'\n');
     send_all(&stream, &bytes)?;
-    let _ = read_json_line(&stream, 2_000);
+    let _ = read_json_line(&stream, 5_000);
     let _ = send_desktop_action(uid, &json!({ "op": "focus_app", "app_id": "sysmon" }));
     Ok(true)
 }
@@ -663,6 +663,13 @@ enum PendingSeatReq {
     Clipboard(String),
 }
 
+struct PendingControlPeer {
+    stream: UnixStream,
+    rx: Vec<u8>,
+    tx: Option<(Vec<u8>, usize)>,
+    accepted_at: Instant,
+}
+
 struct SysmonApp {
     seat: SeatConn,
     surface_id: SurfaceId,
@@ -677,6 +684,7 @@ struct SysmonApp {
     startup_retries: u8,
     pending_unit_settle: Option<(String, UnitActionKind, Instant, u8)>,
     ctrl_listener: Option<UnixListener>,
+    ctrl_peers: Vec<PendingControlPeer>,
     ctrl_path: Option<String>,
     ctrl_ino: Option<u64>,
     pending_events: VecDeque<ClientEvent>,
@@ -1175,84 +1183,145 @@ impl SysmonApp {
         Ok(())
     }
 
-    fn service_control_socket(&mut self) -> Result<(), Errno> {
-        let Some(ref listener) = self.ctrl_listener else {
-            return Ok(());
-        };
-        let mut accepted = Vec::new();
-        for _ in 0..MAX_CONTROL_PEERS_PER_TICK {
-            match listener.accept_flags(SOCK_CLOEXEC | SOCK_NONBLOCK) {
-                Ok(pair) => accepted.push(pair),
-                Err(Errno::EAGAIN | Errno::EINTR) => break,
-                Err(_) => break,
-            }
-        }
-        for (stream, peer) in accepted {
-            if peer.uid != self.uid && peer.uid != 0 {
-                continue;
-            }
-            let mut raw = Vec::new();
-            let mut buf = [0u8; 1024];
-            let deadline = Instant::now() + Duration::from_millis(50);
-            while Instant::now() < deadline && raw.len() < MAX_CONTROL_LINE_BYTES {
-                if raw.contains(&b'\n') {
-                    break;
+    fn dispatch_control_line(&mut self, line: &[u8]) -> SysmonControlReply {
+        match serde_json::from_slice::<SysmonControlReq>(line) {
+            Ok(SysmonControlReq::Focus { tab }) => {
+                if let Some(t) = tab {
+                    self.core.select_tab_raw(&t);
                 }
-                match stream.recv(&mut buf, MSG_DONTWAIT) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let take = n.min(MAX_CONTROL_LINE_BYTES - raw.len());
-                        raw.extend_from_slice(&buf[..take]);
-                    }
-                    Err(Errno::EAGAIN | Errno::EINTR) => {
-                        poll_fds(&[stream.as_raw_fd()], &[], 5);
-                    }
-                    Err(_) => break,
-                }
-            }
-            let line = raw
-                .iter()
-                .position(|&b| b == b'\n')
-                .map(|nl| &raw[..nl])
-                .unwrap_or(&raw);
-            let reply = match serde_json::from_slice::<SysmonControlReq>(line) {
-                Ok(SysmonControlReq::Focus { tab }) => {
-                    if let Some(t) = tab {
-                        self.core.select_tab_raw(&t);
-                    }
-                    self.refresh_all();
-                    let _ = self.push_snapshot();
-                    SysmonControlReply {
-                        ok: true,
-                        tab: Some(self.core.tab.as_str().to_owned()),
-                        error: None,
-                    }
-                }
-                Ok(SysmonControlReq::Refresh { .. }) => {
-                    self.refresh_all();
-                    let _ = self.push_snapshot();
-                    SysmonControlReply {
-                        ok: true,
-                        tab: Some(self.core.tab.as_str().to_owned()),
-                        error: None,
-                    }
-                }
-                Ok(SysmonControlReq::Status {}) => SysmonControlReply {
+                // Push the tab transition immediately before running the full Varlink refresh
+                // so callers observe prompt tab switching even while refresh_all queries 8 sockets.
+                let _ = self.push_snapshot();
+                let _ = self.seat.flush();
+                self.refresh_all();
+                let _ = self.push_snapshot();
+                SysmonControlReply {
                     ok: true,
                     tab: Some(self.core.tab.as_str().to_owned()),
                     error: None,
-                },
-                Err(_) => SysmonControlReply {
-                    ok: false,
-                    tab: None,
-                    error: Some("invalid control request".to_owned()),
-                },
-            };
-            if let Ok(mut out) = serde_json::to_vec(&reply) {
-                out.push(b'\n');
-                let _ = send_all(&stream, &out);
+                }
+            }
+            Ok(SysmonControlReq::Refresh { .. }) => {
+                self.refresh_all();
+                let _ = self.push_snapshot();
+                SysmonControlReply {
+                    ok: true,
+                    tab: Some(self.core.tab.as_str().to_owned()),
+                    error: None,
+                }
+            }
+            Ok(SysmonControlReq::Status {}) => SysmonControlReply {
+                ok: true,
+                tab: Some(self.core.tab.as_str().to_owned()),
+                error: None,
+            },
+            Err(_) => SysmonControlReply {
+                ok: false,
+                tab: None,
+                error: Some("invalid control request".to_owned()),
+            },
+        }
+    }
+
+    fn service_control_socket(&mut self) -> Result<(), Errno> {
+        const CONTROL_PEER_TIMEOUT: Duration = Duration::from_millis(1_000);
+        if let Some(ref listener) = self.ctrl_listener {
+            while self.ctrl_peers.len() < MAX_CONTROL_PEERS_PER_TICK {
+                match listener.accept_flags(SOCK_CLOEXEC | SOCK_NONBLOCK) {
+                    Ok((stream, peer)) => {
+                        if peer.uid == self.uid || peer.uid == 0 {
+                            self.ctrl_peers.push(PendingControlPeer {
+                                stream,
+                                rx: Vec::new(),
+                                tx: None,
+                                accepted_at: Instant::now(),
+                            });
+                        }
+                    }
+                    Err(Errno::EAGAIN | Errno::EINTR) => break,
+                    Err(_) => break,
+                }
             }
         }
+        if self.ctrl_peers.is_empty() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let peers = std::mem::take(&mut self.ctrl_peers);
+        let mut remaining = Vec::with_capacity(peers.len());
+        let mut buf = [0u8; 1024];
+        for mut peer in peers {
+            if now.duration_since(peer.accepted_at) >= CONTROL_PEER_TIMEOUT {
+                continue;
+            }
+            if peer.tx.is_none() {
+                let mut eof = false;
+                let mut fatal = false;
+                while peer.rx.len() < MAX_CONTROL_LINE_BYTES && !peer.rx.contains(&b'\n') {
+                    match peer.stream.recv(&mut buf, MSG_DONTWAIT) {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            let take = n.min(MAX_CONTROL_LINE_BYTES - peer.rx.len());
+                            peer.rx.extend_from_slice(&buf[..take]);
+                        }
+                        Err(Errno::EAGAIN | Errno::EINTR) => break,
+                        Err(_) => {
+                            fatal = true;
+                            break;
+                        }
+                    }
+                }
+                if fatal {
+                    continue;
+                }
+                let complete = peer.rx.contains(&b'\n')
+                    || eof
+                    || peer.rx.len() >= MAX_CONTROL_LINE_BYTES;
+                if !complete {
+                    remaining.push(peer);
+                    continue;
+                }
+                if peer.rx.is_empty() && eof {
+                    continue;
+                }
+                let line_len = peer
+                    .rx
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .unwrap_or(peer.rx.len());
+                let reply = self.dispatch_control_line(&peer.rx[..line_len]);
+                if let Ok(mut out) = serde_json::to_vec(&reply) {
+                    out.push(b'\n');
+                    peer.tx = Some((out, 0));
+                } else {
+                    continue;
+                }
+            }
+            if let Some((ref out, ref mut off)) = peer.tx {
+                let mut keep = false;
+                while *off < out.len() {
+                    match peer
+                        .stream
+                        .send(&out[*off..], MSG_DONTWAIT | MSG_NOSIGNAL)
+                    {
+                        Ok(0) => break,
+                        Ok(n) => *off += n,
+                        Err(Errno::EAGAIN | Errno::EINTR) => {
+                            keep = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if keep && *off < out.len() {
+                    remaining.push(peer);
+                }
+            }
+        }
+        self.ctrl_peers = remaining;
         Ok(())
     }
 
@@ -1366,6 +1435,13 @@ impl SysmonApp {
             let mut write_fds = Vec::new();
             if self.seat.has_pending_writes() {
                 write_fds.push(self.seat.fd());
+            }
+            for peer in &self.ctrl_peers {
+                if peer.tx.is_some() {
+                    write_fds.push(peer.stream.as_raw_fd());
+                } else {
+                    read_fds.push(peer.stream.as_raw_fd());
+                }
             }
             poll_fds(&read_fds, &write_fds, 100);
         }
@@ -1495,6 +1571,7 @@ fn run() -> Result<(), Errno> {
         startup_retries: 0,
         pending_unit_settle: None,
         ctrl_listener,
+        ctrl_peers: Vec::new(),
         ctrl_path,
         ctrl_ino,
         pending_events: VecDeque::new(),

@@ -801,6 +801,7 @@ impl<'a> Page<'a> {
                         );
                         if setup_res.is_ok()
                             && let Err(err) = resume_res
+                            && !matches!(err, CdpError::Protocol { code: -32001, .. })
                             && let Some(state) = observer.upgrade()
                         {
                             let mut state = state.lock().unwrap();
@@ -813,6 +814,7 @@ impl<'a> Page<'a> {
                         }
                     }
                     if let Err(err) = setup_res
+                        && !matches!(err, CdpError::Protocol { code: -32001, .. })
                         && let Some(state) = observer.upgrade()
                     {
                         let mut state = state.lock().unwrap();

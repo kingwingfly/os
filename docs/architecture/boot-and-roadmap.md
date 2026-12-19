@@ -33,10 +33,11 @@ Implemented in `crates/client-kernel/src/{cloud_session,boot_stage,linux_boot,ex
 - **Stage 2 `systemd-soft-reboot`**: `BOOT_IOC_SOFT_REBOOT_PREPARE` verifies candidate `uki_sha384` + `initrd_sha384` equality (`EXDEV` on mismatch) and stages `/run/nextroot`. After reverse unit stop, PID 1 calls `BOOT_IOC_SOFT_REBOOT_EXEC`, swaps `/` preserving runtime/data mounts, increments `/run/os/soft-reboot-count`, and re-execs `/usr/bin/init` (restarting the browser GUI seamlessly without reloading the tab).
 - **Cryptographic factory reset (`systemd-factory-reset`)**: `BOOT_IOC_FACTORY_RESET` (`confirm == "FACTORY-RESET"`) shreds local `/var` LUKS2/CowFS (and optional Cloud `/var` via `Operation::FactoryResetVolume`) while preserving out-of-`/var` `security-state` and `next_attempt_id`.
 
-## 2. Declarative Partitioning (`systemd-repart`) & Updates (`updatectl`)
+## 2. Partitioning (`systemd-repart`), Updates (`updatectl`), & Packages (`pacman`)
 
 - **`/usr/bin/systemd-repart`**: Reads `/{etc,run,usr/lib}/repart.d/*.conf` (`Type`, `Format=cowfs|raw`, `Encrypt=off|key-file|pqc|tpm2`, sizing, `GrowFileSystem`, `CopyFiles`, `FactoryReset`) to provision/grow logical `os-cowfs` volumes (`COWFS_IOC_REPART_{LIST,GROW}`) or raw `--image FILE` UEFI GPT disks (`BlockStore::grow_to`).
 - **`/usr/bin/updatectl` / `/usr/bin/systemd-sysupdate`**: Atomic A/B pull updater (`list`, `check`, `update`, `vacuum`, `status`) over `--source official|org:<slug>|dir:<PATH>` or airgapped `--transfer-dir`. Verifies dual PQC signatures, enforces `min_release_seq` and bounded `OFFLINE_METADATA_TTL_SECS` (`60..=2_592_000` s, default `86_400` s; bypass flags refused with exit `2`), stages A/B `vpick` slots, stamps `+3` tries, refreshes native `pcrlock`, supports `--soft-reboot`/`--reboot`, and preserves the active version + at least one blessed fallback on `vacuum`.
+- **`/usr/bin/pacman` & `/usr/bin/pacstrap` (`crates/package`)**: Pure-Rust immutable DDI package manager and sysroot bootstrapper reading `/etc/pacman.conf` and tracking `/var/lib/pacman` with crash-safe transactional journals. Verifies dual-signed repository indexes and monotonically advances out-of-`/var` per-repository anti-rollback floors (`BOOT_IOC_ADVANCE_REPO_GENERATION`). Supports system `Sysext`/`Confext`/`OsSlot`/`Kernel` packages (root) and isolated read-only `nodev,nosuid` `DdiKind::App` packages (`--user` installable).
 
 ## 3. System & Control-Plane CLI Tools
 
@@ -51,22 +52,24 @@ Implemented in `crates/client-kernel/src/{cloud_session,boot_stage,linux_boot,ex
 | `/usr/bin/homectl` | `list`, `inspect`, `keygen`, `enroll-signer`, `create`, `activate`, `deactivate`, `passwd`, `update`, `remove`, `export`, `import`. |
 | `/usr/bin/systemd-creds` | `setup`, `encrypt`, `decrypt`, `cat`, `list`, `has-tpm2` (`OSCR` & native TPM2 `OSTC1`). |
 | `/usr/bin/systemd-repart` | Logical volume and UEFI GPT image partitioning, encryption, and growth. |
+| `/usr/bin/lsblk`, `/usr/bin/fdisk`, `/usr/bin/cfdisk` | Block device/partition inspection (`-J`, `-o`), scripted/interactive GPT partitioning, and full-screen TUI partition editor. |
+| `/usr/bin/mkfs.fat`, `/usr/bin/mkfs.cowfs`, `/usr/bin/btrfs` | FAT32 ESP formatter (`-F 32`, `>= 33 MiB`), `os-cowfs` formatter, and `btrfs`-compatible subvolume/snapshot/filesystem tool over `os-cowfs`. |
 | `/usr/bin/updatectl` / `/usr/bin/systemd-sysupdate` | Atomic A/B pull updates (`list`, `check`, `update`, `vacuum`, `status`). |
+| `/usr/bin/pacman` & `/usr/bin/pacstrap` | Dual-signed DDI package manager (`-Sy`, `-Su`, `-S`, `-R`, `-Q`, `--user` `DdiKind::App`) and sysroot bootstrapper. |
 | `/usr/bin/cryptsetup` & `/usr/bin/systemd-cryptenroll` | LUKS2 AES-256-XTS + `dm-crypt` management (`os-pqc-mlkem1024`, native `systemd-tpm2` PCR 11–13). |
 | `/usr/bin/importctl` | Linux-faithful `.tar`/`.tar.gz` & OCI DDI importer, `build-sysext`/`build-confext`, dual-sign publish/verify/claim. |
 | `/usr/bin/varlinkd` & `/usr/bin/varlinkctl` | Local `/run/systemd/io.systemd.*` Varlink daemon and CLI (`info`, `list-*`, `introspect`, `openapi`, `call`, `validate-idl`). |
 | `/usr/bin/sysrootctl`, `/usr/bin/genfstab`, `/usr/bin/mount`, `/usr/bin/findmnt` | Sysroot bootstrap/management, `fstab(5)` generator, and mount inspection. |
 
-## 4. Process Execution & Local Cgroup v2
+## 4. Process Execution, Multi-Threading, Async I/O, & Local Cgroup v2
 
-- **1 Process = 1 Web Worker**: Each WASI/WASIX process runs in its own Web Worker (`web/wasi/{exec.mjs,process.js}`), scheduled preemptively by the browser/host OS.
-- **Zero-spin blocking & signals**: Syscalls, pipes, PTYs, `AF_UNIX` sockets, and `poll_oneoff` block via `SharedArrayBuffer` + `Atomics.wait` (or JSPI). `SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU` park Workers at 0% CPU until `SIGCONT`; `SIGKILL` grants a `1000 ms` grace period before `worker.terminate()`.
-- **Local cgroup v2 (`crates/kernel/src/local_cgroups.rs`)**: Enforces `pids.max`, `memory.max`, `io.max`, `devices.*`, and `cgroup.kill`. Finite `cpu.max`, non-default `cpu.weight`, and `cgroup.freeze=1` return `EOPNOTSUPP`.
+- **1 Process = 1 Web Worker & Multi-Threading**: Each WASI/WASIX process runs in its own Web Worker (`web/wasi/{exec.mjs,process.js}`) or `os-native` Wasmtime thread group, scheduled preemptively by the browser/host OS. Shared-memory worker threads (`wasi.thread-spawn`, `tgid`/`tid`, `os.exit_group`) share linear memory (and live descriptor tables natively, or descriptor snapshots over shared underlying resources in browser Workers) with address-space-isolated `FutexTable` synchronization (`crates/kernel/src/futex.rs`: `FUTEX_WAIT`/`FUTEX_WAKE` on both native and browser, plus native `FUTEX_REQUEUE` while browser SharedArrayBuffer mode explicitly returns `EOPNOTSUPP`).
+- **Zero-spin blocking, async reactor, & `/dev/io-uring`**: Syscalls, pipes, PTYs, `AF_UNIX` sockets, and `poll_oneoff` block via `SharedArrayBuffer` + `Atomics.wait` (excluding blocked `Atomics.wait` sleeps from CPU accounting) or JSPI. `SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU` park Workers at 0% CPU until `SIGCONT`; `SIGKILL` grants a `1000 ms` grace period before `worker.terminate()`. A portable kernel async readiness/timer reactor (`crates/kernel/src/reactor.rs`) drives batched submission/completion rings on `/dev/io-uring` (`crates/abi/src/io_uring.rs`, `crates/kernel/src/io_uring.rs`, `0x5457_0901..=0x5457_0907`, `anon_inode:[io_uring]`, fixed files, `eventfd` notification, and binary `os.uring_enter`).
+- **Full Hierarchical Local Cgroup v2 (`crates/kernel/src/{local_cgroups,cgroup_accounting,scheduler}.rs`)**: Enforces hierarchical `pids.max`, `memory.max`, `cpu.max` (bandwidth quota/period buckets), `cpu.weight` (weighted fair queueing), `cgroup.freeze` (nested freeze/thaw with `CgroupEffectBatch` execution-gate propagation across workers/threads), per-device `MAJ:MIN` `io.max` (`rbps`/`wbps`/`riops`/`wiops`), `devices.*`, `cgroup.kill`, and live `cpu.stat` / `io.stat` accounting, with root-controlled `/user/slice-<uid>` session slices and delegated `/user/slice-<uid>/services` subtrees for unprivileged desktop sessions.
 
 ## 5. Multi-Kernel Contract & Planned Roadmap
 
 - **Multi-Kernel WASM Boot Contract (`crates/abi/src/boot.rs`)**: `/boot/vmlinuz-*` must be a dual-signed JSON `WasmKernelDescriptor` (`kind: "os.wasm.kernel" | "os.wasm.uki"`, `architecture: "wasm32"`, `wasm_path`, `sha384`, plus `initramfs_sha384`, authoritative `default_cmdline`, and `expected_root_sha384` for UKI).
 - **Planned Milestones**:
-  1. **`pacman` & `pacstrap`**: Signed package repositories, `/etc/pacman.conf`, `/var/lib/pacman/local`, and sysroot/multi-kernel bootstrapping.
-  2. **Dynamic Multi-Kernel Stage 0 Dispatch**: Instantiate alternative dual-signed `os.wasm.uki` / `os.wasm.kernel` binaries directly in the Stage 0 Worker bootstrapper.
-  3. **Cluster Scheduling & Replication**: Multi-node scheduler, QUIC/WebTransport dataplane, cluster DNS/VIP service discovery, and multi-region snapshot replication.
+  1. **Dynamic Multi-Kernel Stage 0 Dispatch**: Instantiate alternative dual-signed `os.wasm.uki` / `os.wasm.kernel` binaries directly in the Stage 0 Worker bootstrapper.
+  2. **Cluster Scheduling & Replication**: Multi-node scheduler, QUIC/WebTransport dataplane, cluster DNS/VIP service discovery, and multi-region snapshot replication.

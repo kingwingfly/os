@@ -370,7 +370,7 @@ export class ArenaRing {
    * Blocking write waiting via `Atomics.wait` until all bytes are written (or either end closes).
    * Returns `{ written, broken, startOffset, endOffset }`.
    */
-  write(bytes, meanwhile, { nonblock = false, atomicLimit = PIPE_ATOMIC } = {}) {
+  write(bytes, meanwhile, { nonblock = false, atomicLimit = PIPE_ATOMIC, wait = Atomics.wait } = {}) {
     if (nonblock) return this.tryWrite(bytes, { atomicLimit });
     if (!bytes.length) {
       if (!this.alive || this.rdClosed || this.wrClosed) {
@@ -389,7 +389,7 @@ export class ArenaRing {
       }
       const want = bytes.length <= atomicLimit ? bytes.length : 1;
       if (this.room < want || !this.lock(HDR_WR_LOCK)) {
-        if (Atomics.wait(this.hdr, HDR_CHANGES, seen, 50) === 'timed-out' && meanwhile?.(done) === false) {
+        if (wait(this.hdr, HDR_CHANGES, seen, 50) === 'timed-out' && meanwhile?.(done) === false) {
           return { written: done, broken: false, startOffset: firstStart < 0 ? 0 : firstStart, endOffset: lastEnd };
         }
         continue;
@@ -419,7 +419,7 @@ export class ArenaRing {
    * Returns `Uint8Array` (length 0 on EOF) or `null` on `EAGAIN` / ancillary boundary hit when
    * `nonblock` is true. If `peek` is true, bytes are copied without advancing `U64_TAIL`.
    */
-  read(count, meanwhile, { nonblock = false, peek = false, maxOffset = Infinity, stopAtAncillary = false } = {}) {
+  read(count, meanwhile, { nonblock = false, peek = false, maxOffset = Infinity, stopAtAncillary = false, wait = Atomics.wait } = {}) {
     if (count === 0) return new Uint8Array(0);
     for (;;) {
       if (!this.alive || this.rdClosed) return new Uint8Array(0);
@@ -454,7 +454,7 @@ export class ArenaRing {
       }
       if (queued === 0 && (this.wrClosed || this.rdClosed)) return new Uint8Array(0);
       if (nonblock) return null;
-      if (Atomics.wait(this.hdr, HDR_CHANGES, seen, meanwhile ? 50 : Infinity) === 'timed-out') {
+      if (wait(this.hdr, HDR_CHANGES, seen, meanwhile ? 50 : Infinity) === 'timed-out') {
         meanwhile?.();
       }
     }

@@ -541,15 +541,31 @@ fn frame_wait_hidden(frame: &OpaqueFrame<'_>, selector: &str) -> Result<()> {
 }
 
 fn frame_wait_text(frame: &OpaqueFrame<'_>, selector: &str, needle: &str) -> Result<()> {
-    frame.wait_for(
-        READY,
-        POLL,
-        &format!(
-            r#"(document.querySelector({sel})?.textContent || '').includes({needle})"#,
-            sel = json!(selector),
-            needle = json!(needle),
-        ),
-    )
+    frame
+        .wait_for(
+            READY,
+            POLL,
+            &format!(
+                r#"(document.querySelector({sel})?.textContent || '').includes({needle})"#,
+                sel = json!(selector),
+                needle = json!(needle),
+            ),
+        )
+        .map_err(|err| {
+            let diag = frame
+                .evaluate(&format!(
+                    r#"({{
+                        target: document.querySelector({sel})?.textContent ?? null,
+                        error: document.querySelector('[data-error]')?.textContent ?? null,
+                        notice: document.querySelector('[data-notice]')?.textContent ?? null,
+                        attachDisabled: document.querySelector('[data-sr-attach]')?.disabled ?? null,
+                        srSelect: document.querySelector('[data-sr-select]')?.value ?? null,
+                    }})"#,
+                    sel = json!(selector),
+                ))
+                .unwrap_or(Value::Null);
+            fail(format!("{err}; frame_diag={diag}"))
+        })
 }
 
 fn frame_wait_not_text(frame: &OpaqueFrame<'_>, selector: &str, needle: &str) -> Result<()> {
@@ -2607,6 +2623,7 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
 
         // Phase 2 (#133): `/usr/bin/settings` stays unprivileged while `/dev/cloud-ctl` is
         // `0600 root:root`, so clicking Attach shows a clear `sudo sysrootctl attach` hint.
+        frame_wait_enabled(&frame, "[data-sr-attach]")?;
         frame.click_selector("[data-sr-attach]")?;
         frame_wait_text(&frame, "[data-error]", "sudo sysrootctl attach")?;
         // Dismiss the persistent top-right error toast so it does not occlude `[data-signout-btn]`.

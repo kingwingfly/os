@@ -66,6 +66,7 @@ pub struct CgroupDirInfo {
     /// Canonical cgroup path (`"/"`, `"/user"`, `"/user/work"`, ...).
     pub path: String,
     pub owner_uid: u32,
+    pub owner_gid: u32,
     pub controllers: String,
     pub pids_current: u64,
     pub pids_max: Option<u32>,
@@ -107,6 +108,16 @@ pub trait CgroupBridge {
     fn remove_cgroup(&self, cred: &Cred, path: &str) -> Result<()>;
     fn set_control(&self, cred: &Cred, path: &str, key: &str, value: &str) -> Result<()>;
     fn attach_pid(&self, cred: &Cred, pid: u32, path: &str) -> Result<()>;
+    /// Delegate cgroup directory ownership (`chown <uid>:<gid> /sys/fs/cgroup/...`, root only).
+    fn chown_cgroup(
+        &self,
+        _cred: &Cred,
+        _path: &str,
+        _uid: Option<u32>,
+        _gid: Option<u32>,
+    ) -> Result<()> {
+        Err(Errno::EPERM)
+    }
 }
 
 fn known_ctrl(name: &str) -> Option<&'static str> {
@@ -231,6 +242,7 @@ impl InMemoryCgroupBridge {
                     info: CgroupDirInfo {
                         path: p.to_string(),
                         owner_uid: 0,
+                        owner_gid: 0,
                         controllers: all.clone(),
                         pids_current: 0,
                         pids_max: None,
@@ -326,6 +338,7 @@ impl CgroupBridge for InMemoryCgroupBridge {
                 info: CgroupDirInfo {
                     path: path.to_string(),
                     owner_uid: cred.identity.id,
+                    owner_gid: cred.identity.group,
                     controllers: available,
                     pids_current: 0,
                     pids_max: None,
@@ -367,6 +380,29 @@ impl CgroupBridge for InMemoryCgroupBridge {
             return Err(Errno::EBUSY);
         }
         groups.remove(path);
+        Ok(())
+    }
+
+    fn chown_cgroup(
+        &self,
+        cred: &Cred,
+        path: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<()> {
+        if cred.identity.id != 0
+            || matches!(path, "/" | "/init" | "/user" | "/system" | "/cluster")
+        {
+            return Err(Errno::EPERM);
+        }
+        let mut groups = self.groups.borrow_mut();
+        let group = groups.get_mut(path).ok_or(Errno::ENOENT)?;
+        if let Some(u) = uid {
+            group.info.owner_uid = u;
+        }
+        if let Some(g) = gid {
+            group.info.owner_gid = g;
+        }
         Ok(())
     }
 
@@ -1098,7 +1134,7 @@ impl CgroupFs {
                     mode: 0o755,
                     nlink: 2,
                     uid: info.owner_uid,
-                    gid: 0,
+                    gid: info.owner_gid,
                     size: 0,
                     atime: self.mounted_at,
                     mtime: self.mounted_at,
@@ -1115,7 +1151,7 @@ impl CgroupFs {
                     mode: control_mode(spec.access),
                     nlink: 1,
                     uid: info.owner_uid,
-                    gid: 0,
+                    gid: info.owner_gid,
                     size: 0,
                     atime: self.mounted_at,
                     mtime: self.mounted_at,
@@ -1276,7 +1312,7 @@ impl Filesystem for CgroupFs {
 
     fn setattr<'a>(
         &'a self,
-        _cred: &'a Cred,
+        cred: &'a Cred,
         handle: &'a Handle,
         attr: &'a SetAttr,
     ) -> BoxFuture<'a, Metadata> {
@@ -1285,6 +1321,16 @@ impl Filesystem for CgroupFs {
             let meta = self.meta_for_key(&key)?;
             if *attr == SetAttr::default() {
                 return Ok(meta);
+            }
+            if let CgroupNodeKey::Dir(ref dir_path) = key
+                && (attr.uid.is_some() || attr.gid.is_some())
+                && attr.mode.is_none()
+                && attr.size.is_none()
+                && attr.atime == abi::Time::Omit
+                && attr.mtime == abi::Time::Omit
+            {
+                self.bridge.chown_cgroup(cred, dir_path, attr.uid, attr.gid)?;
+                return self.meta_for_key(&key);
             }
             Err(Errno::EPERM)
         })
@@ -1771,5 +1817,87 @@ impl Filesystem for CgroupFs {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+        fn noop(_: *const ()) {}
+        fn clone(p: *const ()) -> RawWaker {
+            RawWaker::new(p, &VTABLE)
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("CgroupFs futures must resolve synchronously"),
+        }
+    }
+
+    #[test]
+    fn setattr_updates_uid_and_gid_on_directory_and_controls() {
+        let bridge = Rc::new(InMemoryCgroupBridge::new());
+        let fs = CgroupFs::new(FsId("cgroup2".into()), Timespec::default(), bridge);
+        let root = Cred::root();
+        let alice = Cred::new(os_core::permissions::Identity {
+            id: 60001,
+            group: 60001,
+            groups: BTreeSet::from([60001]),
+        });
+
+        let user_dir = block_on(fs.lookup(&root, &fs.root(), "user")).unwrap();
+        let sub = block_on(fs.mkdir(&root, &user_dir.handle, "delegated", 0o755)).unwrap();
+        assert_eq!(sub.metadata.uid, 0);
+        assert_eq!(sub.metadata.gid, 0);
+
+        // Non-root chown fails closed with EPERM.
+        let err = block_on(fs.setattr(
+            &alice,
+            &sub.handle,
+            &SetAttr {
+                uid: Some(60001),
+                gid: Some(60001),
+                ..Default::default()
+            },
+        ))
+        .unwrap_err();
+        assert_eq!(err, Errno::EPERM);
+
+        // Root chown updates both uid and gid, visible on dir and its control files.
+        let updated = block_on(fs.setattr(
+            &root,
+            &sub.handle,
+            &SetAttr {
+                uid: Some(60001),
+                gid: Some(60002),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert_eq!(updated.uid, 60001);
+        assert_eq!(updated.gid, 60002);
+
+        let procs = block_on(fs.lookup(&root, &sub.handle, "cgroup.procs")).unwrap();
+        assert_eq!(procs.metadata.uid, 60001);
+        assert_eq!(procs.metadata.gid, 60002);
+
+        // gid-only chgrp preserves uid and updates gid.
+        let chgrped = block_on(fs.setattr(
+            &root,
+            &sub.handle,
+            &SetAttr {
+                gid: Some(60003),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert_eq!(chgrped.uid, 60001);
+        assert_eq!(chgrped.gid, 60003);
     }
 }

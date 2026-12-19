@@ -389,7 +389,10 @@ export async function os() {
       if (Date.now() > until) throw new Error('isolated server startup timeout; inspect ' + join(state, 'server.log'));
       await new Promise(r => setTimeout(r, 300));
     }
-    const profile = await directoryProfile(join(state, 'profile'));
+    const profile = await directoryProfile(join(state, 'profile'), {
+      origin: url,
+      paths: [join(state, 'directory-handle')],
+    });
     browser = await scope.acquire('browser', () => launchBrowser(browserOptions({ userDataDir: profile })), b => b.close());
     await record.addGroup('browser', browser.pid);
     persistent = browser.defaultContext;

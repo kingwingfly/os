@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { closeSync, existsSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { basename, delimiter, join } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { groupMembers, start } from '../process.mjs';
 
 const COMMAND_TIMEOUT = 30000;
@@ -112,22 +112,87 @@ export function discoverChromium({
   throw new Error('no executable Chromium found in OS_CHROMIUM_BIN, ~/.cache/ms-playwright, or PATH');
 }
 
-export async function writeDirectoryPermissionsPrefs(profileDir) {
+function canonicalGrantPath(targetPath) {
+  const abs = resolve(targetPath);
+  try {
+    return realpathSync(abs);
+  } catch {
+    try {
+      return join(realpathSync(dirname(abs)), basename(abs));
+    } catch {
+      return abs;
+    }
+  }
+}
+
+function chromeTimestampMicros(nowMs = Date.now()) {
+  // Windows FILETIME microseconds since 1601-01-01T00:00:00Z, used by Chromium content settings.
+  return String((BigInt(nowMs) + 11644473600000n) * 1000n);
+}
+
+export async function writeDirectoryPermissionsPrefs(profileDir, options = undefined) {
   // Full Chromium's persistent profile grants selected real directory handles;
   // incognito contexts and headless-shell deny File System Access write grants.
+  // When explicit origin/path grants are supplied, seed strictly Chromium's
+  // origin-scoped extended-permission + file_system_access_chooser_data entries
+  // (omitting legacy global read/write guard defaults so ungranted directories
+  // stay gated across Chromium versions). Retain the legacy guard defaults only
+  // when callers omit explicit grants.
   const defaultDir = join(profileDir, 'Default');
   await mkdir(defaultDir, { recursive: true });
-  await writeFile(
-    join(defaultDir, 'Preferences'),
-    JSON.stringify({
-      profile: {
-        default_content_setting_values: {
-          file_system_read_guard: 1,
-          file_system_write_guard: 1,
-        },
+  const grants = [];
+  if (options?.origin && Array.isArray(options?.paths) && options.paths.length > 0) {
+    grants.push({ origin: options.origin, paths: options.paths });
+  }
+  if (Array.isArray(options?.grants)) {
+    for (const grant of options.grants) {
+      if (grant?.origin && Array.isArray(grant?.paths) && grant.paths.length > 0) {
+        grants.push(grant);
+      } else if (grant?.origin && typeof grant?.path === 'string') {
+        grants.push({ origin: grant.origin, paths: [grant.path] });
+      }
+    }
+  }
+  const prefs = { profile: {} };
+  if (grants.length > 0) {
+    const lastModified = chromeTimestampMicros();
+    const extendedPermissions = {};
+    const chooserData = {};
+    for (const grant of grants) {
+      const pattern = `${new URL(grant.origin).origin},*`;
+      extendedPermissions[pattern] = { last_modified: lastModified, setting: 1 };
+      const existing = chooserData[pattern]?.setting?.['chosen-objects'] ?? [];
+      const seenPaths = new Set(existing.map(entry => entry.path));
+      for (const rawPath of grant.paths) {
+        const resolvedPath = canonicalGrantPath(rawPath);
+        if (seenPaths.has(resolvedPath)) continue;
+        seenPaths.add(resolvedPath);
+        existing.push({
+          'display-name': basename(resolvedPath),
+          'is-directory': true,
+          path: resolvedPath,
+          readable: true,
+          writable: true,
+        });
+      }
+      chooserData[pattern] = {
+        last_modified: lastModified,
+        setting: { 'chosen-objects': existing },
+      };
+    }
+    prefs.profile.content_settings = {
+      exceptions: {
+        file_system_access_extended_permission: extendedPermissions,
+        file_system_access_chooser_data: chooserData,
       },
-    }),
-  );
+    };
+  } else {
+    prefs.profile.default_content_setting_values = {
+      file_system_read_guard: 1,
+      file_system_write_guard: 1,
+    };
+  }
+  await writeFile(join(defaultDir, 'Preferences'), JSON.stringify(prefs));
   return profileDir;
 }
 
@@ -961,7 +1026,9 @@ export async function launchBrowser(options = {}) {
   const bin = executablePath || discoverChromium();
   const ownsProfileDir = !userDataDir;
   const profileDir = userDataDir || await mkdtemp(join(tmpdir(), 'os-conformance-cdp-'));
-  await writeDirectoryPermissionsPrefs(profileDir);
+  if (!existsSync(join(profileDir, 'Default', 'Preferences'))) {
+    await writeDirectoryPermissionsPrefs(profileDir);
+  }
   const xdgConfig = join(profileDir, '.xdg-config');
   const xdgCache = join(profileDir, '.xdg-cache');
   await Promise.all([

@@ -56,6 +56,8 @@ pub struct LocalCgroup {
     pub generation: u64,
     pub path: String,
     pub owner: u32,
+    #[serde(default)]
+    pub owner_gid: u32,
     /// Available controllers (`cgroup.controllers`, inherited from parent's `subtree_control`).
     pub controllers: String,
     /// Enabled child-subtree controllers (`cgroup.subtree_control`, mutated via `+`/`-` deltas).
@@ -112,6 +114,7 @@ impl LocalCgroup {
         generation: u64,
         path: String,
         owner: u32,
+        owner_gid: u32,
         controllers: String,
         subtree_control: String,
         inherited_freeze: bool,
@@ -124,6 +127,7 @@ impl LocalCgroup {
             generation,
             path,
             owner,
+            owner_gid,
             controllers,
             subtree_control,
             cpu_max: None,
@@ -425,6 +429,7 @@ impl CgroupTable {
                 1,
                 "/".into(),
                 0,
+                0,
                 all.clone(),
                 all.clone(),
                 false,
@@ -441,6 +446,7 @@ impl CgroupTable {
                     CgroupId(next_id),
                     1,
                     root.into(),
+                    0,
                     0,
                     all.clone(),
                     all.clone(),
@@ -667,6 +673,7 @@ impl CgroupTable {
                 1,
                 path,
                 cred.id,
+                cred.group,
                 available,
                 subtree_control,
                 inherited_freeze,
@@ -675,6 +682,35 @@ impl CgroupTable {
                 lifetime_owner,
             ),
         );
+        Ok(())
+    }
+
+    /// Delegate ownership of a non-root, non-builtin cgroup directory to `new_owner`/`new_gid`
+    /// (root only, matching Linux cgroup v2 `chown <uid>:<gid> /sys/fs/cgroup/...`).
+    pub fn chown(
+        &mut self,
+        cred: &Identity,
+        raw_path: &str,
+        new_owner: Option<u32>,
+        new_gid: Option<u32>,
+    ) -> Result<(), Error> {
+        if cred.id != 0 {
+            return Err(Errno::EPERM.into());
+        }
+        let path = normalize_cgroup_path(raw_path)?;
+        if is_root_or_builtin_slice(&path) {
+            return Err(Errno::EPERM.into());
+        }
+        let group = self.groups.get_mut(&path).ok_or(Errno::ENOENT)?;
+        if group.retired {
+            return Err(Errno::ENOENT.into());
+        }
+        if let Some(uid) = new_owner {
+            group.owner = uid;
+        }
+        if let Some(gid) = new_gid {
+            group.owner_gid = gid;
+        }
         Ok(())
     }
 
@@ -1957,5 +1993,184 @@ mod tests {
                 "must reject bad io.max {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn root_can_delegate_cgroup_ownership_for_user_session_migrations() {
+        let mut table = CgroupTable::new();
+        let root = Identity::root();
+        let alice = user(60001);
+        let bob = user(60002);
+
+        // Root-controlled session slice enforces session-wide limits for all delegated descendants.
+        table
+            .create(&root, None, "/user/slice-60001", None, None)
+            .unwrap();
+        table
+            .set(
+                &root,
+                "/user/slice-60001",
+                "cgroup.subtree_control",
+                "+cpu +io +memory +pids +devices",
+            )
+            .unwrap();
+        table
+            .set(&root, "/user/slice-60001", "pids.max", "2")
+            .unwrap();
+        table
+            .create(&root, None, "/user/slice-60001/services", None, None)
+            .unwrap();
+        table
+            .set(
+                &root,
+                "/user/slice-60001/services",
+                "cgroup.subtree_control",
+                "+cpu +io +memory +pids +devices",
+            )
+            .unwrap();
+        table
+            .create(
+                &root,
+                None,
+                "/user/slice-60001/services/init.scope",
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Non-root cannot chown any cgroup; root cannot chown root/built-in slices.
+        assert_eq!(
+            table
+                .chown(&alice, "/user/slice-60001/services", Some(60001), Some(60001))
+                .unwrap_err()
+                .errno,
+            Errno::EPERM
+        );
+        for slice in ["/", "/init", "/user", "/system", "/cluster"] {
+            assert_eq!(
+                table
+                    .chown(&root, slice, Some(60001), Some(60001))
+                    .unwrap_err()
+                    .errno,
+                Errno::EPERM
+            );
+        }
+
+        // Delegate services subtree and init.scope (uid + gid) to alice while keeping slice-60001 root-owned.
+        table
+            .chown(&root, "/user/slice-60001/services", Some(60001), Some(60001))
+            .unwrap();
+        table
+            .chown(
+                &root,
+                "/user/slice-60001/services/init.scope",
+                Some(60001),
+                Some(60001),
+            )
+            .unwrap();
+        assert_eq!(table.get("/user/slice-60001").unwrap().owner, 0);
+        assert_eq!(table.get("/user/slice-60001/services").unwrap().owner, 60001);
+        assert_eq!(
+            table.get("/user/slice-60001/services").unwrap().owner_gid,
+            60001
+        );
+        assert_eq!(
+            table
+                .get("/user/slice-60001/services/init.scope")
+                .unwrap()
+                .owner,
+            60001
+        );
+        assert_eq!(
+            table
+                .get("/user/slice-60001/services/init.scope")
+                .unwrap()
+                .owner_gid,
+            60001
+        );
+
+        // Alice CANNOT weaken limits on the root-owned session slice or escape back to /user.
+        assert_eq!(
+            table
+                .set(&alice, "/user/slice-60001", "pids.max", "max")
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+        assert_eq!(
+            table
+                .authorize_migration(
+                    &alice,
+                    60001,
+                    "/user/slice-60001/services/init.scope",
+                    "/user",
+                )
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        // Alice can create child service cgroups and migrate her children from init.scope.
+        table
+            .create(
+                &alice,
+                Some(16),
+                "/user/slice-60001/services/mountd.service-test",
+                None,
+                Some(CgroupLifetime::Process),
+            )
+            .unwrap();
+        assert_eq!(
+            table
+                .authorize_migration(
+                    &alice,
+                    60001,
+                    "/user/slice-60001/services/init.scope",
+                    "/user/slice-60001/services/mountd.service-test",
+                )
+                .unwrap(),
+            "/user/slice-60001/services/mountd.service-test"
+        );
+
+        // Hierarchical limits on root-owned /user/slice-60001 enforce across sibling user services.
+        assert_eq!(
+            table
+                .check_pids_admit(
+                    None,
+                    "/user/slice-60001/services/mountd.service-test",
+                    1,
+                    |anc| if anc == "/user/slice-60001" { 2 } else { 1 },
+                )
+                .unwrap_err()
+                .errno,
+            Errno::EAGAIN
+        );
+
+        // Bob cannot create inside or migrate into alice's delegated subtree.
+        assert_eq!(
+            table
+                .create(
+                    &bob,
+                    Some(99),
+                    "/user/slice-60001/services/evil",
+                    None,
+                    None,
+                )
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+        assert_eq!(
+            table
+                .authorize_migration(
+                    &bob,
+                    60002,
+                    "/user/slice-60001/services/init.scope",
+                    "/user/slice-60001/services/mountd.service-test",
+                )
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
     }
 }

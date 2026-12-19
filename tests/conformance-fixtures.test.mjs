@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { realpathSync } from 'node:fs';
 import { readFile, mkdtemp, writeFile, mkdir, rm, chmod, symlink, stat, readdir } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { PassThrough } from 'node:stream';
@@ -485,6 +486,23 @@ test('writeDirectoryPermissionsPrefs and directoryProfile grant hostfs read/writ
     assert.deepEqual(prefs,{profile:{default_content_setting_values:{file_system_read_guard:1,file_system_write_guard:1}}});
     const second=await writeDirectoryPermissionsPrefs(join(dir,'direct'));
     assert.deepEqual(JSON.parse(await readFile(join(second,'Default/Preferences'),'utf8')),prefs);
+
+    const source=join(dir,'source');
+    await mkdir(source);
+    const scoped=await directoryProfile(join(dir,'scoped'),{origin:'http://127.0.0.1:43210/',paths:[source,source]});
+    const scopedPrefs=JSON.parse(await readFile(join(scoped,'Default/Preferences'),'utf8'));
+    assert.equal(scopedPrefs.profile.default_content_setting_values,undefined);
+    const ext=scopedPrefs.profile.content_settings.exceptions.file_system_access_extended_permission['http://127.0.0.1:43210,*'];
+    assert.equal(ext.setting,1);
+    assert.match(ext.last_modified,/^\d+$/);
+    const chooser=scopedPrefs.profile.content_settings.exceptions.file_system_access_chooser_data['http://127.0.0.1:43210,*'];
+    assert.deepEqual(chooser.setting['chosen-objects'],[{
+      'display-name':'source',
+      'is-directory':true,
+      path:realpathSync(source),
+      readable:true,
+      writable:true,
+    }]);
   } finally {await rm(dir,{recursive:true,force:true});}
 });
 
