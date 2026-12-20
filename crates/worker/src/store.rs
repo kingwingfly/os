@@ -590,6 +590,9 @@ impl DurableObject for OsAuthority {
             return api::errno_reply(&abi::Errno::EACCES.into()).response();
         }
         self.ready(secondary_sysroot.as_deref()).await?;
+        if req.headers().get("X-OS-Release")?.is_some() {
+            crate::system::refresh_staged_default(&self.env).await;
+        }
         let is_secondary = secondary_sysroot.is_some();
         if let Some(id) = secondary_sysroot {
             let deleting = req.path() == "/internal/sysroot-purge" && req.method() == Method::Post;

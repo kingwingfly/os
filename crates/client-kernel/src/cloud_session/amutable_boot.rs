@@ -955,13 +955,14 @@ impl Kernel {
         self.vfs_rt.borrow().cowfs_ctx.borrow_mut().store = Some(Rc::clone(&js_store));
         let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(now_timespec);
 
+        let seed_artifacts = security.esp_seed_artifacts();
         let opened = crate::linux_boot::open_or_create_esp_with_seed(
             Rc::clone(&js_store),
             Rc::clone(&js_store),
             default_local_uuid,
             &version,
             CowFsConfig::local_browser(clock).with_arena(ArenaConfig::fixed_32mib()),
-            security.esp_seed_artifacts(),
+            seed_artifacts,
         )
         .await
         .map_err(|e| fail(Error::from(e)))?;
@@ -990,6 +991,62 @@ impl Kernel {
                 now_secs(),
             )
             .await;
+            if let (Some(trust), Some(binding)) =
+                (security.trust.as_ref(), security.binding.as_ref())
+                && seed_artifacts.authenticated_upgrade.is_some()
+                && let Ok(ref st) = state
+                && let Some(default_entry) = st.entries.iter().find(|e| {
+                    e.source.is_local()
+                        && e.id == abi::boot::BOOT_DEFAULT_ENTRY_ID
+                        && e.kernel_path() == abi::boot::BOOT_DEFAULT_KERNEL_PATH
+                })
+                && let Ok(qid) = default_entry.effective_qualified_id()
+            {
+                // Re-verify the ACTUAL installed on-disk ESP descriptors against the hydrated
+                // effective trust (including persisted out-of-/var revocations & floors) and
+                // release binding before refreshing tries so read-only lock contention or a
+                // revoked publisher can never advance or consume tries for an uninstalled release.
+                let effective_trust =
+                    crate::boot_ctl::apply_security_state_to_trust(trust, &boot_ctl.security_state);
+                let effective_policy = crate::linux_boot::KernelVerificationPolicy {
+                    trust: Some(&effective_trust),
+                    binding: Some(binding),
+                    allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: None,
+                };
+                if let Ok(installed_kdesc) = crate::linux_boot::verify_esp_boot_kernel_fs(
+                    &*opened.fs,
+                    default_entry,
+                    &effective_policy,
+                )
+                .await
+                {
+                    let verified_seq = installed_kdesc
+                        .effective_release_seq()
+                        .or(binding.release_seq);
+                    let effective_min_seq = boot_ctl
+                        .security_state
+                        .min_release_seq
+                        .max(effective_trust.min_release_seq);
+                    if let Some(new_seq) = verified_seq
+                        && crate::boot_ctl::refresh_exhausted_tries_for_signed_upgrade(
+                            &mut boot_ctl.boot_state,
+                            &qid,
+                            new_seq,
+                            effective_min_seq,
+                            now_secs(),
+                        )
+                    {
+                        boot_ctl.mark_boot_state_dirty();
+                        crate::boot_ctl::write_esp_boot_state_mirror_best_effort(
+                            &opened.fs,
+                            opened.read_only,
+                            &boot_ctl.boot_state,
+                        )
+                        .await;
+                    }
+                }
+            }
             self.vfs_rt.borrow_mut().boot_ctl = boot_ctl;
         }
         opened

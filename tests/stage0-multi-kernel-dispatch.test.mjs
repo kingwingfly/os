@@ -1129,3 +1129,312 @@ test('Track 4A Codex regressions: loopback dev placeholder, unsequenced rollback
   assert.equal(recheckRes.ok, false, 'mid-dispatch key revocation must block activation');
   assert.equal(instantiated, false, 'kernel must NOT be instantiated after trust rotation revokes signer');
 });
+
+test('Stage 0 signed default release upgrade refreshes exhausted prior-version tries while blocking same-seq and unsigned entries', async () => {
+  const { ROOT_ML_1, ROOT_SLH_1, REL_KEY_A, REL_SLH_A } = getReleaseTestKeys();
+  const { trust } = makeTrustV3({
+    epoch: 1,
+    minReleaseSeq: 1,
+    rootMldsa: [ROOT_ML_1],
+    rootSlh: [ROOT_SLH_1],
+    releaseKeys: [REL_KEY_A],
+    releaseSlhKeys: [REL_SLH_A],
+  });
+  const glueBytes = buildRealNoModulesGlueBytes();
+  const wasmV1 = buildRealKernelWasm(51);
+  const wasmV2 = buildRealKernelWasm(52);
+  const wasmV1Sha = sha384(wasmV1);
+  const wasmV2Sha = sha384(wasmV2);
+  const initrdSha = sha384(Buffer.from('initramfs-upgrade-test'));
+
+  const makeBundledDefault = (wasmBytes, releaseSeq) => {
+    const descObj = {
+      abi_version: 1,
+      kind: KERNEL_KIND_KERNEL,
+      name: 'os-wasm-kernel',
+      version: `3.${releaseSeq}.0-os`,
+      architecture: 'wasm32',
+      wasm_path: '/client_kernel_bg.wasm',
+      sha384: sha384(wasmBytes),
+      initramfs: '/initramfs-os.img',
+      initramfs_sha384: initrdSha,
+      release_seq: releaseSeq,
+      capabilities: ['bls-v1', 'multi-kernel-v1'],
+    };
+    const descriptorBytes = utf8(JSON.stringify(descObj));
+    const sigBytes = utf8(
+      JSON.stringify(signDualV4(REL_KEY_A, REL_SLH_A, SIGNING_DOMAIN_KERNEL_V4, descriptorBytes)),
+    );
+    const entry = {
+      id: 'os-local.conf',
+      qualified_id: 'local:os-local.conf',
+      title: 'OS Local',
+      linux: '/boot/vmlinuz-os-wasm',
+      initrd: '/boot/initramfs-os.img',
+      options: ['root=cowfs:UUID=auto rw'],
+      source: { kind: 'local' },
+    };
+    const release = {
+      format: 'os.release',
+      version: 4,
+      release_seq: releaseSeq,
+      kernel_descriptor_sha384: sha384(descriptorBytes),
+      initramfs: initrdSha,
+      loader: {
+        client_kernel_wasm: '/client_kernel_bg.wasm',
+        client_kernel_sha384: sha384(wasmBytes),
+      },
+    };
+    return {
+      entry,
+      release,
+      bundle: {
+        linuxPath: '/boot/vmlinuz-os-wasm',
+        descriptorBytes,
+        sigBytes,
+      },
+    };
+  };
+
+  const relV1 = makeBundledDefault(wasmV1, 1);
+  const relV2 = makeBundledDefault(wasmV2, 2);
+
+  // 1. Exhausted unsigned prior-boot state (`status: 'bad'`, `tries_left: 0`, `release_seq: undefined`)
+  //    MUST recover cleanly when a dual-PQC-verified `release_seq: 1` default release arrives!
+  let persisted = {
+    version: 1,
+    next_attempt_id: 4,
+    active_attempt: null,
+    entries: {
+      'local:os-local.conf': {
+        qualified_id: 'local:os-local.conf',
+        tries_left: 0,
+        tries_done: 3,
+        status: 'bad',
+        last_attempt_id: 0,
+        updated_at_sec: 1_700_000_000,
+      },
+    },
+  };
+  const resV1 = await dispatchStage0MultiKernel({
+    selectedEntry: relV1.entry,
+    allEntries: [relV1.entry],
+    explicitSelection: false,
+    bootState: persisted,
+    securityState: { version: 1, min_release_seq: 1, revoked_keys: [] },
+    trust,
+    release: relV1.release,
+    pqc,
+    readKernelBundle: async () => relV1.bundle,
+    bundledWasmBytes: wasmV1,
+    bundledJsBytes: glueBytes,
+    bundledWasmPinSha384: wasmV1Sha,
+    persistBootState: async next => { persisted = next; },
+    nowSec: 1_700_000_050,
+  });
+  assert.equal(resV1.ok, true, 'verified signed release_seq 1 must recover exhausted unsigned entry');
+  assert.equal(resV1.fallbackUsed, false);
+  assert.equal(resV1.instance.kernel.kernel_tag(), 51);
+  assert.equal(persisted.entries['local:os-local.conf'].status, 'unblessed');
+  assert.equal(persisted.entries['local:os-local.conf'].tries_left, 3);
+  assert.equal(persisted.entries['local:os-local.conf'].tries_done, 0);
+  assert.equal(persisted.entries['local:os-local.conf'].release_seq, 1);
+
+  // 2. Same `release_seq: 1` exhausted (`bad`, `tries_left: 0`) MUST remain strictly blocked!
+  persisted.entries['local:os-local.conf'].tries_left = 0;
+  persisted.entries['local:os-local.conf'].tries_done = 3;
+  persisted.entries['local:os-local.conf'].status = 'bad';
+  const sameSeqRes = await dispatchStage0MultiKernel({
+    selectedEntry: relV1.entry,
+    allEntries: [relV1.entry],
+    explicitSelection: false,
+    bootState: persisted,
+    securityState: { version: 1, min_release_seq: 1, revoked_keys: [] },
+    trust,
+    release: relV1.release,
+    pqc,
+    readKernelBundle: async () => relV1.bundle,
+    bundledWasmBytes: wasmV1,
+    bundledJsBytes: glueBytes,
+    bundledWasmPinSha384: wasmV1Sha,
+    persistBootState: async next => { persisted = next; },
+    nowSec: 1_700_000_060,
+  });
+  assert.equal(sameSeqRes.ok, false, 'same-seq exhausted entry must remain strictly blocked');
+  assert.match(sameSeqRes.error?.message ?? '', /exhausted/i);
+  assert.equal(persisted.entries['local:os-local.conf'].status, 'bad');
+  assert.equal(persisted.entries['local:os-local.conf'].tries_left, 0);
+
+  // 3. Tampered signature on incoming `release_seq: 2` MUST NOT refresh tries (fails before refresh)!
+  const tamperedSig = Buffer.from(relV2.bundle.sigBytes);
+  tamperedSig[tamperedSig.length - 5] ^= 0x20;
+  const tamperedRes = await dispatchStage0MultiKernel({
+    selectedEntry: relV2.entry,
+    allEntries: [relV2.entry],
+    explicitSelection: false,
+    bootState: persisted,
+    securityState: { version: 1, min_release_seq: 1, revoked_keys: [] },
+    trust,
+    release: relV2.release,
+    pqc,
+    readKernelBundle: async () => ({ ...relV2.bundle, sigBytes: tamperedSig }),
+    bundledWasmBytes: wasmV2,
+    bundledJsBytes: glueBytes,
+    bundledWasmPinSha384: wasmV2Sha,
+    persistBootState: async next => { persisted = next; },
+    nowSec: 1_700_000_070,
+  });
+  assert.equal(tamperedRes.ok, false, 'tampered release_seq 2 must fail verification');
+  assert.equal(persisted.entries['local:os-local.conf'].status, 'bad');
+  assert.equal(persisted.entries['local:os-local.conf'].tries_left, 0);
+  assert.equal(persisted.entries['local:os-local.conf'].release_seq, 1);
+
+  // 4. Anti-rollback floor: `release_seq: 2` when `securityState.min_release_seq === 3` stays blocked!
+  const rollbackBlocked = await dispatchStage0MultiKernel({
+    selectedEntry: relV2.entry,
+    allEntries: [relV2.entry],
+    explicitSelection: false,
+    bootState: persisted,
+    securityState: { version: 1, min_release_seq: 3, revoked_keys: [] },
+    trust,
+    release: relV2.release,
+    pqc,
+    readKernelBundle: async () => relV2.bundle,
+    bundledWasmBytes: wasmV2,
+    bundledJsBytes: glueBytes,
+    bundledWasmPinSha384: wasmV2Sha,
+    persistBootState: async next => { persisted = next; },
+    nowSec: 1_700_000_075,
+  });
+  assert.equal(rollbackBlocked.ok, false, 'upgrade below min_release_seq must stay blocked');
+  assert.equal(persisted.entries['local:os-local.conf'].status, 'bad');
+  assert.equal(persisted.entries['local:os-local.conf'].release_seq, 1);
+
+  // 5. Unsigned dev boot (`trust: null, allowUnsignedDev: true`) MUST NEVER refresh exhausted tries!
+  const unsignedBlocked = await dispatchStage0MultiKernel({
+    selectedEntry: relV2.entry,
+    allEntries: [relV2.entry],
+    explicitSelection: false,
+    bootState: persisted,
+    trust: null,
+    release: null,
+    allowUnsignedDev: true,
+    readKernelBundle: async () => relV2.bundle,
+    bundledWasmBytes: wasmV2,
+    bundledJsBytes: glueBytes,
+    persistBootState: async next => { persisted = next; },
+    nowSec: 1_700_000_080,
+  });
+  assert.equal(unsignedBlocked.ok, false, 'unsigned boot must never refresh exhausted tries');
+  assert.equal(persisted.entries['local:os-local.conf'].status, 'bad');
+
+  // 6. Valid dual-PQC-verified `release_seq: 2` (>= min_release_seq 2) refreshes tries and boots!
+  const resV2 = await dispatchStage0MultiKernel({
+    selectedEntry: relV2.entry,
+    allEntries: [relV2.entry],
+    explicitSelection: false,
+    bootState: persisted,
+    securityState: { version: 1, min_release_seq: 2, revoked_keys: [] },
+    trust,
+    release: relV2.release,
+    pqc,
+    readKernelBundle: async () => relV2.bundle,
+    bundledWasmBytes: wasmV2,
+    bundledJsBytes: glueBytes,
+    bundledWasmPinSha384: wasmV2Sha,
+    persistBootState: async next => { persisted = next; },
+    nowSec: 1_700_000_090,
+  });
+  assert.equal(resV2.ok, true, 'verified release_seq 2 must refresh exhausted release_seq 1 tries');
+  assert.equal(resV2.instance.kernel.kernel_tag(), 52);
+  assert.equal(persisted.entries['local:os-local.conf'].status, 'unblessed');
+  assert.equal(persisted.entries['local:os-local.conf'].tries_left, 3);
+  assert.equal(persisted.entries['local:os-local.conf'].release_seq, 2);
+
+  // 7. Codex P1 regression: 3 instantiation traps on an initially untracked signed release MUST
+  //    record its authenticated release_seq and exhaust strictly after 3 attempts (attempt 4 MUST
+  //    NOT treat the same release as an upgrade and grant 3 more tries!).
+  let untrackedState = {
+    version: 1,
+    next_attempt_id: 1,
+    active_attempt: null,
+    entries: {},
+  };
+  let instantiateCalls = 0;
+  for (let i = 1; i <= 4; i += 1) {
+    const attemptRes = await dispatchStage0MultiKernel({
+      selectedEntry: relV2.entry,
+      allEntries: [relV2.entry],
+      explicitSelection: false,
+      bootState: untrackedState,
+      securityState: { version: 1, min_release_seq: 1, revoked_keys: [] },
+      trust,
+      release: relV2.release,
+      pqc,
+      readKernelBundle: async () => relV2.bundle,
+      bundledWasmBytes: wasmV2,
+      bundledJsBytes: glueBytes,
+      bundledWasmPinSha384: wasmV2Sha,
+      instantiateKernel: async () => {
+        instantiateCalls += 1;
+        throw new Error('simulated instantiation trap');
+      },
+      persistBootState: async next => { untrackedState = next; },
+      nowSec: 1_700_000_200 + i,
+    });
+    assert.equal(attemptRes.ok, false);
+    assert.equal(untrackedState.entries['local:os-local.conf'].release_seq, 2);
+  }
+  assert.equal(instantiateCalls, 3, 'exhausted signed release must NEVER get a second set of 3 tries');
+  assert.equal(untrackedState.entries['local:os-local.conf'].status, 'bad');
+  assert.equal(untrackedState.entries['local:os-local.conf'].tries_left, 0);
+
+  // 8. Codex P2 regression: Descriptor-only release_seq (with unsequenced manifest and floor 0)
+  //    MUST refresh exhausted prior-version tries consistently with Rust selection!
+  const { trust: trustFloor0 } = makeTrustV3({
+    epoch: 1,
+    minReleaseSeq: 0,
+    rootMldsa: [ROOT_ML_1],
+    rootSlh: [ROOT_SLH_1],
+    releaseKeys: [REL_KEY_A],
+    releaseSlhKeys: [REL_SLH_A],
+  });
+  const unseqManifestRelease = { ...relV2.release };
+  delete unseqManifestRelease.release_seq;
+  let descOnlyState = {
+    version: 1,
+    next_attempt_id: 5,
+    active_attempt: null,
+    entries: {
+      'local:os-local.conf': {
+        qualified_id: 'local:os-local.conf',
+        tries_left: 0,
+        tries_done: 3,
+        status: 'bad',
+        release_seq: 1,
+        last_attempt_id: 4,
+        updated_at_sec: 1_700_000_000,
+      },
+    },
+  };
+  const descOnlyRes = await dispatchStage0MultiKernel({
+    selectedEntry: relV2.entry,
+    allEntries: [relV2.entry],
+    explicitSelection: false,
+    bootState: descOnlyState,
+    securityState: { version: 1, min_release_seq: 0, revoked_keys: [] },
+    trust: trustFloor0,
+    release: unseqManifestRelease,
+    pqc,
+    readKernelBundle: async () => relV2.bundle,
+    bundledWasmBytes: wasmV2,
+    bundledJsBytes: glueBytes,
+    bundledWasmPinSha384: wasmV2Sha,
+    persistBootState: async next => { descOnlyState = next; },
+    nowSec: 1_700_000_300,
+  });
+  assert.equal(descOnlyRes.ok, true, 'descriptor-only newer release_seq must refresh exhausted tries');
+  assert.equal(descOnlyState.entries['local:os-local.conf'].status, 'unblessed');
+  assert.equal(descOnlyState.entries['local:os-local.conf'].tries_left, 3);
+  assert.equal(descOnlyState.entries['local:os-local.conf'].release_seq, 2);
+});

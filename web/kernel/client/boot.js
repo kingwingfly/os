@@ -1228,6 +1228,7 @@ function boot(bootOverride = null) {
         prof ? JSON.stringify(prof) : undefined,
         Object.keys(baseOpts).length > 0 ? JSON.stringify(baseOpts) : undefined,
       );
+      await kernelCtx.flushPendingBootAndSecurityState(kernelCtx.kernel);
       const rbEspInfo = JSON.parse(inspectRaw);
       const rbSelected = rbEspInfo?.selected ?? null;
       if (!rbSelected) {
@@ -1363,6 +1364,7 @@ function boot(bootOverride = null) {
             profile ? JSON.stringify(profile) : undefined,
             cachedOptsJson,
           ));
+          await kernelCtx.flushPendingBootAndSecurityState(kernelCtx.kernel);
         } catch (err) {
           stage0InspectErr = err;
           espInfo = null;
@@ -1443,6 +1445,7 @@ function boot(bootOverride = null) {
                 profile ? JSON.stringify(profile) : undefined,
                 kernelCtx.bootOptsCached ? JSON.stringify(kernelCtx.bootOptsCached) : undefined,
               ));
+              await kernelCtx.flushPendingBootAndSecurityState(kernelCtx.kernel);
             } catch { /* retain prior espInfo */ }
           }
           // Phase 3 R5-H21: Surface malformed explicit URL/stored/interactive boot selections as
@@ -1953,6 +1956,7 @@ function boot(bootOverride = null) {
                 profile ? JSON.stringify(profile) : undefined,
                 kernelCtx.bootOptsCached ? JSON.stringify(kernelCtx.bootOptsCached) : undefined,
               ));
+              await kernelCtx.flushPendingBootAndSecurityState(kernelCtx.kernel);
             } catch { /* retain prior espInfo */ }
             if (pendingChoice?.onAttemptResult) {
               pendingChoice.onAttemptResult({

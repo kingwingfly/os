@@ -1809,6 +1809,10 @@ pub async fn internal(
                 if let Err(e) = crate::system::select(db, generation.as_deref()) {
                     return (crate::api::errno_reply(&e), false);
                 }
+                // Bind the credential to an authority-mounted filesystem generation only when one
+                // is actually active in `db.image`; a verified staged-ASSETS boot pin leaves
+                // `db.image == None` and runs against the built-in `/usr`.
+                let bound_generation = db.image.as_ref().map(|m| m.id.clone());
                 let effective_cloud = asked.cloud_access && asked.scope.cloud_fs;
                 if let Err(e) = crate::iam::stamp_epoch(db, &mut asked.scope) {
                     return (crate::api::errno_reply(&e.into()), false);
@@ -1842,7 +1846,7 @@ pub async fn internal(
                         text(&lineage),
                         int(expires),
                         text(&placement.to_string()),
-                        generation.as_deref().into(),
+                        bound_generation.as_deref().into(),
                         int(u8::from(effective_cloud)),
                     ],
                 );

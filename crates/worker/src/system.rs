@@ -22,6 +22,16 @@ const INO: u64 = 2 << 40;
 const STRIDE: u64 = 1 << 20;
 const GENERATIONS_MAX: usize = 32;
 const VERIFIED_META_CACHE_MAX: usize = 16;
+const REQUIRED_BOOT_RESOURCES: &[&str] = &[
+    "/index.html",
+    "/client-kernel.js",
+    "/client_kernel_bg.wasm",
+    "/pqc-verify.js",
+    "/pqc_verify_bg.wasm",
+    "/wasi-process.js",
+    "/pkg/frontend.js",
+    "/pkg/frontend_bg.wasm",
+];
 type Result<T> = std::result::Result<T, Error>;
 fn invalid(e: impl std::fmt::Display) -> Error {
     Error::because(Errno::EINVAL, e.to_string())
@@ -67,11 +77,35 @@ thread_local! {
     static TRUST: RefCell<LoadedTrust> = RefCell::new(LoadedTrust::default());
     static BOOT_FILES_CACHE: RefCell<BTreeMap<(String, String), CachedBootFiles>> = const { RefCell::new(BTreeMap::new()) };
     static KERNEL_SIDECAR_CACHE: RefCell<BTreeMap<(String, String), CachedKernelSidecar>> = const { RefCell::new(BTreeMap::new()) };
+    static STAGED_DEFAULT_CACHE: RefCell<BTreeSet<(String, String)>> = const { RefCell::new(BTreeSet::new()) };
+    static CURRENT_STAGED_DEFAULT: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
 }
 
 fn clear_verified_meta_caches() {
     BOOT_FILES_CACHE.with(|c| c.borrow_mut().clear());
     KERNEL_SIDECAR_CACHE.with(|c| c.borrow_mut().clear());
+    STAGED_DEFAULT_CACHE.with(|c| c.borrow_mut().clear());
+    CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = None);
+}
+
+fn is_verified_staged_boot_pin(id: &str) -> bool {
+    let active_pin = TRUST.with(|t| t.borrow().pin.clone());
+    let Some(pin) = active_pin else {
+        return false;
+    };
+    CURRENT_STAGED_DEFAULT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|(cached_pin, cached_id)| cached_pin == &pin && cached_id == id)
+    })
+}
+
+/// Refresh the isolate's currently verified staged-`ASSETS` boot release pointer for `X-OS-Release`
+/// requests on fresh deployments before any authority release has been activated.
+pub async fn refresh_staged_default(env: &Env) {
+    if resolve_staged_default(env).await.is_err() {
+        CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = None);
+    }
 }
 
 /// Append `chunk` into `out`, failing closed with `Errno::E2BIG` BEFORE allocating past `max_bytes`.
@@ -350,16 +384,7 @@ impl Package {
         let composition = Composition::new(&images[3], &images[4..]).map_err(invalid)?;
         // Early boot has a fixed protocol entry point. An incomplete generation cannot
         // become the default just because a publisher signed its manifest.
-        for required in [
-            "/index.html",
-            "/client-kernel.js",
-            "/client_kernel_bg.wasm",
-            "/pqc-verify.js",
-            "/pqc_verify_bg.wasm",
-            "/wasi-process.js",
-            "/pkg/frontend.js",
-            "/pkg/frontend_bg.wasm",
-        ] {
+        for &required in REQUIRED_BOOT_RESOURCES {
             if !images[0]
                 .entries
                 .iter()
@@ -414,9 +439,22 @@ pub fn select(db: &mut Db, id: Option<&str>) -> Result<()> {
         return Ok(());
     }
     os_image::unhex::<48>(id).map_err(invalid)?;
-    let row = stored(db, id)
-        .filter(|row| row.state == "verified" && row.approved != 0)
-        .ok_or(Errno::ESTALE)?;
+    let existing = stored(db, id);
+    let Some(row) = existing else {
+        // On a fresh deployment with no authority-activated release (`system.active` absent and no
+        // staged/unapproved `system_releases` row for `id`), allow the verified staged `ASSETS`
+        // boot release ID carried in `X-OS-Release` without mounting an unapproved image onto the
+        // authority filesystem. Any unknown, unverified, or authority-managed release still fails
+        // closed with `ESTALE`.
+        if db.meta("system.active").is_none() && is_verified_staged_boot_pin(id) {
+            db.image = None;
+            return Ok(());
+        }
+        return Err(Errno::ESTALE.into());
+    };
+    if row.state != "verified" || row.approved == 0 {
+        return Err(Errno::ESTALE.into());
+    }
     let view = verified(&row)?;
     let mut entries = BTreeMap::new();
     for (index, entry) in view.composition.entries.values().enumerate() {
@@ -546,8 +584,14 @@ async fn metadata(env: &Env, path: &str) -> Result<String> {
         .fetch_request(Request::new(&format!("https://assets{path}"), Method::Get).map_err(io)?)
         .await
         .map_err(io)?;
-    if response.status_code() != 200 {
+    if response.status_code() == 404 {
         return Err(Errno::ENOENT.into());
+    }
+    if response.status_code() != 200 {
+        return Err(Error::because(
+            Errno::EIO,
+            format!("asset {path} returned HTTP {}", response.status_code()),
+        ));
     }
     let bytes = read_response_bounded(&mut response, os_image::MANIFEST_MAX).await?;
     String::from_utf8(bytes).map_err(invalid)
@@ -864,8 +908,9 @@ fn build_boot_entries_payload(
     payload
 }
 
-pub async fn internal(req: &mut Request, state: &State) -> worker::Result<Reply> {
+pub async fn internal(req: &mut Request, env: &Env, state: &State) -> worker::Result<Reply> {
     if req.path() == "/internal/boot" {
+        configure(env).await?;
         return transact(state, |db| {
             // H4/C4: Always publish current trust head even when the previously active release
             // no longer verifies (revoked publisher key or raised min_release_seq), setting
@@ -1095,6 +1140,246 @@ fn parse_kernel_sidecar_route(path: &str) -> Option<(&str, KernelSidecarKind)> {
     }
 }
 
+#[derive(Clone)]
+struct StagedDefaultBundle {
+    release_bytes: Vec<u8>,
+    manifest_bytes: Vec<u8>,
+    release_sig: Vec<u8>,
+    kernel_bytes: Vec<u8>,
+    kernel_sig: Vec<u8>,
+    initramfs_bytes: Vec<u8>,
+    initramfs_sig: Vec<u8>,
+    boot_image_bytes: Vec<u8>,
+    boot_image_sig: Vec<u8>,
+}
+
+enum StagedDefaultResolution {
+    Absent,
+    Verified(String),
+    Invalid,
+}
+
+fn verify_staged_default_bundle(
+    bundle: &StagedDefaultBundle,
+    trust: &Trust,
+    now: u64,
+) -> Result<(String, CachedBootFiles, CachedKernelSidecar)> {
+    let id = os_image::digest(&bundle.release_bytes);
+    if bundle.manifest_bytes != bundle.release_bytes
+        || os_image::digest(&bundle.manifest_bytes) != id
+    {
+        return Err(invalid("staged release manifest mismatch"));
+    }
+    let release = Release::parse(&bundle.release_bytes).map_err(invalid)?;
+    trust
+        .verify_dual_at(
+            os_image::SIGNING_DOMAIN_RELEASE_V4,
+            &bundle.release_bytes,
+            &bundle.release_sig,
+            now,
+        )
+        .map_err(invalid)?;
+    trust.check_release_seq(&release).map_err(invalid)?;
+
+    let kernel_desc =
+        abi::boot::parse_kernel_descriptor(&bundle.kernel_bytes).map_err(invalid)?;
+    if !kernel_desc.is_bootable_kernel() || kernel_desc.architecture != "wasm32" {
+        return Err(invalid("kernel descriptor kind/architecture mismatch"));
+    }
+    release
+        .verify_kernel_descriptor_binding(
+            &bundle.kernel_bytes,
+            &kernel_desc.sha384,
+            kernel_desc.initramfs_sha384.as_deref(),
+        )
+        .map_err(invalid)?;
+    trust
+        .verify_dual_at(
+            os_image::SIGNING_DOMAIN_KERNEL_V4,
+            &bundle.kernel_bytes,
+            &bundle.kernel_sig,
+            now,
+        )
+        .map_err(invalid)?;
+
+    let initramfs_desc =
+        abi::boot::parse_kernel_descriptor(&bundle.initramfs_bytes).map_err(invalid)?;
+    release
+        .verify_initramfs_descriptor_binding(
+            &bundle.initramfs_bytes,
+            &initramfs_desc.kind,
+            &initramfs_desc.architecture,
+            &initramfs_desc.sha384,
+        )
+        .map_err(invalid)?;
+    trust
+        .verify_dual_at(
+            os_image::SIGNING_DOMAIN_KERNEL_V4,
+            &bundle.initramfs_bytes,
+            &bundle.initramfs_sig,
+            now,
+        )
+        .map_err(invalid)?;
+
+    if os_image::digest(&bundle.boot_image_bytes) != release.boot {
+        return Err(invalid("boot manifest digest mismatch"));
+    }
+    trust
+        .verify_dual_at(
+            os_image::SIGNING_DOMAIN_IMAGE_V4,
+            &bundle.boot_image_bytes,
+            &bundle.boot_image_sig,
+            now,
+        )
+        .map_err(invalid)?;
+    let boot_image = Image::parse(&bundle.boot_image_bytes).map_err(invalid)?;
+    if boot_image.kind != Kind::Boot {
+        return Err(invalid("boot image kind mismatch"));
+    }
+    release.verify_boot_loader(&boot_image).map_err(invalid)?;
+    if boot_image
+        .entries
+        .iter()
+        .any(|e| matches!(e.node, os_image::Node::Symlink { .. }))
+    {
+        return Err(invalid("boot assets cannot contain symlinks"));
+    }
+    for &required in REQUIRED_BOOT_RESOURCES {
+        if !boot_image
+            .entries
+            .iter()
+            .any(|e| e.path == required && matches!(e.node, os_image::Node::File { .. }))
+        {
+            return Err(invalid(format!("boot resource missing: {required}")));
+        }
+    }
+    let mut files = BTreeMap::new();
+    for e in boot_image.entries {
+        if let os_image::Node::File { sha384, .. } = e.node {
+            files.insert(e.path, sha384);
+        }
+    }
+    let sidecar = CachedKernelSidecar {
+        kernel_raw: bundle.kernel_bytes.clone(),
+        kernel_sig: bundle.kernel_sig.clone(),
+        initramfs_raw: bundle.initramfs_bytes.clone(),
+        initramfs_sig: bundle.initramfs_sig.clone(),
+    };
+    Ok((id, CachedBootFiles { files }, sidecar))
+}
+
+fn apply_staged_default_to_boot_entry(
+    entry: &mut Value,
+    active_unhealthy: bool,
+    staged: StagedDefaultResolution,
+) -> bool {
+    if active_unhealthy {
+        return true;
+    }
+    if entry["default"].as_str().is_some() {
+        return false;
+    }
+    match staged {
+        StagedDefaultResolution::Verified(id) => {
+            entry["default"] = Value::String(id);
+            false
+        }
+        StagedDefaultResolution::Absent => false,
+        StagedDefaultResolution::Invalid => true,
+    }
+}
+
+async fn resolve_staged_default(env: &Env) -> worker::Result<StagedDefaultResolution> {
+    configure(env).await?;
+    let Some(pin) = TRUST.with(|t| t.borrow().pin.clone()) else {
+        CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = None);
+        return Ok(StagedDefaultResolution::Absent);
+    };
+    // Always read the mutable `/boot/release.json` pointer before checking the verification cache
+    // so asset restaging or pointer invalidation under the same trust pin is observed immediately.
+    let release_text = match metadata(env, "/boot/release.json").await {
+        Ok(text) => text,
+        Err(e) if e.errno == Errno::ENOENT => {
+            CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = None);
+            return Ok(StagedDefaultResolution::Absent);
+        }
+        Err(e) => {
+            CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = None);
+            worker::console_error!("staged /boot/release.json fetch failed: {e}");
+            return Ok(StagedDefaultResolution::Invalid);
+        }
+    };
+    let id = os_image::digest(release_text.as_bytes());
+    let cache_key = (pin.clone(), id.clone());
+    if STAGED_DEFAULT_CACHE.with(|c| c.borrow().contains(&cache_key)) {
+        CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = Some(cache_key));
+        return Ok(StagedDefaultResolution::Verified(id));
+    }
+    let verified: Result<(String, CachedBootFiles, CachedKernelSidecar)> = async {
+        let manifest_text = metadata(env, &format!("/boot/releases/{id}/manifest.json")).await?;
+        if manifest_text.as_bytes() != release_text.as_bytes() {
+            return Err(invalid("staged release manifest mismatch"));
+        }
+        let release_parsed = Release::parse(release_text.as_bytes()).map_err(invalid)?;
+        let release_sig = metadata(env, &format!("/boot/releases/{id}/signature.json")).await?;
+        let kernel_text = metadata(env, &format!("/boot/releases/{id}/kernel.json")).await?;
+        let kernel_sig = metadata(env, &format!("/boot/releases/{id}/kernel.sig")).await?;
+        let initramfs_text = metadata(env, &format!("/boot/releases/{id}/initramfs.json")).await?;
+        let initramfs_sig = metadata(env, &format!("/boot/releases/{id}/initramfs.sig")).await?;
+        let boot_image_text =
+            metadata(env, &format!("/boot/images/{}.json", release_parsed.boot)).await?;
+        let boot_image_sig =
+            metadata(env, &format!("/boot/images/{}.sig", release_parsed.boot)).await?;
+        let bundle = StagedDefaultBundle {
+            release_bytes: release_text.into_bytes(),
+            manifest_bytes: manifest_text.into_bytes(),
+            release_sig: release_sig.into_bytes(),
+            kernel_bytes: kernel_text.into_bytes(),
+            kernel_sig: kernel_sig.into_bytes(),
+            initramfs_bytes: initramfs_text.into_bytes(),
+            initramfs_sig: initramfs_sig.into_bytes(),
+            boot_image_bytes: boot_image_text.into_bytes(),
+            boot_image_sig: boot_image_sig.into_bytes(),
+        };
+        let now = current_unix_secs();
+        TRUST.with(|t| verify_staged_default_bundle(&bundle, &t.borrow().trust, now))
+    }
+    .await;
+    match verified {
+        Ok((verified_id, boot_files, sidecar)) => {
+            let key = (pin.clone(), verified_id.clone());
+            STAGED_DEFAULT_CACHE.with(|c| {
+                let mut set = c.borrow_mut();
+                if set.len() >= VERIFIED_META_CACHE_MAX {
+                    set.clear();
+                }
+                set.insert(key.clone());
+            });
+            CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = Some(key));
+            BOOT_FILES_CACHE.with(|c| {
+                let mut map = c.borrow_mut();
+                if map.len() >= VERIFIED_META_CACHE_MAX {
+                    map.clear();
+                }
+                map.insert((pin.clone(), verified_id.clone()), boot_files);
+            });
+            KERNEL_SIDECAR_CACHE.with(|c| {
+                let mut map = c.borrow_mut();
+                if map.len() >= VERIFIED_META_CACHE_MAX {
+                    map.clear();
+                }
+                map.insert((pin, verified_id.clone()), sidecar);
+            });
+            Ok(StagedDefaultResolution::Verified(verified_id))
+        }
+        Err(e) => {
+            CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = None);
+            worker::console_error!("staged /boot/release.json verification failed: {e}");
+            Ok(StagedDefaultResolution::Invalid)
+        }
+    }
+}
+
 /// Pre-VFS boot views. Their policy is the authority's; the Worker only makes the
 /// immutable bytes obtainable. Recovery keeps account authentication available.
 pub async fn route(req: Request, env: &Env) -> worker::Result<Response> {
@@ -1141,6 +1426,12 @@ pub async fn route(req: Request, env: &Env) -> worker::Result<Response> {
             .and_then(|obj| obj.remove("_active_unhealthy"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let effective_unhealthy = if entry["default"].is_null() && !active_unhealthy {
+            let staged = resolve_staged_default(env).await?;
+            apply_staged_default_to_boot_entry(&mut entry, active_unhealthy, staged)
+        } else {
+            active_unhealthy
+        };
         if path == "/boot/entries" {
             if let Some(rotations) = fetch_trust_rotations(env).await? {
                 entry["trust_rotations"] = serde_json::to_value(&rotations)
@@ -1150,7 +1441,7 @@ pub async fn route(req: Request, env: &Env) -> worker::Result<Response> {
             response.headers_mut().set("Cache-Control", "no-store")?;
             return Ok(response);
         }
-        if active_unhealthy {
+        if effective_unhealthy {
             return Ok(Response::from_html("<!doctype html><title>OS recovery</title><h1>The selected release cannot boot</h1><p>Its trust or compatibility check failed. Use recovery to inspect or roll back the release.</p><a href=\"/?recovery=1\">Open recovery</a>")?.with_status(503));
         }
         if let Some(id) = entry["default"].as_str() {
@@ -2030,5 +2321,213 @@ mod tests {
             }],
         };
         assert!(build_content_plan(&rel_id, &[boot_img, bad_base]).is_err());
+    }
+
+    fn staged_bundle_from_package(pkg: &Package) -> StagedDefaultBundle {
+        StagedDefaultBundle {
+            release_bytes: pkg.release.bytes.as_bytes().to_vec(),
+            manifest_bytes: pkg.release.bytes.as_bytes().to_vec(),
+            release_sig: pkg.release.signature.as_bytes().to_vec(),
+            kernel_bytes: pkg.kernel.bytes.as_bytes().to_vec(),
+            kernel_sig: pkg.kernel.signature.as_bytes().to_vec(),
+            initramfs_bytes: pkg.initramfs.bytes.as_bytes().to_vec(),
+            initramfs_sig: pkg.initramfs.signature.as_bytes().to_vec(),
+            boot_image_bytes: pkg.images[0].bytes.as_bytes().to_vec(),
+            boot_image_sig: pkg.images[0].signature.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn staged_default_bundle_verifies_and_resolves_when_authority_has_no_active() {
+        let (id, pkg, _release, mut trust, _bundle) = make_signed_test_package(0x55, Some(2));
+        trust.min_release_seq = 2;
+        let raw_trust = serde_json::to_vec(&trust).unwrap();
+        let staged_bundle = staged_bundle_from_package(&pkg);
+
+        let (verified_id, boot_files, sidecar) =
+            verify_staged_default_bundle(&staged_bundle, &trust, 1_700_000_000)
+                .expect("dual-signed staged release bundle must verify");
+        assert_eq!(verified_id, id);
+        for &required in REQUIRED_BOOT_RESOURCES {
+            assert!(
+                boot_files.files.contains_key(required),
+                "verified staged boot files must include {required}"
+            );
+        }
+        assert_eq!(sidecar.kernel_raw, staged_bundle.kernel_bytes);
+        assert_eq!(sidecar.initramfs_raw, staged_bundle.initramfs_bytes);
+
+        let mut entry = build_boot_entries_payload(None, &trust, &raw_trust, None);
+        assert!(entry["default"].is_null());
+        let unhealthy = apply_staged_default_to_boot_entry(
+            &mut entry,
+            false,
+            StagedDefaultResolution::Verified(verified_id.clone()),
+        );
+        assert!(!unhealthy);
+        assert_eq!(entry["default"], verified_id);
+        assert_eq!(entry["trust_b64"], os_image::b64url_encode(&raw_trust));
+    }
+
+    #[test]
+    fn staged_default_respects_authority_active_and_never_bypasses_unhealthy() {
+        let (_bundle, trust) = test_dual_signer(0x56);
+        let staged_id = os_image::digest(b"verified-staged-release");
+        let raw_trust = serde_json::to_vec(&trust).unwrap();
+        let explicit_active_id = os_image::digest(b"explicit-authority-active-release");
+
+        // 1. Explicit AUTHORITY `system.active` MUST take precedence over staged `/boot/release.json`.
+        let mut entry_active =
+            build_boot_entries_payload(Some(explicit_active_id.clone()), &trust, &raw_trust, None);
+        let unhealthy = apply_staged_default_to_boot_entry(
+            &mut entry_active,
+            false,
+            StagedDefaultResolution::Verified(staged_id.clone()),
+        );
+        assert!(!unhealthy);
+        assert_eq!(entry_active["default"], explicit_active_id);
+
+        // 2. `active_unhealthy == true` MUST NEVER be bypassed by staged `/boot/release.json`.
+        let mut entry_unhealthy = build_boot_entries_payload(None, &trust, &raw_trust, None);
+        let unhealthy = apply_staged_default_to_boot_entry(
+            &mut entry_unhealthy,
+            true,
+            StagedDefaultResolution::Verified(staged_id),
+        );
+        assert!(unhealthy, "active_unhealthy must remain true (503 recovery)");
+        assert!(entry_unhealthy["default"].is_null());
+
+        // 3. Absent `/boot/release.json` (ENOENT or unpinned trust) cleanly keeps `default: null` & healthy.
+        let mut entry_absent = build_boot_entries_payload(None, &trust, &raw_trust, None);
+        let unhealthy = apply_staged_default_to_boot_entry(
+            &mut entry_absent,
+            false,
+            StagedDefaultResolution::Absent,
+        );
+        assert!(!unhealthy);
+        assert!(entry_absent["default"].is_null());
+
+        // 4. Present-but-invalid staged `/boot/release.json` under pinned trust keeps `default: null`
+        //    and marks HTML routes unhealthy (503 recovery, never silent legacy downgrade).
+        let mut entry_invalid = build_boot_entries_payload(None, &trust, &raw_trust, None);
+        let unhealthy = apply_staged_default_to_boot_entry(
+            &mut entry_invalid,
+            false,
+            StagedDefaultResolution::Invalid,
+        );
+        assert!(unhealthy);
+        assert!(entry_invalid["default"].is_null());
+    }
+
+    #[test]
+    fn staged_default_bundle_rejects_tampered_unsigned_revoked_and_rolled_back() {
+        let (_id, pkg, _release, mut trust, bundle) = make_signed_test_package(0x57, Some(2));
+        trust.min_release_seq = 2;
+        let valid = staged_bundle_from_package(&pkg);
+        let now = 1_700_000_000;
+
+        // 1. Mismatched `/boot/release.json` vs `/boot/releases/<id>/manifest.json`.
+        let mut mismatched = valid.clone();
+        mismatched.manifest_bytes.push(b' ');
+        assert!(verify_staged_default_bundle(&mismatched, &trust, now).is_err());
+
+        // 2. Single-sig v3 downgrade / unsigned release signature.
+        let mut downgraded = valid.clone();
+        let single_sig = os_image::sign_mldsa87(
+            os_image::SIGNING_DOMAIN_RELEASE_V4,
+            &downgraded.release_bytes,
+            &bundle.ml_dsa_87_seed,
+        )
+        .unwrap();
+        downgraded.release_sig = serde_json::to_vec(&single_sig).unwrap();
+        assert!(verify_staged_default_bundle(&downgraded, &trust, now).is_err());
+
+        let mut unsigned = valid.clone();
+        unsigned.release_sig = b"{}".to_vec();
+        assert!(verify_staged_default_bundle(&unsigned, &trust, now).is_err());
+
+        // 3. Revoked publisher key (ML-DSA or SLH-DSA).
+        let pks = bundle.public_keys();
+        let mut revoked_ml = trust.clone();
+        revoked_ml.revoked.insert(pks.dsa_kid_hex.clone());
+        assert!(verify_staged_default_bundle(&valid, &revoked_ml, now).is_err());
+
+        let mut revoked_slh = trust.clone();
+        revoked_slh.revoked.insert(pks.slh_kid_hex.clone());
+        assert!(verify_staged_default_bundle(&valid, &revoked_slh, now).is_err());
+
+        // 4. Rolled-back release_seq (< min_release_seq) or missing release_seq when floor > 0.
+        let mut higher_floor = trust.clone();
+        higher_floor.min_release_seq = 3;
+        assert!(verify_staged_default_bundle(&valid, &higher_floor, now).is_err());
+
+        let (_id_unseq, pkg_unseq, _, _, _) = make_signed_test_package(0x57, None);
+        let unseq_bundle = staged_bundle_from_package(&pkg_unseq);
+        assert!(verify_staged_default_bundle(&unseq_bundle, &trust, now).is_err());
+
+        // 5. Tampered kernel descriptor, initramfs descriptor, or boot image manifest.
+        let mut bad_kernel = valid.clone();
+        bad_kernel.kernel_bytes.push(b' ');
+        assert!(verify_staged_default_bundle(&bad_kernel, &trust, now).is_err());
+
+        let mut bad_initrd = valid.clone();
+        bad_initrd.initramfs_bytes.push(b' ');
+        assert!(verify_staged_default_bundle(&bad_initrd, &trust, now).is_err());
+
+        let mut bad_boot = valid.clone();
+        bad_boot.boot_image_bytes.push(b' ');
+        assert!(verify_staged_default_bundle(&bad_boot, &trust, now).is_err());
+
+        // 6. Empty/unpinned default Trust rejects any staged bundle.
+        assert!(verify_staged_default_bundle(&valid, &Trust::default(), now).is_err());
+    }
+
+    #[test]
+    fn select_allows_verified_staged_boot_pin_only_when_no_authority_release_exists() {
+        let (_bundle, trust) = test_dual_signer(0x58);
+        let raw_trust = serde_json::to_vec(&trust).unwrap();
+        let pin = os_image::sha384_hex(&raw_trust);
+        let staged_id = os_image::digest(b"verified-staged-boot-release");
+        let other_id = os_image::digest(b"other-unverified-release");
+
+        TRUST.with(|t| {
+            *t.borrow_mut() = LoadedTrust {
+                pin: Some(pin.clone()),
+                raw_bytes: raw_trust,
+                trust,
+            };
+        });
+        CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = Some((pin.clone(), staged_id.clone())));
+
+        let mut db = Db::test_authority();
+        db.run(
+            "CREATE TABLE IF NOT EXISTS system_releases(id TEXT PRIMARY KEY, ordinal INTEGER UNIQUE NOT NULL, package TEXT NOT NULL, state TEXT NOT NULL, ticket TEXT, expires INTEGER NOT NULL, approved INTEGER NOT NULL DEFAULT 0, pending TEXT)",
+            vec![],
+        );
+        // 1. Fresh authority (`system.active` absent, no `system_releases` row): verified staged
+        //    boot pin succeeds without mounting an unapproved image (`db.image` remains `None`).
+        select(&mut db, Some(&staged_id))
+            .expect("verified staged boot pin must be accepted on fresh authority");
+        assert!(db.image.is_none());
+
+        // 2. Arbitrary / unverified 96-hex ID still fails closed with ESTALE.
+        assert_eq!(select(&mut db, Some(&other_id)).unwrap_err().errno, Errno::ESTALE);
+
+        // 3. Unapproved row in `system_releases` for the SAME ID MUST fail closed with ESTALE
+        //    (never weakening the authority approval requirement).
+        db.run(
+            "INSERT INTO system_releases(id,ordinal,package,state,ticket,expires,approved) VALUES(?,1,'{}','staging',NULL,0,0)",
+            vec![text(&staged_id)],
+        );
+        assert_eq!(select(&mut db, Some(&staged_id)).unwrap_err().errno, Errno::ESTALE);
+        db.run("DELETE FROM system_releases WHERE id=?", vec![text(&staged_id)]);
+
+        // 4. Once `system.active` is explicitly set, staged boot pin MUST NOT bypass ESTALE.
+        db.set_meta("system.active", &other_id);
+        assert_eq!(select(&mut db, Some(&staged_id)).unwrap_err().errno, Errno::ESTALE);
+
+        // Clean up thread-local state so other tests remain isolated.
+        TRUST.with(|t| *t.borrow_mut() = LoadedTrust::default());
+        clear_verified_meta_caches();
     }
 }

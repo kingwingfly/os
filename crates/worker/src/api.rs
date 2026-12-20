@@ -563,7 +563,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
     };
     match (method.clone(), endpoint.as_str()) {
         (_, "/internal/boot" | "/internal/system-prepared") => {
-            crate::system::internal(req, state).await
+            crate::system::internal(req, env, state).await
         }
         // System calls (sys.rs): what user space, the page, asks of the kernel.
         (Method::Post, "/api/sys") => crate::sys::handle(req, env, state, key).await,
