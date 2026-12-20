@@ -955,13 +955,14 @@ impl Kernel {
         self.vfs_rt.borrow().cowfs_ctx.borrow_mut().store = Some(Rc::clone(&js_store));
         let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(now_timespec);
 
+        let seed_artifacts = security.esp_seed_artifacts();
         let opened = crate::linux_boot::open_or_create_esp_with_seed(
             Rc::clone(&js_store),
             Rc::clone(&js_store),
             default_local_uuid,
             &version,
             CowFsConfig::local_browser(clock).with_arena(ArenaConfig::fixed_32mib()),
-            security.esp_seed_artifacts(),
+            seed_artifacts,
         )
         .await
         .map_err(|e| fail(Error::from(e)))?;
@@ -990,6 +991,43 @@ impl Kernel {
                 now_secs(),
             )
             .await;
+            if let (Some(trust), Some(upg)) = (
+                security.trust.as_ref(),
+                seed_artifacts.authenticated_upgrade,
+            ) {
+                let verified_seq = abi::boot::parse_kernel_descriptor(upg.kernel_raw())
+                    .ok()
+                    .and_then(|d| d.effective_release_seq())
+                    .or_else(|| security.binding.as_ref().and_then(|b| b.release_seq));
+                let effective_min_seq = boot_ctl
+                    .security_state
+                    .min_release_seq
+                    .max(trust.min_release_seq);
+                if let Some(new_seq) = verified_seq
+                    && let Ok(ref st) = state
+                    && let Some(default_entry) = st.entries.iter().find(|e| {
+                        e.source.is_local()
+                            && e.id == abi::boot::BOOT_DEFAULT_ENTRY_ID
+                            && e.kernel_path() == abi::boot::BOOT_DEFAULT_KERNEL_PATH
+                    })
+                    && let Ok(qid) = default_entry.effective_qualified_id()
+                    && crate::boot_ctl::refresh_exhausted_tries_for_signed_upgrade(
+                        &mut boot_ctl.boot_state,
+                        &qid,
+                        new_seq,
+                        effective_min_seq,
+                        now_secs(),
+                    )
+                {
+                    boot_ctl.mark_boot_state_dirty();
+                    crate::boot_ctl::write_esp_boot_state_mirror_best_effort(
+                        &opened.fs,
+                        opened.read_only,
+                        &boot_ctl.boot_state,
+                    )
+                    .await;
+                }
+            }
             self.vfs_rt.borrow_mut().boot_ctl = boot_ctl;
         }
         opened

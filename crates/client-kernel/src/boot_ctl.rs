@@ -352,12 +352,54 @@ pub fn merge_boot_state_monotonic(dst: &mut BootStateStore, src: &BootStateStore
     *dst != before
 }
 
+/// Refresh exhausted (`Bad` or `tries_left == 0 && !Good`) boot-attempt tries for `qualified_id`
+/// when a freshly dual-PQC-verified default release upgrades it to a strictly higher verified
+/// `release_seq >= 1` (including upgrading from `None` after prior unsigned/legacy boot failures),
+/// while strictly enforcing `new_release_seq >= min_release_seq`.
+///
+/// Never refreshes tries for the same or lower `release_seq`, unsequenced (`0`) releases,
+/// releases below `min_release_seq`, or already-blessed `Good` entries.
+pub fn refresh_exhausted_tries_for_signed_upgrade(
+    store: &mut BootStateStore,
+    qualified_id: &str,
+    new_release_seq: u64,
+    min_release_seq: u64,
+    now_sec: u64,
+) -> bool {
+    if new_release_seq == 0 || new_release_seq < min_release_seq {
+        return false;
+    }
+    let Some(rec) = store.entries.get_mut(qualified_id) else {
+        return false;
+    };
+    let exhausted =
+        rec.status == BootAttemptStatus::Bad || (!rec.status.is_good() && rec.tries_left == 0);
+    if !exhausted {
+        return false;
+    }
+    let strictly_newer = match rec.release_seq {
+        None => true,
+        Some(prev) => new_release_seq > prev,
+    };
+    if !strictly_newer {
+        return false;
+    }
+    rec.tries_left = DEFAULT_BOOT_TRIES;
+    rec.tries_done = 0;
+    rec.status = BootAttemptStatus::Unblessed;
+    rec.release_seq = Some(new_release_seq);
+    rec.last_blessed_attempt_id = None;
+    rec.updated_at_sec = now_sec.max(rec.updated_at_sec.saturating_add(1));
+    true
+}
+
 /// Resolve an optional `release_seq` for a boot candidate in strict precedence order:
 /// 1. Authenticated `release_seq` or `os.release_seq=<N>` inside the signed kernel/UKI descriptor,
-/// 2. Privileged `BOOT_IOC_REGISTER_TRIES` / `boot_state` record for `qualified_id`,
-/// 3. BLS `options` `os.release_seq=<N>`,
-/// 4. `primary_binding_seq` (ONLY supplied for the primary entry `idx == 0`; NEVER inherited onto
-///    non-primary fallback candidates — Phase 5 H1).
+/// 2. `primary_binding_seq` (ONLY supplied for a verified primary bundled entry `idx == 0` whose
+///    descriptor/WASM digests match the dual-PQC-signed release manifest; NEVER inherited onto
+///    non-primary fallback candidates — Phase 5 H1),
+/// 3. Privileged `BOOT_IOC_REGISTER_TRIES` / `boot_state` record for `qualified_id`,
+/// 4. BLS `options` `os.release_seq=<N>`.
 pub fn resolve_candidate_release_seq(
     entry: &BlsEntry,
     kdesc: Option<&WasmKernelDescriptor>,
@@ -375,6 +417,9 @@ pub fn resolve_candidate_release_seq(
     {
         return None;
     }
+    if let Some(seq) = primary_binding_seq.filter(|&s| s > 0) {
+        return Some(seq);
+    }
     if let Ok(qid) = entry.effective_qualified_id()
         && let Some(seq) = boot_state.entries.get(&qid).and_then(|r| r.release_seq)
     {
@@ -387,7 +432,7 @@ pub fn resolve_candidate_release_seq(
     {
         return Some(seq);
     }
-    primary_binding_seq
+    None
 }
 
 /// Extract an optional `release_seq` for a BLS entry from either a prior `BOOT_IOC_REGISTER_TRIES`
@@ -974,7 +1019,7 @@ pub async fn select_boot_attempt_with_fallback<F: Filesystem + ?Sized>(
         dispatched_kernel_sha384: policy.dispatched_kernel_sha384,
     };
 
-    let primary_exhausted_or_bad = boot_ctl
+    let mut primary_exhausted_or_bad = boot_ctl
         .boot_state
         .entries
         .get(&primary_qid)
@@ -982,6 +1027,38 @@ pub async fn select_boot_attempt_with_fallback<F: Filesystem + ?Sized>(
 
     let primary_kernel_res =
         verify_esp_boot_kernel_fs(esp_fs, primary_entry, &effective_policy).await;
+
+    let effective_min_release_seq = effective_trust_owned
+        .as_ref()
+        .map_or(boot_ctl.security_state.min_release_seq, |t| {
+            t.min_release_seq.max(boot_ctl.security_state.min_release_seq)
+        });
+
+    // When a freshly dual-PQC-verified default bundled release upgrades an exhausted entry to a
+    // strictly higher verified `release_seq >= 1` (or from `None` after prior unsigned boot
+    // failures) while satisfying `effective_min_release_seq`, refresh its boot tries once.
+    if primary_exhausted_or_bad
+        && effective_policy.trust.is_some()
+        && primary_entry.kernel_path() == abi::boot::BOOT_DEFAULT_KERNEL_PATH
+        && let Ok(ref kdesc) = primary_kernel_res
+        && abi::boot::is_bundled_kernel_wasm_path(&kdesc.wasm_path)
+        && effective_policy
+            .binding
+            .is_some_and(|b| kdesc.sha384 == b.client_kernel_sha384)
+        && let Some(new_seq) = kdesc
+            .effective_release_seq()
+            .or_else(|| effective_policy.binding.and_then(|b| b.release_seq))
+        && refresh_exhausted_tries_for_signed_upgrade(
+            &mut boot_ctl.boot_state,
+            &primary_qid,
+            new_seq,
+            effective_min_release_seq,
+            now_sec,
+        )
+    {
+        boot_ctl.mark_boot_state_dirty();
+        primary_exhausted_or_bad = false;
+    }
 
     // If an explicit oneshot / custom entry was requested and has NOT exhausted its tries, fail
     // closed with its exact verification errno (e.g. EACCES for missing .sig) rather than
@@ -1018,12 +1095,6 @@ pub async fn select_boot_attempt_with_fallback<F: Filesystem + ?Sized>(
 
     let mut verified_by_qid: BTreeMap<String, (BlsEntry, WasmKernelDescriptor)> = BTreeMap::new();
     let mut candidates: Vec<BootCandidate> = Vec::with_capacity(ordered_entries.len());
-
-    let effective_min_release_seq = effective_trust_owned
-        .as_ref()
-        .map_or(boot_ctl.security_state.min_release_seq, |t| {
-            t.min_release_seq.max(boot_ctl.security_state.min_release_seq)
-        });
 
     for (idx, entry) in ordered_entries.into_iter().enumerate() {
         let is_primary = idx == 0;
@@ -7608,6 +7679,250 @@ mod tests {
                 drop(var_view);
                 fs.close_clean().await.unwrap();
             }
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn refresh_exhausted_tries_for_signed_upgrade_enforces_monotonic_seq_and_floor() {
+        let mut store = BootStateStore::new();
+        store.next_attempt_id = 5;
+        store.entries.insert(
+            "local:os-local.conf".into(),
+            BootEntryAttemptRecord {
+                qualified_id: "local:os-local.conf".into(),
+                tries_left: 0,
+                tries_done: 3,
+                status: BootAttemptStatus::Bad,
+                release_seq: None,
+                last_attempt_id: 4,
+                last_blessed_attempt_id: None,
+                updated_at_sec: 1_700_000_010,
+            },
+        );
+
+        // 1. Unsequenced (0) or below min_release_seq MUST NOT refresh tries.
+        assert!(!refresh_exhausted_tries_for_signed_upgrade(
+            &mut store,
+            "local:os-local.conf",
+            0,
+            0,
+            1_700_000_020,
+        ));
+        assert!(!refresh_exhausted_tries_for_signed_upgrade(
+            &mut store,
+            "local:os-local.conf",
+            1,
+            2,
+            1_700_000_020,
+        ));
+        assert_eq!(store.entries["local:os-local.conf"].status, BootAttemptStatus::Bad);
+        assert_eq!(store.entries["local:os-local.conf"].tries_left, 0);
+
+        // 2. Upgrading from `release_seq: None` (unsigned failures) to verified `release_seq = 1`
+        //    refreshes tries while preserving `last_attempt_id` and bumping `updated_at_sec`.
+        let stale_esp_mirror = store.clone();
+        assert!(refresh_exhausted_tries_for_signed_upgrade(
+            &mut store,
+            "local:os-local.conf",
+            1,
+            1,
+            1_700_000_005, // even with backward clock skew, updated_at_sec strictly advances!
+        ));
+        let rec = &store.entries["local:os-local.conf"];
+        assert_eq!(rec.status, BootAttemptStatus::Unblessed);
+        assert_eq!(rec.tries_left, DEFAULT_BOOT_TRIES);
+        assert_eq!(rec.tries_done, 0);
+        assert_eq!(rec.release_seq, Some(1));
+        assert_eq!(rec.last_attempt_id, 4);
+        assert!(rec.updated_at_sec > 1_700_000_010);
+        store.validate().expect("refreshed boot state must stay valid");
+
+        // Stale ESP mirror with old `Bad` record MUST NOT clobber the refreshed record on merge.
+        assert!(!merge_boot_state_monotonic(&mut store, &stale_esp_mirror));
+        assert_eq!(store.entries["local:os-local.conf"].status, BootAttemptStatus::Unblessed);
+        assert_eq!(store.entries["local:os-local.conf"].tries_left, DEFAULT_BOOT_TRIES);
+
+        // 3. Exhausting `release_seq = 1` marks it `Bad` again; same-seq (1) and lower-seq MUST stay blocked!
+        {
+            let r = store.entries.get_mut("local:os-local.conf").unwrap();
+            r.tries_left = 0;
+            r.tries_done = 3;
+            r.status = BootAttemptStatus::Bad;
+        }
+        assert!(!refresh_exhausted_tries_for_signed_upgrade(
+            &mut store,
+            "local:os-local.conf",
+            1,
+            1,
+            1_700_000_050,
+        ));
+        assert_eq!(store.entries["local:os-local.conf"].status, BootAttemptStatus::Bad);
+
+        // 4. Upgrading to strictly higher `release_seq = 2` (>= min_release_seq 2) refreshes tries!
+        assert!(refresh_exhausted_tries_for_signed_upgrade(
+            &mut store,
+            "local:os-local.conf",
+            2,
+            2,
+            1_700_000_060,
+        ));
+        assert_eq!(store.entries["local:os-local.conf"].status, BootAttemptStatus::Unblessed);
+        assert_eq!(store.entries["local:os-local.conf"].tries_left, DEFAULT_BOOT_TRIES);
+        assert_eq!(store.entries["local:os-local.conf"].release_seq, Some(2));
+
+        // 5. Already-blessed `Good` entry is NEVER downgraded back to `Unblessed`.
+        {
+            let r = store.entries.get_mut("local:os-local.conf").unwrap();
+            r.status = BootAttemptStatus::Good;
+            r.tries_left = 0;
+            r.last_blessed_attempt_id = Some(4);
+        }
+        assert!(!refresh_exhausted_tries_for_signed_upgrade(
+            &mut store,
+            "local:os-local.conf",
+            3,
+            2,
+            1_700_000_070,
+        ));
+        assert_eq!(store.entries["local:os-local.conf"].status, BootAttemptStatus::Good);
+    }
+
+    #[test]
+    fn select_boot_attempt_refreshes_exhausted_default_entry_on_signed_upgrade_only() {
+        now_or_never(async {
+            let ml_seed = [0x69u8; image::ML_DSA_87_SEED_LEN];
+            let (trust, slh_sk) = crate::linux_boot::test_dual_trust(&ml_seed, 1, 2);
+            let kernel_sha = sha384_hex(b"bundled-kernel-v2-bytes");
+            let initrd_sha = sha384_hex(b"bundled-initramfs-v2-bytes");
+            let mut kdesc_v2 = abi::boot::default_kernel_descriptor_with_digests(
+                "3.0.0-os",
+                &kernel_sha,
+                &initrd_sha,
+            );
+            kdesc_v2.release_seq = Some(2);
+            let kdesc_v2_raw = serde_json::to_vec(&kdesc_v2).unwrap();
+            let kdesc_v2_sig = crate::linux_boot::test_sign_dual_bytes(
+                image::SIGNING_DOMAIN_KERNEL_V4,
+                &kdesc_v2_raw,
+                &ml_seed,
+                &slh_sk,
+            );
+            let idesc_v2 =
+                abi::boot::default_initramfs_descriptor_with_digest("3.0.0-os", &initrd_sha);
+            let idesc_v2_raw = serde_json::to_vec(&idesc_v2).unwrap();
+            let idesc_v2_sig = crate::linux_boot::test_sign_dual_bytes(
+                image::SIGNING_DOMAIN_KERNEL_V4,
+                &idesc_v2_raw,
+                &ml_seed,
+                &slh_sk,
+            );
+
+            let esp = MemFs::new(
+                FsId("tmpfs:esp-upgrade".into()),
+                1,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1_700_000_000, 0)),
+            );
+            let rcred = Cred::root();
+            let root = esp.root();
+            let mut wopts = OpenOptions::new();
+            wopts.write(true).create(true).truncate(true);
+            for (name, bytes) in [
+                ("vmlinuz-os-wasm", kdesc_v2_raw.as_slice()),
+                ("vmlinuz-os-wasm.sig", kdesc_v2_sig.as_slice()),
+                ("initramfs-os.img", idesc_v2_raw.as_slice()),
+                ("initramfs-os.img.sig", idesc_v2_sig.as_slice()),
+            ] {
+                let (_, open) = esp
+                    .create(&rcred, &root, name, 0o444, &wopts)
+                    .await
+                    .unwrap();
+                esp.write_at(&open, bytes, WriteAt::Offset(0))
+                    .await
+                    .unwrap();
+                esp.release(&open).await.unwrap();
+            }
+
+            let entry = abi::boot::default_local_bls_entry(None, "3.0.0-os");
+            let binding = crate::linux_boot::ReleaseKernelBinding {
+                client_kernel_sha384: kernel_sha,
+                kernel_descriptor_sha384: sha384_hex(&kdesc_v2_raw),
+                initramfs_descriptor_sha384: sha384_hex(&idesc_v2_raw),
+                initramfs_sha384: initrd_sha,
+                root_template_sha384: None,
+                release_seq: Some(2),
+            };
+            let policy = KernelVerificationPolicy {
+                trust: Some(&trust),
+                binding: Some(&binding),
+                allow_unsigned_kernel: false,
+                dispatched_kernel_sha384: None,
+            };
+
+            // Case A: Previously exhausted unsigned boot (`release_seq: None`, `Bad`, `tries_left: 0`)
+            // recovers cleanly on dual-PQC-verified `release_seq: 2`!
+            let mut ctl = BootCtlState::new();
+            ctl.boot_state.next_attempt_id = 4;
+            ctl.boot_state.entries.insert(
+                "local:os-local.conf".into(),
+                BootEntryAttemptRecord {
+                    qualified_id: "local:os-local.conf".into(),
+                    tries_left: 0,
+                    tries_done: 3,
+                    status: BootAttemptStatus::Bad,
+                    release_seq: None,
+                    last_attempt_id: 3,
+                    last_blessed_attempt_id: None,
+                    updated_at_sec: 1_700_000_000,
+                },
+            );
+            let (chosen, kdesc, sel) = select_boot_attempt_with_fallback(
+                &esp,
+                &mut ctl,
+                &entry,
+                std::slice::from_ref(&entry),
+                &policy,
+                false,
+                1_700_000_100,
+            )
+            .await
+            .expect("verified signed release upgrade must refresh exhausted unsigned boot tries");
+            assert_eq!(chosen.qualified_id, "local:os-local.conf");
+            assert_eq!(kdesc.release_seq, Some(2));
+            assert!(!sel.fallback_used);
+            assert_eq!(ctl.boot_state.entries["local:os-local.conf"].release_seq, Some(2));
+            assert_eq!(
+                ctl.boot_state.entries["local:os-local.conf"].tries_left,
+                DEFAULT_BOOT_TRIES - 1
+            );
+
+            // Case B: Once `release_seq == 2` itself exhausts tries (`Bad`), re-booting the SAME
+            // `release_seq == 2` MUST remain strictly blocked!
+            {
+                let rec = ctl.boot_state.entries.get_mut("local:os-local.conf").unwrap();
+                rec.tries_left = 0;
+                rec.tries_done = 3;
+                rec.status = BootAttemptStatus::Bad;
+            }
+            let err = select_boot_attempt_with_fallback(
+                &esp,
+                &mut ctl,
+                &entry,
+                std::slice::from_ref(&entry),
+                &policy,
+                false,
+                1_700_000_200,
+            )
+            .await
+            .expect_err("same-seq exhausted entry must remain strictly blocked");
+            assert_eq!(err.errno, Errno::ENOENT);
+            assert_eq!(
+                ctl.boot_state.entries["local:os-local.conf"].status,
+                BootAttemptStatus::Bad
+            );
         })
         .expect("future ready");
     }

@@ -145,6 +145,46 @@ export function isBootStateEntryBlessed(bootState, qualifiedId) {
   return Boolean(rec && String(rec.status || '').toLowerCase() === 'good');
 }
 
+export function canRefreshExhaustedEntryForSignedUpgrade(
+  bootState,
+  qualifiedId,
+  newReleaseSeq,
+  minReleaseSeq = 0,
+) {
+  if (!Number.isSafeInteger(newReleaseSeq) || newReleaseSeq < 1) return false;
+  const floor = Number.isSafeInteger(minReleaseSeq) && minReleaseSeq > 0 ? minReleaseSeq : 0;
+  if (newReleaseSeq < floor) return false;
+  const rec = bootState?.entries?.[qualifiedId];
+  if (!rec || typeof rec !== 'object') return false;
+  const status = String(rec.status || '').toLowerCase();
+  const exhausted = status === 'bad' || (status !== 'good' && Number(rec.tries_left ?? 0) <= 0);
+  if (!exhausted) return false;
+  const prevSeq = Number.isSafeInteger(rec.release_seq) && rec.release_seq > 0 ? rec.release_seq : null;
+  return prevSeq === null || newReleaseSeq > prevSeq;
+}
+
+export function refreshExhaustedEntryForSignedUpgrade(
+  bootState,
+  qualifiedId,
+  newReleaseSeq,
+  minReleaseSeq = 0,
+  nowSec = Math.floor(Date.now() / 1000),
+) {
+  const next = normalizeBootStateStore(bootState);
+  if (!canRefreshExhaustedEntryForSignedUpgrade(next, qualifiedId, newReleaseSeq, minReleaseSeq)) {
+    return { bootState: next, refreshed: false };
+  }
+  const rec = next.entries[qualifiedId];
+  const prevUpdated = Number.isSafeInteger(rec.updated_at_sec) ? rec.updated_at_sec : 0;
+  rec.tries_left = DEFAULT_BOOT_TRIES;
+  rec.tries_done = 0;
+  rec.status = 'unblessed';
+  rec.release_seq = newReleaseSeq;
+  delete rec.last_blessed_attempt_id;
+  rec.updated_at_sec = Math.max(nowSec, prevUpdated + 1);
+  return { bootState: next, refreshed: true };
+}
+
 export function recordUnblessedBootFailure(bootState, qualifiedId, releaseSeq = null, nowSec = Math.floor(Date.now() / 1000), { alreadyDecremented = false } = {}) {
   const next = normalizeBootStateStore(bootState);
   const existing = next.entries[qualifiedId];
@@ -184,6 +224,9 @@ export function resolveCandidateReleaseSeq(entry, descriptor = null, bootState =
   if (descriptor && !isBundledKernelWasmPath(descriptor.wasm_path)) {
     return null;
   }
+  if (typeof primaryReleaseSeq === 'number' && Number.isSafeInteger(primaryReleaseSeq) && primaryReleaseSeq > 0) {
+    return primaryReleaseSeq;
+  }
   const qid = entryQualifiedId(entry);
   const trackedSeq = bootState?.entries?.[qid]?.release_seq;
   if (typeof trackedSeq === 'number' && Number.isSafeInteger(trackedSeq) && trackedSeq > 0) {
@@ -194,9 +237,6 @@ export function resolveCandidateReleaseSeq(entry, descriptor = null, bootState =
   if (optRaw && DIGITS_RE.test(optRaw)) {
     const parsed = Number(optRaw);
     if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
-  }
-  if (typeof primaryReleaseSeq === 'number' && Number.isSafeInteger(primaryReleaseSeq) && primaryReleaseSeq > 0) {
-    return primaryReleaseSeq;
   }
   return null;
 }
@@ -761,7 +801,7 @@ export async function dispatchStage0MultiKernel({
   const primaryQid = entryQualifiedId(selectedEntry);
   const primaryBlocked = isBootStateEntryBlocked(state, primaryQid);
 
-  const tryVerifyAndInstantiate = async (entry, isDefaultBundledPrimary) => {
+  const tryVerifyCandidate = async (entry, isDefaultBundledPrimary) => {
     const linuxPath = normalizeBootArtifactPath(entry.linux);
     const bundle = await readKernelBundle(entry, linuxPath);
     let verified = await verifyKernelCandidateBeforeCompile({
@@ -813,6 +853,11 @@ export async function dispatchStage0MultiKernel({
         });
       }
     }
+    return verified;
+  };
+
+  const tryVerifyAndInstantiate = async (entry, isDefaultBundledPrimary) => {
+    const verified = await tryVerifyCandidate(entry, isDefaultBundledPrimary);
     const instance = await instantiateVerifiedKernelModule({
       verified,
       currentActive,
@@ -824,9 +869,60 @@ export async function dispatchStage0MultiKernel({
 
   let primaryError = null;
   const primaryIsDefaultBundled = normalizeBootArtifactPath(selectedEntry.linux) === BOOT_DEFAULT_KERNEL_PATH;
-  if (!primaryBlocked) {
+  const preCheckMinSeq = Math.max(
+    Number(activeTrust?.min_release_seq ?? 0),
+    Number(activeSecurityState?.min_release_seq ?? 0),
+  );
+  const incomingReleaseSeq = release ? extractReleaseSeq(release) : null;
+  const eligibleForSignedUpgradeRefresh = primaryBlocked
+    && primaryIsDefaultBundled
+    && Boolean(activeTrust && release)
+    && canRefreshExhaustedEntryForSignedUpgrade(state, primaryQid, incomingReleaseSeq, preCheckMinSeq);
+
+  if (!primaryBlocked || eligibleForSignedUpgradeRefresh) {
+    let refreshedBeforeInstantiate = false;
     try {
-      const { verified, instance } = await tryVerifyAndInstantiate(selectedEntry, primaryIsDefaultBundled);
+      let verified;
+      let instance;
+      if (eligibleForSignedUpgradeRefresh) {
+        verified = await tryVerifyCandidate(selectedEntry, primaryIsDefaultBundled);
+        const postVerifyMinSeq = Math.max(
+          Number(activeTrust?.min_release_seq ?? 0),
+          Number(activeSecurityState?.min_release_seq ?? 0),
+        );
+        const verifiedSeq = effectiveKernelReleaseSeq(verified.descriptor) ?? incomingReleaseSeq;
+        if (
+          !activeTrust
+          || !verified.signers
+          || verified.location?.kind !== 'bundled'
+          || !canRefreshExhaustedEntryForSignedUpgrade(state, primaryQid, verifiedSeq, postVerifyMinSeq)
+        ) {
+          throw stage0Error('Primary boot entry tries exhausted (marked bad).', {
+            errno: 'EACCES',
+            kind: 'not_bootable',
+          });
+        }
+        const refreshed = refreshExhaustedEntryForSignedUpgrade(
+          state,
+          primaryQid,
+          verifiedSeq,
+          postVerifyMinSeq,
+          nowSec,
+        );
+        state = refreshed.bootState;
+        refreshedBeforeInstantiate = refreshed.refreshed;
+        if (refreshed.refreshed && typeof persistBootState === 'function') {
+          await persistBootState(state);
+        }
+        instance = await instantiateVerifiedKernelModule({
+          verified,
+          currentActive,
+          kernelId,
+          instantiateKernel,
+        });
+      } else {
+        ({ verified, instance } = await tryVerifyAndInstantiate(selectedEntry, primaryIsDefaultBundled));
+      }
       return {
         ok: true,
         entry: selectedEntry,
@@ -851,8 +947,14 @@ export async function dispatchStage0MultiKernel({
           bootState: state,
         };
       }
-      const trackedSeq = resolveCandidateReleaseSeq(selectedEntry, null, state, null);
-      state = recordUnblessedBootFailure(state, primaryQid, trackedSeq, nowSec);
+      if (!primaryBlocked || refreshedBeforeInstantiate) {
+        const trackedSeq = resolveCandidateReleaseSeq(selectedEntry, null, state, null);
+        state = recordUnblessedBootFailure(state, primaryQid, trackedSeq, nowSec);
+      } else if (state.entries[primaryQid]) {
+        state.entries[primaryQid].status = 'bad';
+        state.entries[primaryQid].tries_left = 0;
+        state.entries[primaryQid].updated_at_sec = nowSec;
+      }
       if (typeof persistBootState === 'function') {
         await persistBootState(state);
       }
