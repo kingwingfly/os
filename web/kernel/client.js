@@ -40,7 +40,18 @@ const asset = path => releaseAsset(path) + (VERSIONED_ASSETS[path] ?? '');
 kernelCtx.asset = asset;
 const CLIENT_KERNEL_JS_V = typeof __OS_CLIENT_KERNEL_JS_V__ === 'string' && __OS_CLIENT_KERNEL_JS_V__ ? `?v=${__OS_CLIENT_KERNEL_JS_V__}` : '';
 const CLIENT_KERNEL_WASM_V = typeof __OS_CLIENT_KERNEL_WASM_V__ === 'string' && __OS_CLIENT_KERNEL_WASM_V__ ? `?v=${__OS_CLIENT_KERNEL_WASM_V__}` : '';
+const CLIENT_KERNEL_JS_SHA384 = typeof __OS_CLIENT_KERNEL_JS_SHA384__ === 'string' && __OS_CLIENT_KERNEL_JS_SHA384__ ? __OS_CLIENT_KERNEL_JS_SHA384__ : null;
+const CLIENT_KERNEL_WASM_SHA384 = typeof __OS_CLIENT_KERNEL_WASM_SHA384__ === 'string' && __OS_CLIENT_KERNEL_WASM_SHA384__ ? __OS_CLIENT_KERNEL_WASM_SHA384__ : null;
+kernelCtx.CLIENT_KERNEL_JS_V = CLIENT_KERNEL_JS_V;
 kernelCtx.CLIENT_KERNEL_WASM_V = CLIENT_KERNEL_WASM_V;
+kernelCtx.CLIENT_KERNEL_JS_SHA384 = CLIENT_KERNEL_JS_SHA384;
+kernelCtx.CLIENT_KERNEL_WASM_SHA384 = CLIENT_KERNEL_WASM_SHA384;
+kernelCtx.activeKernelWasmSha384 = null;
+kernelCtx.activeKernelGlueSha384 = null;
+kernelCtx.activeWasmBindgen = null;
+kernelCtx.bundledKernelWasmBytes = null;
+kernelCtx.bundledKernelJsBytes = null;
+kernelCtx.activeDispatchedKernel = null;
 importScripts(releaseAsset('/client_kernel.js') + CLIENT_KERNEL_JS_V);
 const VERSION = 2;
 kernelCtx.VERSION = VERSION;
@@ -603,13 +614,19 @@ async function handle(port, message) {
           ...(kernelCtx.stage0PausedState ?? { paused: false }),
           cloudEntries: kernelCtx.getCachedCloudEspEntries(),
           cloudSignedIn: kernelCtx.stage0CloudStatus()?.signed_in === true,
+          ...(kernelCtx.activeDispatchedKernel ? { activeKernel: kernelCtx.activeDispatchedKernel } : {}),
         };
       } else if (message.type === 'stage0_boot') {
         if (!kernelCtx.stage0SelectionWait) {
           if (kernelCtx.stage0BootInFlight) {
             throw Object.assign(new Error('Stage 0 boot attempt already in progress'), { errno: 'EBUSY' });
           }
-          value = { ok: kernelCtx.currentBootStage === 'stage2', stage: kernelCtx.currentBootStage, ...(kernelCtx.lastBootRes ? { boot: kernelCtx.lastBootRes } : {}) };
+          value = {
+            ok: kernelCtx.currentBootStage === 'stage2',
+            stage: kernelCtx.currentBootStage,
+            ...(kernelCtx.lastBootRes ? { boot: kernelCtx.lastBootRes } : {}),
+            ...(kernelCtx.activeDispatchedKernel ? { activeKernel: kernelCtx.activeDispatchedKernel } : {}),
+          };
         } else {
           const resultPromise = new Promise((resolve, reject) => {
             kernelCtx.stage0BootInFlight = true;

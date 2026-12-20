@@ -41,6 +41,10 @@ export const SIGNING_DOMAIN_KERNEL_V4 = 'os.kernel.v4';
 export const SIGNING_DOMAIN_CATALOG_DDI_V4 = 'os.catalog.ddi.v4';
 export const SIGNING_DOMAIN_DELEGATION_V4 = 'os.delegation.v4';
 
+export const KERNEL_ABI_VERSION = 1;
+export const MAX_KERNEL_WASM_BYTES = 25 * 1024 * 1024;
+export const MAX_KERNEL_JS_GLUE_BYTES = 4 * 1024 * 1024;
+export const WASM_MAGIC_HEADER = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
 export const KERNEL_KIND_KERNEL = 'os.wasm.kernel';
 export const KERNEL_KIND_INITRAMFS = 'os.wasm.initramfs';
 export const KERNEL_KIND_UKI = 'os.wasm.uki';
@@ -1434,4 +1438,293 @@ export function extractReleaseSeq(release) {
     explicit = parsed;
   }
   return explicit;
+}
+
+function validBootAbsPath(path) {
+  if (typeof path !== 'string' || !path.startsWith('/') || path.length <= 1 || path.length > 4096) {
+    return false;
+  }
+  if (path.includes('\0') || path.includes('\\') || CONTROL_CHAR_RE.test(path)) {
+    return false;
+  }
+  const segs = path.slice(1).split('/');
+  return segs.every(seg => seg.length > 0 && seg !== '.' && seg !== '..');
+}
+
+export const EMPTY_SHA384 = '38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b';
+
+export function isBundledKernelWasmPath(wasmPath) {
+  if (typeof wasmPath !== 'string') return false;
+  const trimmed = wasmPath.trim();
+  return trimmed === '/pkg/client_kernel_bg.wasm' || trimmed === '/client_kernel_bg.wasm';
+}
+
+export function resolveKernelWasmLocation(wasmPath) {
+  if (typeof wasmPath !== 'string') {
+    throw new Error('Invalid kernel wasm_path: expected string.');
+  }
+  const trimmed = wasmPath.trim();
+  if (!validBootAbsPath(trimmed)) {
+    throw new Error(`Invalid kernel wasm_path '${trimmed}'.`);
+  }
+  if (trimmed === '/api' || trimmed.startsWith('/api/')) {
+    throw new Error(`Disallowed kernel wasm_path '${trimmed}'.`);
+  }
+  if (isBundledKernelWasmPath(trimmed)) {
+    return { kind: 'bundled', canonicalPath: trimmed };
+  }
+  if (trimmed.startsWith('/boot/releases/')) {
+    const rest = trimmed.slice('/boot/releases/'.length);
+    const marker = '/assets/';
+    const idx = rest.indexOf(marker);
+    if (idx <= 0) {
+      throw new Error(`Malformed staged release wasm_path '${trimmed}'.`);
+    }
+    const relId = rest.slice(0, idx);
+    const assetRest = rest.slice(idx + marker.length);
+    if (!HEX96.test(relId)) {
+      throw new Error(`Invalid staged release id in wasm_path '${trimmed}'.`);
+    }
+    const assetPath = `/${assetRest}`;
+    if (
+      !validBootAbsPath(assetPath)
+      || assetPath === '/boot'
+      || assetPath.startsWith('/boot/')
+      || assetPath === '/api'
+      || assetPath.startsWith('/api/')
+    ) {
+      throw new Error(`Invalid staged release asset in wasm_path '${trimmed}'.`);
+    }
+    return { kind: 'staged', releaseId: relId, assetPath, canonicalPath: trimmed };
+  }
+  const rel = trimmed.startsWith('/boot/') ? trimmed.slice('/boot/'.length) : trimmed.slice(1);
+  const relParts = rel.split('/');
+  if (
+    relParts.length === 0
+    || relParts.some(s => !s || s === '.' || s === '..' || s.length > 255)
+  ) {
+    throw new Error(`Invalid ESP kernel wasm_path '${trimmed}'.`);
+  }
+  return {
+    kind: 'esp',
+    relParts,
+    canonicalPath: `/boot/${relParts.join('/')}`,
+  };
+}
+
+export function validateWasmBinaryHeader(bytes) {
+  const data = bytes instanceof Uint8Array
+    ? bytes
+    : ArrayBuffer.isView(bytes)
+      ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : null;
+  if (!data || data.byteLength < WASM_MAGIC_HEADER.byteLength) {
+    throw Object.assign(new Error('Kernel WASM payload is missing or truncated (< 8 bytes).'), { errno: 'ENOEXEC' });
+  }
+  if (data.byteLength > MAX_KERNEL_WASM_BYTES) {
+    throw Object.assign(
+      new Error(`Kernel WASM payload exceeds ${MAX_KERNEL_WASM_BYTES} byte limit.`),
+      { errno: 'EFBIG' },
+    );
+  }
+  for (let i = 0; i < WASM_MAGIC_HEADER.byteLength; i++) {
+    if (data[i] !== WASM_MAGIC_HEADER[i]) {
+      throw Object.assign(
+        new Error('Kernel payload is not a valid WebAssembly v1 binary.'),
+        { errno: 'ENOEXEC' },
+      );
+    }
+  }
+  return data;
+}
+
+export function rejectRawWasmDescriptor(bytes, label = 'kernel') {
+  const data = bytes instanceof Uint8Array
+    ? bytes
+    : ArrayBuffer.isView(bytes)
+      ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : new Uint8Array(bytes ?? 0);
+  if (
+    data.byteLength >= 4
+    && data[0] === 0x00
+    && data[1] === 0x61
+    && data[2] === 0x73
+    && data[3] === 0x6d
+  ) {
+    throw Object.assign(
+      new Error(`Unsigned raw WASM ${label} binaries are rejected; provide a dual-signed JSON descriptor.`),
+      { errno: 'ENOEXEC' },
+    );
+  }
+}
+
+export function cmdlineParam(cmdline, key) {
+  if (typeof cmdline !== 'string' || !cmdline || typeof key !== 'string' || !key) return null;
+  const prefix = `${key}=`;
+  let found = null;
+  for (const tok of cmdline.trim().split(/\s+/)) {
+    if (tok.startsWith(prefix)) found = tok.slice(prefix.length);
+  }
+  return found;
+}
+
+export function effectiveKernelReleaseSeq(desc) {
+  if (!desc || typeof desc !== 'object') return null;
+  if (typeof desc.release_seq === 'number' && Number.isSafeInteger(desc.release_seq) && desc.release_seq > 0) {
+    return desc.release_seq;
+  }
+  if (typeof desc.default_cmdline === 'string' && desc.default_cmdline) {
+    const raw = cmdlineParam(desc.default_cmdline, 'os.release_seq');
+    if (raw && DIGITS_RE.test(raw)) {
+      const parsed = Number(raw);
+      if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+    }
+  }
+  return null;
+}
+
+export function validateWasmKernelDescriptor(desc, allowedKinds, label = 'WasmKernelDescriptor') {
+  const kinds = Array.isArray(allowedKinds) ? allowedKinds : [allowedKinds];
+  assertPlainObjectWithKeys(
+    desc,
+    ['abi_version', 'kind', 'name', 'version', 'architecture', 'wasm_path', 'sha384'],
+    [
+      'initramfs',
+      'initramfs_sha384',
+      'default_cmdline',
+      'expected_root_sha384',
+      'expected_root_kind',
+      'release_seq',
+      'js_glue_path',
+      'js_glue_sha384',
+      'capabilities',
+    ],
+    label,
+  );
+  if (!isStrictU32Field(desc, 'abi_version') || desc.abi_version !== KERNEL_ABI_VERSION) {
+    throw Object.assign(
+      new Error(`Unsupported ${label} ABI version ${desc.abi_version} (expected ${KERNEL_ABI_VERSION}).`),
+      { errno: 'ENOEXEC', kind: 'kernel_compat_failed' },
+    );
+  }
+  if (!kinds.includes(desc.kind)) {
+    throw new Error(`Unsupported ${label} kind '${desc.kind}' (expected ${kinds.map(k => `'${k}'`).join(' or ')}).`);
+  }
+  if (typeof desc.name !== 'string' || !desc.name.trim()) {
+    throw new Error(`${label} missing name.`);
+  }
+  if (typeof desc.version !== 'string') {
+    throw new Error(`Invalid ${label} version.`);
+  }
+  if (desc.architecture !== 'wasm32') {
+    throw Object.assign(
+      new Error(`Unsupported ${label} architecture '${desc.architecture}' (expected 'wasm32').`),
+      { errno: 'ENOEXEC', kind: 'kernel_compat_failed' },
+    );
+  }
+  if (typeof desc.wasm_path !== 'string' || !desc.wasm_path.trim()) {
+    throw new Error(`${label} missing wasm_path.`);
+  }
+  if (desc.kind === KERNEL_KIND_KERNEL || desc.kind === KERNEL_KIND_UKI) {
+    resolveKernelWasmLocation(desc.wasm_path);
+  }
+  if (typeof desc.sha384 !== 'string' || !HEX96.test(desc.sha384)) {
+    throw new Error(`${label} missing valid 96-hex sha384 digest.`);
+  }
+  if (desc.initramfs !== undefined && desc.initramfs !== null && typeof desc.initramfs !== 'string') {
+    throw new Error(`Invalid ${label} initramfs path.`);
+  }
+  if ((desc.initramfs !== undefined && desc.initramfs !== null) || desc.kind === KERNEL_KIND_UKI) {
+    if (typeof desc.initramfs_sha384 !== 'string' || !HEX96.test(desc.initramfs_sha384)) {
+      throw new Error(`${label} with initramfs or UKI kind requires valid 96-hex initramfs_sha384.`);
+    }
+  } else if (desc.initramfs_sha384 !== undefined && desc.initramfs_sha384 !== null) {
+    if (typeof desc.initramfs_sha384 !== 'string' || !HEX96.test(desc.initramfs_sha384)) {
+      throw new Error(`${label} has invalid initramfs_sha384.`);
+    }
+  }
+  if (desc.default_cmdline !== undefined && desc.default_cmdline !== null) {
+    if (!validBootCmdline(desc.default_cmdline)) {
+      throw new Error(`${label} default_cmdline contains NUL/control characters or exceeds max length.`);
+    }
+  }
+  if (desc.release_seq !== undefined && desc.release_seq !== null) {
+    if (!isStrictU64Field(desc, 'release_seq') || desc.release_seq < 1) {
+      throw new Error(`${label} release_seq must be an integer >= 1.`);
+    }
+    if (typeof desc.default_cmdline === 'string' && desc.default_cmdline) {
+      const cmdRaw = cmdlineParam(desc.default_cmdline, 'os.release_seq');
+      if (cmdRaw && DIGITS_RE.test(cmdRaw)) {
+        const cmdSeq = Number(cmdRaw);
+        if (Number.isSafeInteger(cmdSeq) && cmdSeq !== desc.release_seq) {
+          throw new Error(`${label} release_seq ${desc.release_seq} disagrees with default_cmdline os.release_seq=${cmdSeq}.`);
+        }
+      }
+    }
+  }
+  const hasGluePath = desc.js_glue_path !== undefined && desc.js_glue_path !== null;
+  const hasGlueSha = desc.js_glue_sha384 !== undefined && desc.js_glue_sha384 !== null;
+  if (hasGluePath && hasGlueSha) {
+    resolveKernelWasmLocation(desc.js_glue_path);
+    if (typeof desc.js_glue_sha384 !== 'string' || !HEX96.test(desc.js_glue_sha384)) {
+      throw new Error(`${label} js_glue_sha384 must be a 96-character lowercase hex SHA-384 digest.`);
+    }
+  } else if (hasGluePath) {
+    throw new Error(`${label} js_glue_path requires js_glue_sha384.`);
+  } else if (hasGlueSha) {
+    throw new Error(`${label} js_glue_sha384 requires js_glue_path.`);
+  }
+  if (desc.expected_root_sha384 !== undefined && desc.expected_root_sha384 !== null) {
+    if (typeof desc.expected_root_sha384 !== 'string' || !HEX96.test(desc.expected_root_sha384)) {
+      throw new Error(`${label} expected_root_sha384 must be a 96-character lowercase hex SHA-384 digest.`);
+    }
+  }
+  if (desc.expected_root_kind !== undefined && desc.expected_root_kind !== null) {
+    if (
+      desc.expected_root_kind !== EXPECTED_ROOT_KIND_ROOT_TEMPLATE
+      && desc.expected_root_kind !== EXPECTED_ROOT_KIND_COWFS_ROOT
+    ) {
+      throw new Error(`Unsupported ${label} expected_root_kind '${desc.expected_root_kind}'.`);
+    }
+    if (desc.expected_root_sha384 === undefined || desc.expected_root_sha384 === null) {
+      throw new Error(`${label} expected_root_kind requires expected_root_sha384.`);
+    }
+  }
+  if (desc.capabilities !== undefined) {
+    if (!Array.isArray(desc.capabilities) || !desc.capabilities.every(c => typeof c === 'string')) {
+      throw new Error(`Invalid ${label} capabilities.`);
+    }
+  }
+  return desc;
+}
+
+export function applySecurityStateToTrust(trust, securityState = null) {
+  if (!trust || typeof trust !== 'object') return trust;
+  if (!securityState || typeof securityState !== 'object') return trust;
+  const secMinRelease = Number.isSafeInteger(securityState.min_release_seq) && securityState.min_release_seq > 0
+    ? securityState.min_release_seq
+    : 0;
+  const secMinDel = Number.isSafeInteger(securityState.min_delegation_revocation_seq)
+    && securityState.min_delegation_revocation_seq > 0
+    ? securityState.min_delegation_revocation_seq
+    : 0;
+  const mergedRevoked = new Set(Array.isArray(trust.revoked) ? trust.revoked : []);
+  if (Array.isArray(securityState.revoked_keys)) {
+    for (const k of securityState.revoked_keys) {
+      if (typeof k === 'string' && HEX96.test(k)) mergedRevoked.add(k);
+    }
+  }
+  const mergedRevDel = new Set(Array.isArray(trust.revoked_delegations) ? trust.revoked_delegations : []);
+  if (Array.isArray(securityState.revoked_delegations)) {
+    for (const d of securityState.revoked_delegations) {
+      if (typeof d === 'string' && d) mergedRevDel.add(d);
+    }
+  }
+  return {
+    ...trust,
+    min_release_seq: Math.max(trust.min_release_seq ?? 0, secMinRelease),
+    min_delegation_revocation_seq: Math.max(trust.min_delegation_revocation_seq ?? 0, secMinDel),
+    revoked: [...mergedRevoked],
+    revoked_delegations: [...mergedRevDel],
+  };
 }

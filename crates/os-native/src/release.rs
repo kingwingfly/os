@@ -167,6 +167,7 @@ pub struct VerifiedSidecar {
 /// Cryptographically verified Release v3 offline bundle ready for Stage 0 -> Stage 1 -> Stage 2.
 #[derive(Clone, Debug)]
 pub struct VerifiedReleaseBundle {
+    pub bundle_dir: PathBuf,
     pub release_id: String,
     pub signer_key: Option<String>,
     pub trust: Option<Trust>,
@@ -505,6 +506,7 @@ impl VerifiedReleaseBundle {
         let initramfs_sha384 = release.initramfs.clone();
         let trust_raw = trust_override.and_then(|t| serde_json::to_vec(t).ok());
         Ok(Self {
+            bundle_dir: dir.to_path_buf(),
             release_id,
             signer_key,
             trust: trust_override.cloned(),

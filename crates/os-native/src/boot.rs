@@ -50,6 +50,9 @@ pub struct NativeBootConfig {
     /// Optional non-interactive LUKS2 passphrases/keyfiles (zeroized on drop; never persisted to
     /// `/run` or logs) used strictly during Stage 1 `rd.luks.name=` root unlock.
     pub luks_passphrases: Vec<zeroize::Zeroizing<Vec<u8>>>,
+    /// Optional explicit BLS boot entry selector (`--boot-entry <ID|local:ID>`) overriding
+    /// `/boot/loader/loader.conf` default for this boot attempt.
+    pub boot_entry: Option<String>,
     /// Optional native GUI host event channel receiving verified [`crate::gui_host::NativeGuiEvent`]s
     /// emitted by `/dev/display` and `os.gui_{paint,resize}` (#148 Phase 1).
     pub gui_event_tx: Option<mpsc::UnboundedSender<crate::gui_host::NativeGuiEvent>>,
@@ -77,8 +80,15 @@ impl NativeBootConfig {
             tpm2_device: crate::tpm_ctl::DEFAULT_TPM2_DEVICE_SPEC.to_string(),
             disk_image: None,
             luks_passphrases: Vec::new(),
+            boot_entry: None,
             gui_event_tx: None,
         }
+    }
+
+    /// Boot a specific local ESP BLS entry (`--boot-entry <ID>`).
+    pub fn with_boot_entry(mut self, entry: impl Into<String>) -> Self {
+        self.boot_entry = Some(entry.into());
+        self
     }
 
     /// Boot directly from a partitioned GPT raw disk image (`--disk-image`).
@@ -102,6 +112,17 @@ impl NativeBootConfig {
         self.gui_event_tx = Some(tx);
         self
     }
+}
+
+/// Accurate summary of the Stage 0 verified & booted kernel image reported by `os-native`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BootedKernelInfo {
+    pub entry_id: String,
+    pub qualified_id: String,
+    pub wasm_path: String,
+    pub release_seq: Option<u64>,
+    pub wasm_sha384: String,
+    pub fallback_used: bool,
 }
 
 /// Captured result of running a non-interactive guest command via `NativeOsHost::exec_command`.
@@ -131,12 +152,43 @@ pub struct NativeOsHost {
 
 impl NativeOsHost {
     /// Boot an `os-native` instance completely offline:
-    /// 1. Stage 0: load & ML-DSA-87-verify Release v3 bundle from `cfg.bundle_dir`.
+    /// 1. Stage 0: load & dual-PQC verify Release v4 bundle from `cfg.bundle_dir`, verify the
+    ///    selected ESP BLS entry's `WasmKernelDescriptor` + `wasm_path` payload + `min_release_seq`.
     /// 2. Stage 1: bootstrap `initramfs` VFS, `/dev`, `/proc`, `/run`, `NativeSqliteHeadStore`,
     ///    `NativePackStore`, and spawn PID 1 (`/init` -> `early_init.wasm`).
-    /// 3. Stage 2: wait for `switch_root` -> `/usr/bin/init` -> `/run/os/boot-healthy`.
+    /// 3. Stage 2: wait for `switch_root` -> `/usr/bin/init` -> `/run/os/boot-healthy`. If an
+    ///    unblessed automatic A/B boot fails Stage 1 before reaching `/run/os/boot-healthy`,
+    ///    cleanly shut down without wiping user data and fall back once to the blessed entry.
     /// 4. Optionally launch the console shell on PTY 0 (`/dev/pts/0`).
     pub fn boot(cfg: NativeBootConfig) -> Result<Self, String> {
+        let allow_stage1_fallback = !cfg.recovery && cfg.boot_entry.is_none();
+        let pre_next_attempt_id = crate::boot_ctl::load_host_boot_state(&cfg.state_dir)
+            .map(|s| s.next_attempt_id)
+            .unwrap_or(1);
+        match Self::boot_once(cfg.clone(), None) {
+            Ok(host) => Ok(host),
+            Err(first_err) if allow_stage1_fallback => {
+                if let Ok(Some(failed_qid)) = crate::boot_ctl::detect_stage1_failure_for_attempt(
+                    &cfg.state_dir,
+                    pre_next_attempt_id,
+                ) {
+                    let fb_ctx = crate::boot_ctl::NativeStage1FallbackCtx {
+                        failed_qualified_id: failed_qid,
+                        reason: first_err.clone(),
+                    };
+                    Self::boot_once(cfg, Some(fb_ctx))
+                } else {
+                    Err(first_err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn boot_once(
+        cfg: NativeBootConfig,
+        stage1_fallback: Option<crate::boot_ctl::NativeStage1FallbackCtx>,
+    ) -> Result<Self, String> {
         let host_security = crate::boot_ctl::load_host_security_state(&cfg.state_dir)?;
         let persisted_anchor = crate::boot_ctl::load_host_trust_anchor(&cfg.state_dir)?;
         let trust_with_raw = cfg
@@ -212,6 +264,7 @@ impl NativeOsHost {
         let actor_tpm2_device = cfg.tpm2_device.clone();
         let actor_disk_image = cfg.disk_image.clone();
         let actor_luks_passphrases = cfg.luks_passphrases.clone();
+        let actor_boot_entry = cfg.boot_entry.clone();
         let actor_gui_event_tx = cfg.gui_event_tx.clone();
 
         let actor_thread = std::thread::Builder::new()
@@ -243,6 +296,8 @@ impl NativeOsHost {
                         actor_tpm2_device,
                         actor_disk_image,
                         actor_luks_passphrases,
+                        actor_boot_entry,
+                        stage1_fallback,
                         actor_gui_event_tx,
                     )
                     .await
@@ -465,6 +520,19 @@ impl NativeOsHost {
         }
         let merged = self.read_merged_passwd_text()?;
         parse_user(merged.as_bytes(), username)
+    }
+
+    /// Read the active booted kernel identity (`entry_id`, `wasm_path`, `release_seq`, `wasm_sha384`).
+    pub fn booted_kernel_info(&self) -> Option<BootedKernelInfo> {
+        let info = self.inspect_blocking();
+        Some(BootedKernelInfo {
+            entry_id: info.boot_entry_id?,
+            qualified_id: info.boot_qualified_id?,
+            wasm_path: info.kernel_wasm_path?,
+            release_seq: info.kernel_release_seq,
+            wasm_sha384: info.kernel_wasm_sha384?,
+            fallback_used: info.boot_fallback_used.unwrap_or(false),
+        })
     }
 
     /// Blocking inspection snapshot of the live OS instance.

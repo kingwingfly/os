@@ -2385,6 +2385,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                 trust: self.release.trust.as_ref(),
                 binding: self.release.release_binding.as_ref(),
                 allow_unsigned_kernel: self.release.allow_unsigned_kernel,
+                dispatched_kernel_sha384: None,
             },
             esp_state.oneshot_used,
             now_sec,

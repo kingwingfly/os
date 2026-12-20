@@ -623,7 +623,7 @@ impl KernelActor {
         let entry = abi::boot::parse_bls_entry_with_source(source, &entry_id, text)
             .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
         let eff_trust = self.effective_trust_for_boot_ctl();
-        let kdesc = verify_native_esp_entry_kernel_and_initrds(
+        let (kdesc, _exec_mode) = verify_native_esp_entry_kernel_and_initrds(
             esp_fs.as_ref(),
             &entry,
             eff_trust.as_ref(),
@@ -632,11 +632,11 @@ impl KernelActor {
         )
         .await
         .map_err(|e| abi::Error::because(Errno::EACCES, e))?;
-        let release_seq = crate::boot_ctl::resolve_candidate_release_seq(
+        let release_seq = crate::boot_ctl::resolve_candidate_release_seq_for_descriptor(
             &self.boot_ctl.boot_state,
             qid,
             &entry.cmdline(),
-            kdesc.default_cmdline.as_deref(),
+            Some(&kdesc),
             None,
         );
         let (kernel_match, initrd_match) = active_policy.matches_kernel_descriptor(&kdesc);
@@ -906,6 +906,7 @@ impl KernelActor {
                     cmdline: new_policy.effective_cmdline.clone(),
                     oneshot_used: false,
                     fallback_used: false,
+                    release_seq: None,
                     kernel: None,
                 });
 
@@ -1246,6 +1247,7 @@ impl KernelActor {
                 cmdline,
                 oneshot_used: false,
                 fallback_used: false,
+                release_seq: kdesc.effective_release_seq(),
                 kernel: Some(kdesc),
             };
 

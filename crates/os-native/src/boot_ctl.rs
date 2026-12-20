@@ -1228,6 +1228,72 @@ pub fn resolve_candidate_release_seq(
     fallback_bundle_seq
 }
 
+/// Extract an optional `release_seq` for a boot candidate, preferring signed
+/// [`WasmKernelDescriptor::effective_release_seq`] (`release_seq` field or signed UKI
+/// `default_cmdline` `os.release_seq=<N>`) before `boot_state`, BLS options, or primary bundle seq.
+pub fn resolve_candidate_release_seq_for_descriptor(
+    store: &BootStateStore,
+    qualified_id: &str,
+    cmdline: &str,
+    kdesc: Option<&WasmKernelDescriptor>,
+    fallback_bundle_seq: Option<u64>,
+) -> Option<u64> {
+    if let Some(seq) = kdesc.and_then(|k| k.effective_release_seq()) {
+        return Some(seq);
+    }
+    // P1 #7: Alternative non-bundled kernels (ESP-resident or staged) MUST carry authenticated
+    // sequence evidence directly inside their signed descriptor; never inherit an unrelated slot's
+    // previous boot-state record, unsigned BLS options, or the active release bundle sequence.
+    if let Some(k) = kdesc
+        && !abi::boot::is_bundled_kernel_wasm_path(&k.wasm_path)
+    {
+        return None;
+    }
+    resolve_candidate_release_seq(
+        store,
+        qualified_id,
+        cmdline,
+        kdesc.and_then(|k| k.default_cmdline.as_deref()),
+        fallback_bundle_seq,
+    )
+}
+
+/// Stage 1 automatic fallback retry context carried across a native host retry so fallback
+/// selects from live, verified, BLS-ordered ESP entries and preserves `fallback_used = true`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeStage1FallbackCtx {
+    pub failed_qualified_id: String,
+    pub reason: String,
+}
+
+/// Inspect `$STATE/boot-state.json` after a failed `NativeOsHost::boot_once`: strictly verify that
+/// `active_attempt` was allocated by THIS boot (`attempt_id >= min_attempt_id`), is not already a
+/// fallback attempt, and targets an unblessed entry. Marks the entry `Bad` if `tries_left == 0`
+/// and returns its `qualified_id` so the retry selects a live blessed candidate from the ESP.
+pub fn detect_stage1_failure_for_attempt(
+    state_dir: &Path,
+    min_attempt_id: u64,
+) -> Result<Option<String>, String> {
+    let mut store = load_host_boot_state(state_dir)?;
+    let Some(active) = store.active_attempt.clone() else {
+        return Ok(None);
+    };
+    if active.attempt_id < min_attempt_id || active.fallback_used {
+        return Ok(None);
+    }
+    let failed_qid = active.qualified_id.clone();
+    if let Some(rec) = store.entries.get_mut(&failed_qid) {
+        if rec.status.is_good() {
+            return Ok(None);
+        }
+        if rec.tries_left == 0 {
+            rec.status = abi::boot_ctl::BootAttemptStatus::Bad;
+        }
+    }
+    save_host_boot_state(state_dir, &store).map_err(|e| e.to_string())?;
+    Ok(Some(failed_qid))
+}
+
 /// Inspect an optional kernel descriptor staged inside `/run/nextroot` (checking
 /// `/run/nextroot/usr/lib/os-kernel.json` and `/run/nextroot/boot/vmlinuz-os-wasm`).
 pub async fn read_staged_nextroot_kernel_descriptor(

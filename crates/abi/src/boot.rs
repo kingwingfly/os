@@ -42,6 +42,12 @@ pub const CRYPTTAB_STATUS_PATH: &str = "/run/crypttab/status.json";
 pub const PROC_CMDLINE_PATH: &str = "/proc/cmdline";
 
 pub const KERNEL_ABI_VERSION: u32 = 1;
+/// Hard ceiling on raw WASM kernel binary size (`25 MiB`, matching the browser WASM size gate).
+pub const MAX_KERNEL_WASM_BYTES: usize = 25 * 1024 * 1024;
+/// Hard ceiling on optional paired kernel JS glue bytes (`4 MiB`).
+pub const MAX_KERNEL_JS_GLUE_BYTES: usize = 4 * 1024 * 1024;
+/// Standard WebAssembly binary magic + version 1 header (`\0asm\x01\x00\x00\x00`).
+pub const WASM_MAGIC_HEADER: &[u8; 8] = b"\0asm\x01\x00\x00\x00";
 pub const KERNEL_KIND_KERNEL: &str = "os.wasm.kernel";
 pub const KERNEL_KIND_INITRAMFS: &str = "os.wasm.initramfs";
 /// Unified Boot Bundle (UKI equivalent) descriptor kind (`#134` Phase 3, dual-signed under `os.kernel.v4`).
@@ -108,6 +114,103 @@ fn valid_boot_abs_path(path: &str) -> bool {
 // Multi-Kernel WASM Boot Contract v1 (Pure-PQC SHA-384 + os.kernel.v4 / UKI)
 // ============================================================================
 
+/// Canonical resolved location for a [`WasmKernelDescriptor::wasm_path`] payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KernelWasmLocation {
+    /// Bundled default release kernel (`"/pkg/client_kernel_bg.wasm"` or `"/client_kernel_bg.wasm"`).
+    BundledRelease,
+    /// Staged offline/online release generation asset (`"/boot/releases/<96-hex>/assets/<path>"`).
+    StagedRelease {
+        release_id: String,
+        asset_path: String,
+    },
+    /// Alternative kernel WASM binary stored directly on the active `/boot` ESP volume
+    /// (e.g. `"/boot/kernels/slot-b.wasm"` or `"/kernels/slot-b.wasm"`).
+    EspPath {
+        rel_parts: Vec<String>,
+        canonical_path: String,
+    },
+}
+
+/// Returns `true` when `wasm_path` names the default bundled release kernel asset.
+pub fn is_bundled_kernel_wasm_path(wasm_path: &str) -> bool {
+    matches!(
+        wasm_path.trim(),
+        "/pkg/client_kernel_bg.wasm" | "/client_kernel_bg.wasm"
+    )
+}
+
+/// Strictly classify and sanitize a [`WasmKernelDescriptor::wasm_path`] for Stage 0 dispatch.
+///
+/// Rejects empty paths, relative paths, traversal segments (`.` / `..`), NUL/control characters,
+/// backslashes, URL schemes, and `/api/...` paths.
+pub fn resolve_kernel_wasm_location(wasm_path: &str) -> Result<KernelWasmLocation, String> {
+    let trimmed = wasm_path.trim();
+    if !valid_boot_abs_path(trimmed) || trimmed.contains('\\') {
+        return Err(format!("invalid kernel wasm_path '{trimmed}'"));
+    }
+    if trimmed == "/api" || trimmed.starts_with("/api/") {
+        return Err(format!("disallowed kernel wasm_path '{trimmed}'"));
+    }
+    if is_bundled_kernel_wasm_path(trimmed) {
+        return Ok(KernelWasmLocation::BundledRelease);
+    }
+    if let Some(rest) = trimmed.strip_prefix("/boot/releases/") {
+        let Some((rel_id, asset_rest)) = rest.split_once("/assets/") else {
+            return Err(format!("malformed staged release wasm_path '{trimmed}'"));
+        };
+        if !is_lower_hex_sha384(rel_id) {
+            return Err(format!("invalid staged release id in wasm_path '{trimmed}'"));
+        }
+        let asset_path = format!("/{asset_rest}");
+        if !valid_boot_abs_path(&asset_path)
+            || asset_path == "/boot"
+            || asset_path.starts_with("/boot/")
+            || asset_path == "/api"
+            || asset_path.starts_with("/api/")
+        {
+            return Err(format!("invalid staged release asset in wasm_path '{trimmed}'"));
+        }
+        return Ok(KernelWasmLocation::StagedRelease {
+            release_id: rel_id.to_string(),
+            asset_path,
+        });
+    }
+    let rel = trimmed
+        .strip_prefix("/boot/")
+        .or_else(|| trimmed.strip_prefix('/'))
+        .ok_or_else(|| format!("invalid ESP kernel wasm_path '{trimmed}'"))?;
+    let rel_parts: Vec<String> = rel.split('/').map(str::to_string).collect();
+    if rel_parts.is_empty()
+        || rel_parts
+            .iter()
+            .any(|s| s.is_empty() || s == "." || s == ".." || s.len() > 255)
+    {
+        return Err(format!("invalid ESP kernel wasm_path '{trimmed}'"));
+    }
+    Ok(KernelWasmLocation::EspPath {
+        canonical_path: format!("/boot/{}", rel_parts.join("/")),
+        rel_parts,
+    })
+}
+
+/// Validate that raw kernel payload bytes are bounded (`8..=25 MiB`) and carry the WebAssembly v1
+/// binary magic header (`\0asm\x01\x00\x00\x00`).
+pub fn validate_wasm_binary_header(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < WASM_MAGIC_HEADER.len() {
+        return Err("kernel WASM payload truncated (< 8 bytes)".into());
+    }
+    if bytes.len() > MAX_KERNEL_WASM_BYTES {
+        return Err(format!(
+            "kernel WASM payload exceeds {MAX_KERNEL_WASM_BYTES} byte limit"
+        ));
+    }
+    if &bytes[..WASM_MAGIC_HEADER.len()] != WASM_MAGIC_HEADER {
+        return Err("kernel payload is not a valid WebAssembly v1 binary".into());
+    }
+    Ok(())
+}
+
 /// Verifiable kernel or Unified Boot Bundle (UKI) artifact descriptor stored at `/boot/vmlinuz-<name>`
 /// so Stage 0 can inspect, verify (`os.kernel.v4` dual `ML-DSA-87` + `SLH-DSA-SHA2-256s` signature +
 /// SHA-384 kernel/initramfs/root digests), and boot alternative WASM kernel implementations.
@@ -139,6 +242,17 @@ pub struct WasmKernelDescriptor {
     /// vs `"os.cowfs.root.sha384"` for an `os-cowfs` cowtree Merkle root head; `#134` R2-H5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_root_kind: Option<String>,
+    /// Optional monotonic release sequence (`>= 1`) cryptographically bound inside the dual-signed
+    /// kernel/UKI descriptor for Stage 0 anti-rollback enforcement across A/B multi-kernel entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_seq: Option<u64>,
+    /// Optional path to a paired `wasm-bindgen` JS glue file on `/boot` ESP or staged release
+    /// (must be paired with `js_glue_sha384`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js_glue_path: Option<String>,
+    /// Mandatory lowercase 96-hex SHA-384 digest of `js_glue_path` whenever `js_glue_path` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js_glue_sha384: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
 }
@@ -154,7 +268,23 @@ impl WasmKernelDescriptor {
         self.kind == KERNEL_KIND_KERNEL || self.kind == KERNEL_KIND_UKI
     }
 
-    /// Validate structural invariants of this descriptor (ABI version, digests, UKI fields).
+    /// Return the cryptographically bound monotonic `release_seq` (`>= 1`) from `self.release_seq`
+    /// or a signed UKI's `default_cmdline` (`os.release_seq=<N>`).
+    pub fn effective_release_seq(&self) -> Option<u64> {
+        if let Some(seq) = self.release_seq
+            && seq > 0
+        {
+            return Some(seq);
+        }
+        self.default_cmdline
+            .as_deref()
+            .and_then(|cmd| cmdline_param(cmd, "os.release_seq"))
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|&seq| seq > 0)
+    }
+
+    /// Validate structural invariants of this descriptor (ABI version, digests, UKI fields,
+    /// `release_seq`, and optional paired JS glue pin).
     pub fn validate(&self) -> Result<(), String> {
         if self.abi_version != KERNEL_ABI_VERSION {
             return Err(format!(
@@ -167,6 +297,9 @@ impl WasmKernelDescriptor {
         }
         if self.wasm_path.trim().is_empty() {
             return Err("kernel descriptor missing wasm_path".into());
+        }
+        if self.is_bootable_kernel() {
+            resolve_kernel_wasm_location(&self.wasm_path)?;
         }
         if !is_lower_hex_sha384(&self.sha384) {
             return Err("kernel descriptor missing valid 96-hex sha384 digest".into());
@@ -195,6 +328,41 @@ impl WasmKernelDescriptor {
                     .into(),
             );
         }
+        if let Some(seq) = self.release_seq {
+            if seq == 0 {
+                return Err("kernel descriptor release_seq must be >= 1".into());
+            }
+            if let Some(cmd_seq) = self
+                .default_cmdline
+                .as_deref()
+                .and_then(|cmd| cmdline_param(cmd, "os.release_seq"))
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                && cmd_seq != seq
+            {
+                return Err(format!(
+                    "kernel descriptor release_seq {seq} disagrees with default_cmdline os.release_seq={cmd_seq}"
+                ));
+            }
+        }
+        match (self.js_glue_path.as_deref(), self.js_glue_sha384.as_deref()) {
+            (Some(path), Some(sha)) => {
+                resolve_kernel_wasm_location(path)
+                    .map_err(|e| format!("kernel descriptor js_glue_path invalid: {e}"))?;
+                if !is_lower_hex_sha384(sha) {
+                    return Err(
+                        "kernel descriptor js_glue_sha384 must be a 96-character lowercase hex SHA-384 digest"
+                            .into(),
+                    );
+                }
+            }
+            (Some(_), None) => {
+                return Err("kernel descriptor js_glue_path requires js_glue_sha384".into());
+            }
+            (None, Some(_)) => {
+                return Err("kernel descriptor js_glue_sha384 requires js_glue_path".into());
+            }
+            (None, None) => {}
+        }
         if let Some(ref root_sha) = self.expected_root_sha384
             && !is_lower_hex_sha384(root_sha)
         {
@@ -216,6 +384,47 @@ impl WasmKernelDescriptor {
                 return Err(
                     "kernel descriptor expected_root_kind requires expected_root_sha384".into(),
                 );
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforce multi-kernel payload binding: verifies this descriptor is a valid `wasm32`
+    /// `os.wasm.kernel` or `os.wasm.uki`, its `sha384` matches the exact SHA-384 digest of the
+    /// actual `wasm_path` binary selected for dispatch, and (when provided) its `initramfs_sha384`
+    /// and `expected_root_sha384` match the mounted Stage 1 initramfs/root expectations.
+    pub fn validate_multi_kernel_payload(
+        &self,
+        actual_wasm_sha384: &str,
+        expected_initramfs_sha384: Option<&str>,
+        expected_root_sha384: Option<&str>,
+    ) -> Result<(), String> {
+        self.validate_release_binding(actual_wasm_sha384, expected_initramfs_sha384)?;
+        if let Some(expected_root) = expected_root_sha384 {
+            if !is_lower_hex_sha384(expected_root) {
+                return Err("expected root sha384 is invalid".into());
+            }
+            if self.expected_root_kind.as_deref() == Some(EXPECTED_ROOT_KIND_COWFS_ROOT) {
+                if self.expected_root_sha384.is_none() {
+                    return Err(
+                        "kernel descriptor expected_root_kind=os.cowfs.root.sha384 missing expected_root_sha384"
+                            .into(),
+                    );
+                }
+                return Ok(());
+            }
+            match self.expected_root_sha384.as_deref() {
+                Some(desc_root) if desc_root != expected_root => {
+                    return Err(format!(
+                        "kernel descriptor expected_root_sha384 {desc_root} does not match expected root {expected_root}"
+                    ));
+                }
+                None if self.is_uki() => {
+                    return Err(
+                        "UKI descriptor missing required expected_root_sha384 binding".into(),
+                    );
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -340,6 +549,9 @@ pub fn default_kernel_descriptor_with_digests(
         default_cmdline: None,
         expected_root_sha384: None,
         expected_root_kind: None,
+        release_seq: None,
+        js_glue_path: None,
+        js_glue_sha384: None,
         capabilities: vec![
             "bls-v1".into(),
             "fstab-v1".into(),
@@ -380,6 +592,9 @@ pub fn default_uki_descriptor(
         default_cmdline: default_cmdline.map(str::to_string),
         expected_root_sha384: expected_root_sha384.map(str::to_string),
         expected_root_kind: None,
+        release_seq: None,
+        js_glue_path: None,
+        js_glue_sha384: None,
         capabilities: vec![
             "uki-v1".into(),
             "bls-v1".into(),
@@ -412,6 +627,9 @@ pub fn default_initramfs_descriptor_with_digest(
         default_cmdline: None,
         expected_root_sha384: None,
         expected_root_kind: None,
+        release_seq: None,
+        js_glue_path: None,
+        js_glue_sha384: None,
         capabilities: vec!["cowfsck".into(), "switch_root".into(), "crypttab-v1".into()],
     }
 }
@@ -1684,6 +1902,8 @@ pub struct ActiveBootEntry {
     pub cmdline: String,
     pub oneshot_used: bool,
     pub fallback_used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<WasmKernelDescriptor>,
 }
@@ -4593,5 +4813,103 @@ data /var/lib/data.luks /etc/cryptsetup-keys.d/data.key luks2,allow-discards,tri
             plan.verify_with_descriptors(&bls, &kernel, &fstab, None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn dynamic_multikernel_wasm_location_header_and_descriptor_validation() {
+        let rel_id = "11".repeat(48);
+        assert!(is_bundled_kernel_wasm_path("/client_kernel_bg.wasm"));
+        assert!(is_bundled_kernel_wasm_path("/pkg/client_kernel_bg.wasm"));
+        assert!(!is_bundled_kernel_wasm_path("/kernels/slot-b.wasm"));
+
+        assert_eq!(
+            resolve_kernel_wasm_location("/client_kernel_bg.wasm").unwrap(),
+            KernelWasmLocation::BundledRelease
+        );
+        assert_eq!(
+            resolve_kernel_wasm_location(&format!("/boot/releases/{rel_id}/assets/client_kernel_bg.wasm"))
+                .unwrap(),
+            KernelWasmLocation::StagedRelease {
+                release_id: rel_id,
+                asset_path: "/client_kernel_bg.wasm".into(),
+            }
+        );
+        assert_eq!(
+            resolve_kernel_wasm_location("/kernels/slot-b.wasm").unwrap(),
+            KernelWasmLocation::EspPath {
+                rel_parts: vec!["kernels".into(), "slot-b.wasm".into()],
+                canonical_path: "/boot/kernels/slot-b.wasm".into(),
+            }
+        );
+        assert_eq!(
+            resolve_kernel_wasm_location("/boot/kernels/slot-b.wasm").unwrap(),
+            KernelWasmLocation::EspPath {
+                rel_parts: vec!["kernels".into(), "slot-b.wasm".into()],
+                canonical_path: "/boot/kernels/slot-b.wasm".into(),
+            }
+        );
+        assert!(resolve_kernel_wasm_location("relative.wasm").is_err());
+        assert!(resolve_kernel_wasm_location("/kernels/../escape.wasm").is_err());
+        assert!(resolve_kernel_wasm_location("/api/evil.wasm").is_err());
+        assert!(resolve_kernel_wasm_location("/kernels\\evil.wasm").is_err());
+
+        // WASM magic/version header validation.
+        validate_wasm_binary_header(b"\0asm\x01\x00\x00\x00").unwrap();
+        assert!(validate_wasm_binary_header(b"").is_err());
+        assert!(validate_wasm_binary_header(b"\0asm\x02\x00\x00\x00").is_err());
+        assert!(validate_wasm_binary_header(b"{\"kind\":\"os.wasm.kernel\"}").is_err());
+
+        // Multi-kernel WasmKernelDescriptor fields (release_seq + optional js_glue_path/sha384).
+        let wasm_bytes = b"\0asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00";
+        let wasm_sha = os_sha256::sha384_hex(wasm_bytes);
+        let initrd_sha = os_sha256::sha384_hex(b"initrd");
+        let root_sha = os_sha256::sha384_hex(b"root-image");
+        let glue_sha = os_sha256::sha384_hex(b"export default function() {}");
+        let mut desc = default_uki_descriptor(
+            "2.2.0",
+            &wasm_sha,
+            &initrd_sha,
+            Some("root=cowfs:UUID=auto ro os.release_seq=42 init=/usr/bin/init"),
+            Some(&root_sha),
+        );
+        desc.wasm_path = "/kernels/slot-b.wasm".into();
+        desc.release_seq = Some(42);
+        desc.js_glue_path = Some("/kernels/slot-b.js".into());
+        desc.js_glue_sha384 = Some(glue_sha);
+        desc.validate().unwrap();
+        assert_eq!(desc.effective_release_seq(), Some(42));
+        desc.validate_multi_kernel_payload(&wasm_sha, Some(&initrd_sha), Some(&root_sha))
+            .unwrap();
+
+        // Mismatched WASM / initramfs / root digest fails closed.
+        let wrong_sha = os_sha256::sha384_hex(b"wrong");
+        assert!(
+            desc.validate_multi_kernel_payload(&wrong_sha, Some(&initrd_sha), Some(&root_sha))
+                .is_err()
+        );
+        assert!(
+            desc.validate_multi_kernel_payload(&wasm_sha, Some(&wrong_sha), Some(&root_sha))
+                .is_err()
+        );
+        assert!(
+            desc.validate_multi_kernel_payload(&wasm_sha, Some(&initrd_sha), Some(&wrong_sha))
+                .is_err()
+        );
+
+        // Mismatched release_seq vs default_cmdline fails closed.
+        let mut bad_seq = desc.clone();
+        bad_seq.release_seq = Some(99);
+        assert!(bad_seq.validate().is_err());
+
+        // Unpaired js_glue_path without js_glue_sha384 fails closed.
+        let mut bad_glue = desc.clone();
+        bad_glue.js_glue_sha384 = None;
+        assert!(bad_glue.validate().is_err());
+
+        // Release seq 0 rejected.
+        let mut zero_seq = desc.clone();
+        zero_seq.default_cmdline = Some("root=cowfs:UUID=auto ro init=/usr/bin/init".into());
+        zero_seq.release_seq = Some(0);
+        assert!(zero_seq.validate().is_err());
     }
 }

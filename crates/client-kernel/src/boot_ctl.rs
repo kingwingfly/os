@@ -353,7 +353,7 @@ pub fn merge_boot_state_monotonic(dst: &mut BootStateStore, src: &BootStateStore
 }
 
 /// Resolve an optional `release_seq` for a boot candidate in strict precedence order:
-/// 1. Authenticated `os.release_seq=<N>` inside the signed kernel/UKI `default_cmdline`,
+/// 1. Authenticated `release_seq` or `os.release_seq=<N>` inside the signed kernel/UKI descriptor,
 /// 2. Privileged `BOOT_IOC_REGISTER_TRIES` / `boot_state` record for `qualified_id`,
 /// 3. BLS `options` `os.release_seq=<N>`,
 /// 4. `primary_binding_seq` (ONLY supplied for the primary entry `idx == 0`; NEVER inherited onto
@@ -364,12 +364,16 @@ pub fn resolve_candidate_release_seq(
     boot_state: &BootStateStore,
     primary_binding_seq: Option<u64>,
 ) -> Option<u64> {
-    if let Some(uki_cmd) = kdesc.and_then(|k| k.default_cmdline.as_deref())
-        && let Some(raw) = cmdline_param(uki_cmd, "os.release_seq")
-        && let Ok(seq) = raw.trim().parse::<u64>()
-        && seq > 0
-    {
+    if let Some(seq) = kdesc.and_then(|k| k.effective_release_seq()) {
         return Some(seq);
+    }
+    // P1 #7: Alternative non-bundled kernels (ESP-resident or staged) MUST carry authenticated
+    // sequence evidence directly inside their signed descriptor; never inherit an unrelated slot's
+    // previous boot-state record, unsigned BLS options, or the active release bundle sequence.
+    if let Some(k) = kdesc
+        && !abi::boot::is_bundled_kernel_wasm_path(&k.wasm_path)
+    {
+        return None;
     }
     if let Ok(qid) = entry.effective_qualified_id()
         && let Some(seq) = boot_state.entries.get(&qid).and_then(|r| r.release_seq)
@@ -967,6 +971,7 @@ pub async fn select_boot_attempt_with_fallback<F: Filesystem + ?Sized>(
         trust: effective_trust_owned.as_ref(),
         binding: policy.binding,
         allow_unsigned_kernel: policy.allow_unsigned_kernel,
+        dispatched_kernel_sha384: policy.dispatched_kernel_sha384,
     };
 
     let primary_exhausted_or_bad = boot_ctl
@@ -1040,11 +1045,16 @@ pub async fn select_boot_attempt_with_fallback<F: Filesystem + ?Sized>(
                 // `release_seq` (signed UKI `default_cmdline`, `boot_state`, or BLS `options`) and
                 // fail closed when `effective_min_release_seq > 0` and their `release_seq` is
                 // absent or below the floor!
+                let bundled_matches_primary_binding = is_primary
+                    && abi::boot::is_bundled_kernel_wasm_path(&kdesc.wasm_path)
+                    && effective_policy
+                        .binding
+                        .is_some_and(|b| kdesc.sha384 == b.client_kernel_sha384);
                 let release_seq = resolve_candidate_release_seq(
                     &entry,
                     Some(&kdesc),
                     &boot_ctl.boot_state,
-                    if is_primary {
+                    if bundled_matches_primary_binding {
                         effective_policy.binding.and_then(|b| b.release_seq)
                     } else {
                         None
@@ -1076,6 +1086,7 @@ pub async fn select_boot_attempt_with_fallback<F: Filesystem + ?Sized>(
         }
     }
 
+    let boot_state_before_attempt = boot_ctl.boot_state.clone();
     // If there are no alternative verified entries and primary failed crypto verification (not
     // tries exhaustion), surface the exact verification errno (e.g. EACCES) when no fallback
     // candidate exists and primary wasn't exhausted.
@@ -1104,6 +1115,54 @@ pub async fn select_boot_attempt_with_fallback<F: Filesystem + ?Sized>(
         }
     };
 
+    let (chosen_entry, chosen_kernel) = verified_by_qid
+        .remove(&selection.attempt.qualified_id)
+        .ok_or_else(|| {
+            boot_ctl.boot_state = boot_state_before_attempt.clone();
+            Error::because(
+                Errno::EIO,
+                format!(
+                    "selected boot entry '{}' missing verified descriptor",
+                    selection.attempt.qualified_id
+                ),
+            )
+        })?;
+    let is_unsigned_loopback_placeholder = effective_policy.allow_unsigned_kernel
+        && effective_policy.trust.is_none()
+        && effective_policy.binding.is_none()
+        && abi::boot::is_bundled_kernel_wasm_path(&chosen_kernel.wasm_path)
+        && chosen_kernel.sha384 == EMPTY_SHA384;
+    if !is_unsigned_loopback_placeholder {
+        if let Some(dispatched_sha) = effective_policy.dispatched_kernel_sha384 {
+            if chosen_kernel.sha384 != dispatched_sha {
+                boot_ctl.boot_state = boot_state_before_attempt;
+                return Err(Error::because(
+                    Errno::EXDEV,
+                    format!(
+                        "selected kernel '{}' sha384 {} does not match Stage 0 dispatched kernel {}",
+                        chosen_entry.kernel_path(),
+                        chosen_kernel.sha384,
+                        dispatched_sha
+                    ),
+                ));
+            }
+        } else if let Some(binding) = effective_policy.binding
+            && !abi::boot::is_bundled_kernel_wasm_path(&chosen_kernel.wasm_path)
+            && chosen_kernel.sha384 != binding.client_kernel_sha384
+        {
+            boot_ctl.boot_state = boot_state_before_attempt;
+            return Err(Error::because(
+                Errno::EXDEV,
+                format!(
+                    "alternative kernel '{}' sha384 {} requires fresh Stage 0 dispatch (active bundled kernel is {})",
+                    chosen_entry.kernel_path(),
+                    chosen_kernel.sha384,
+                    binding.client_kernel_sha384
+                ),
+            ));
+        }
+    }
+
     boot_ctl.mark_boot_state_dirty();
     if selection.fallback_used {
         boot_ctl.last_auto_fallback = Some(AutoFallbackNotice {
@@ -1121,17 +1180,6 @@ pub async fn select_boot_attempt_with_fallback<F: Filesystem + ?Sized>(
         boot_ctl.last_auto_fallback = None;
     }
 
-    let (chosen_entry, chosen_kernel) = verified_by_qid
-        .remove(&selection.attempt.qualified_id)
-        .ok_or_else(|| {
-            Error::because(
-                Errno::EIO,
-                format!(
-                    "selected boot entry '{}' missing verified descriptor",
-                    selection.attempt.qualified_id
-                ),
-            )
-        })?;
     Ok((chosen_entry, chosen_kernel, selection))
 }
 
@@ -2405,6 +2453,7 @@ pub(crate) async fn soft_reboot_prepare_with_ctx(
                 cmdline: effective_cmdline,
                 oneshot_used: false,
                 fallback_used: false,
+                release_seq: kdesc.effective_release_seq(),
                 kernel: Some(kdesc.clone()),
             };
 
@@ -2729,6 +2778,7 @@ pub(crate) async fn soft_reboot_prepare_with_ctx(
                 cmdline: locked.effective_cmdline.clone(),
                 oneshot_used: false,
                 fallback_used: false,
+                release_seq: nr_seq,
                 kernel: None,
             };
             let rel_seq = nr_seq.or_else(|| {
@@ -4253,6 +4303,9 @@ mod tests {
             default_cmdline: Some("root=ephemeral init=/usr/bin/init".into()),
             expected_root_sha384: None,
             expected_root_kind: None,
+            release_seq: None,
+            js_glue_path: None,
+            js_glue_sha384: None,
             capabilities: Vec::new(),
         };
         build_locked_boot_policy(&entry, &desc, Vec::new(), "root=ephemeral init=/usr/bin/init")
@@ -5181,6 +5234,9 @@ mod tests {
                 default_cmdline: Some("root=ephemeral init=/usr/bin/init".into()),
                 expected_root_sha384: None,
                 expected_root_kind: None,
+                release_seq: None,
+                js_glue_path: None,
+                js_glue_sha384: None,
                 capabilities: Vec::new(),
             };
             write_vfs_file_ro(
@@ -6265,6 +6321,9 @@ mod tests {
                 default_cmdline: Some("root=ephemeral init=/usr/bin/init".into()),
                 expected_root_sha384: None,
                 expected_root_kind: None,
+                release_seq: None,
+                js_glue_path: None,
+                js_glue_sha384: None,
                 capabilities: Vec::new(),
             };
             write_vfs_file_ro(
@@ -6530,6 +6589,9 @@ mod tests {
                 default_cmdline: Some(cmdline.into()),
                 expected_root_sha384: None,
                 expected_root_kind: None,
+                release_seq: None,
+                js_glue_path: None,
+                js_glue_sha384: None,
                 capabilities: Vec::new(),
             };
             let raw = serde_json::to_vec(&desc).unwrap();
@@ -6555,6 +6617,9 @@ mod tests {
             default_cmdline: None,
             expected_root_sha384: None,
             expected_root_kind: None,
+            release_seq: None,
+            js_glue_path: None,
+            js_glue_sha384: None,
             capabilities: Vec::new(),
         };
         let initrd_raw = serde_json::to_vec(&initrd_desc).unwrap();
@@ -6595,6 +6660,7 @@ mod tests {
             trust: Some(&trust),
             binding: Some(&binding),
             allow_unsigned_kernel: false,
+            dispatched_kernel_sha384: None,
         };
 
         let make_entry = |id: &str, linux: &str, opts: &[&str]| BlsEntry {

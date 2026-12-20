@@ -565,6 +565,37 @@ impl BootStateStore {
             .ok_or_else(|| BootStateError::CandidateNotFound(primary_qualified_id.to_string()))?;
 
         let primary_failure: Option<String> = {
+            let record_unblessed_failure = |this: &mut Self, qid: &str, rel_seq: Option<u64>| {
+                if let Some(rec) = this.entries.get_mut(qid) {
+                    if !rec.status.is_good() {
+                        rec.tries_left = rec.tries_left.saturating_sub(1);
+                        rec.tries_done = rec.tries_done.saturating_add(1);
+                        rec.status = if rec.tries_left == 0 {
+                            BootAttemptStatus::Bad
+                        } else {
+                            BootAttemptStatus::Unblessed
+                        };
+                        if rel_seq.is_some() {
+                            rec.release_seq = rel_seq;
+                        }
+                        rec.updated_at_sec = now_sec;
+                    }
+                } else if this.entries.len() < MAX_BOOT_ENTRIES_TRACKED {
+                    this.entries.insert(
+                        qid.to_string(),
+                        BootEntryAttemptRecord {
+                            qualified_id: qid.to_string(),
+                            tries_left: DEFAULT_BOOT_TRIES.saturating_sub(1),
+                            tries_done: 1,
+                            status: BootAttemptStatus::Unblessed,
+                            release_seq: rel_seq,
+                            last_attempt_id: 0,
+                            last_blessed_attempt_id: None,
+                            updated_at_sec: now_sec,
+                        },
+                    );
+                }
+            };
             if let Some(rec) = self.entries.get_mut(primary_qualified_id) {
                 if rec.status == BootAttemptStatus::Bad
                     || (!rec.status.is_good() && rec.tries_left == 0)
@@ -574,8 +605,10 @@ impl BootStateStore {
                     rec.updated_at_sec = now_sec;
                     Some("boot tries exhausted (entry marked bad)".into())
                 } else if !primary.signature_valid {
+                    record_unblessed_failure(self, primary_qualified_id, primary.release_seq);
                     Some("primary entry failed cryptographic/revocation verification".into())
                 } else if !primary.meets_release_floor(min_release_seq) {
+                    record_unblessed_failure(self, primary_qualified_id, primary.release_seq);
                     Some(format!(
                         "primary entry release_seq {:?} is below min_release_seq {min_release_seq}",
                         primary.release_seq
@@ -584,8 +617,10 @@ impl BootStateStore {
                     None
                 }
             } else if !primary.signature_valid {
+                record_unblessed_failure(self, primary_qualified_id, primary.release_seq);
                 Some("primary entry failed cryptographic/revocation verification".into())
             } else if !primary.meets_release_floor(min_release_seq) {
+                record_unblessed_failure(self, primary_qualified_id, primary.release_seq);
                 Some(format!(
                     "primary entry release_seq {:?} is below min_release_seq {min_release_seq}",
                     primary.release_seq
@@ -596,44 +631,14 @@ impl BootStateStore {
         };
 
         if let Some(reason) = primary_failure {
-            // Select highest-priority eligible fallback strictly within `primary.source`:
-            // Tier 1: explicitly blessed `Good` entries; Tier 2: legacy untracked entries.
-            let is_common_eligible = |c: &&BootCandidate| -> bool {
-                c.qualified_id != primary_qualified_id
-                    && c.source == primary.source
-                    && c.signature_valid
-                    && c.meets_release_floor(min_release_seq)
-            };
-            let fallback = candidates_in_priority_order
-                .iter()
-                .filter(is_common_eligible)
-                .find(|c| {
-                    self.entries
-                        .get(&c.qualified_id)
-                        .is_some_and(|r| r.status == BootAttemptStatus::Good)
-                })
-                .or_else(|| {
-                    candidates_in_priority_order
-                        .iter()
-                        .filter(is_common_eligible)
-                        .find(|c| !self.entries.contains_key(&c.qualified_id))
-                });
-
-            let Some(fb) = fallback else {
-                self.active_attempt = None;
-                return Err(BootStateError::BootFallbackExhausted {
-                    primary_qualified_id: primary_qualified_id.to_string(),
-                    reason,
-                });
-            };
-
-            let attempt = self.start_attempt_for_candidate(fb, true, now_sec)?;
-            return Ok(BootAttemptSelection {
-                attempt,
-                fallback_used: true,
-                fallback_from_qualified_id: Some(primary_qualified_id.to_string()),
-                fallback_reason: Some(reason),
-            });
+            return self.select_same_source_fallback(
+                primary_qualified_id,
+                &primary.source,
+                candidates_in_priority_order,
+                min_release_seq,
+                reason,
+                now_sec,
+            );
         }
 
         let attempt = self.start_attempt_for_candidate(primary, false, now_sec)?;
@@ -643,6 +648,122 @@ impl BootStateStore {
             fallback_from_qualified_id: None,
             fallback_reason: None,
         })
+    }
+
+    fn select_same_source_fallback(
+        &mut self,
+        failed_qualified_id: &str,
+        failed_source: &BlsEntrySource,
+        candidates_in_priority_order: &[BootCandidate],
+        min_release_seq: u64,
+        reason: String,
+        now_sec: u64,
+    ) -> Result<BootAttemptSelection, BootStateError> {
+        // Select highest-priority eligible fallback strictly within `failed_source`:
+        // Tier 1: explicitly blessed `Good` entries; Tier 2: legacy untracked entries.
+        let is_common_eligible = |c: &&BootCandidate| -> bool {
+            c.qualified_id != failed_qualified_id
+                && &c.source == failed_source
+                && c.signature_valid
+                && c.meets_release_floor(min_release_seq)
+        };
+        let fallback = candidates_in_priority_order
+            .iter()
+            .filter(is_common_eligible)
+            .find(|c| {
+                self.entries
+                    .get(&c.qualified_id)
+                    .is_some_and(|r| r.status == BootAttemptStatus::Good)
+            })
+            .or_else(|| {
+                candidates_in_priority_order
+                    .iter()
+                    .filter(is_common_eligible)
+                    .find(|c| !self.entries.contains_key(&c.qualified_id))
+            });
+
+        let Some(fb) = fallback else {
+            self.active_attempt = None;
+            return Err(BootStateError::BootFallbackExhausted {
+                primary_qualified_id: failed_qualified_id.to_string(),
+                reason,
+            });
+        };
+
+        let attempt = self.start_attempt_for_candidate(fb, true, now_sec)?;
+        Ok(BootAttemptSelection {
+            attempt,
+            fallback_used: true,
+            fallback_from_qualified_id: Some(failed_qualified_id.to_string()),
+            fallback_reason: Some(reason),
+        })
+    }
+
+    /// Record a Stage 0 instantiation failure or Stage 1 pre-blessing failure on an unblessed
+    /// candidate (preserving any already-decremented try or decrementing if not yet started) and
+    /// immediately select the highest-priority eligible blessed `Good` (or untracked) fallback in
+    /// the exact same [`BlsEntrySource`] scope with `release_seq >= min_release_seq`.
+    pub fn fallback_after_boot_failure(
+        &mut self,
+        failed_qualified_id: &str,
+        already_decremented: bool,
+        candidates_in_priority_order: &[BootCandidate],
+        min_release_seq: u64,
+        reason: &str,
+        now_sec: u64,
+    ) -> Result<BootAttemptSelection, BootStateError> {
+        self.validate().map_err(BootStateError::InvalidState)?;
+        let (failed_source, _) =
+            parse_qualified_bls_id(failed_qualified_id).map_err(BootStateError::InvalidState)?;
+        for c in candidates_in_priority_order {
+            c.validate().map_err(BootStateError::InvalidState)?;
+        }
+        if !already_decremented {
+            if let Some(rec) = self.entries.get_mut(failed_qualified_id) {
+                if !rec.status.is_good() {
+                    rec.tries_left = rec.tries_left.saturating_sub(1);
+                    rec.tries_done = rec.tries_done.saturating_add(1);
+                    rec.status = if rec.tries_left == 0 {
+                        BootAttemptStatus::Bad
+                    } else {
+                        BootAttemptStatus::Unblessed
+                    };
+                    rec.updated_at_sec = now_sec;
+                }
+            } else if self.entries.len() < MAX_BOOT_ENTRIES_TRACKED {
+                let rel_seq = candidates_in_priority_order
+                    .iter()
+                    .find(|c| c.qualified_id == failed_qualified_id)
+                    .and_then(|c| c.release_seq);
+                self.entries.insert(
+                    failed_qualified_id.to_string(),
+                    BootEntryAttemptRecord {
+                        qualified_id: failed_qualified_id.to_string(),
+                        tries_left: DEFAULT_BOOT_TRIES.saturating_sub(1),
+                        tries_done: 1,
+                        status: BootAttemptStatus::Unblessed,
+                        release_seq: rel_seq,
+                        last_attempt_id: 0,
+                        last_blessed_attempt_id: None,
+                        updated_at_sec: now_sec,
+                    },
+                );
+            }
+        } else if let Some(rec) = self.entries.get_mut(failed_qualified_id)
+            && !rec.status.is_good()
+            && rec.tries_left == 0
+        {
+            rec.status = BootAttemptStatus::Bad;
+            rec.updated_at_sec = now_sec;
+        }
+        self.select_same_source_fallback(
+            failed_qualified_id,
+            &failed_source,
+            candidates_in_priority_order,
+            min_release_seq,
+            reason.to_string(),
+            now_sec,
+        )
     }
 
     fn start_attempt_for_candidate(
@@ -1710,5 +1831,137 @@ mod tests {
             serde_json::from_str::<BootSoftRebootExecResp>(&encoded).unwrap(),
             exec_resp
         );
+    }
+
+    #[test]
+    fn multikernel_unblessed_verification_failure_decrements_tries_and_falls_back_same_source() {
+        let mut store = BootStateStore::new();
+        let min_seq = 5u64;
+        let sha_a = "aa".repeat(48);
+        let sha_b = "bb".repeat(48);
+        let sha_c = "cc".repeat(48);
+        let sha_cloud = "dd".repeat(48);
+
+        let cand = |qid: &str, src: BlsEntrySource, seq: u64, sha: &str, ok: bool| BootCandidate {
+            qualified_id: qid.into(),
+            source: src,
+            release_seq: Some(seq),
+            uki_sha384: sha.into(),
+            initrd_sha384: None,
+            signature_valid: ok,
+        };
+        let cloud_src = BlsEntrySource::Cloud {
+            tenant: "acme".into(),
+            volume_id: "esp".into(),
+        };
+
+        // Bless Slot A (`local:os-slot-a.conf`, release_seq=5).
+        let cands_a = vec![cand("local:os-slot-a.conf", BlsEntrySource::Local, 5, &sha_a, true)];
+        let a_sel = store
+            .begin_attempt_or_fallback("local:os-slot-a.conf", &cands_a, min_seq, 1_700_000_000)
+            .unwrap();
+        store
+            .bless_attempt(BootBlessAction::Good, a_sel.attempt.attempt_id, 1_700_000_005)
+            .unwrap();
+
+        // Also bless a Cloud entry with higher seq to prove cross-source fallback NEVER happens.
+        let cands_cloud = vec![cand(
+            "cloud:acme/esp/os-cloud.conf",
+            cloud_src.clone(),
+            99,
+            &sha_cloud,
+            true,
+        )];
+        let c_sel = store
+            .begin_attempt_or_fallback(
+                "cloud:acme/esp/os-cloud.conf",
+                &cands_cloud,
+                min_seq,
+                1_700_000_006,
+            )
+            .unwrap();
+        store
+            .bless_attempt(BootBlessAction::Good, c_sel.attempt.attempt_id, 1_700_000_007)
+            .unwrap();
+
+        // Register unblessed Slot B with 2 tries.
+        store
+            .register_tries("local:os-slot-b.conf", 2, Some(6), 1_700_000_010)
+            .unwrap();
+
+        let cands_b_bad = vec![
+            cand("local:os-slot-b.conf", BlsEntrySource::Local, 6, &sha_b, false),
+            cand("cloud:acme/esp/os-cloud.conf", cloud_src.clone(), 99, &sha_cloud, true),
+            cand("local:os-slot-a.conf", BlsEntrySource::Local, 5, &sha_a, true),
+        ];
+
+        // Verification failure #1 on Slot B: decrements tries_left 2 -> 1 and falls back to Slot A.
+        let fb1 = store
+            .begin_attempt_or_fallback(
+                "local:os-slot-b.conf",
+                &cands_b_bad,
+                min_seq,
+                1_700_000_020,
+            )
+            .unwrap();
+        assert_eq!(fb1.attempt.qualified_id, "local:os-slot-a.conf");
+        assert!(fb1.fallback_used);
+        assert_eq!(
+            fb1.fallback_from_qualified_id.as_deref(),
+            Some("local:os-slot-b.conf")
+        );
+        assert_eq!(store.entries["local:os-slot-b.conf"].tries_left, 1);
+        assert_eq!(store.entries["local:os-slot-b.conf"].tries_done, 1);
+        assert_eq!(
+            store.entries["local:os-slot-b.conf"].status,
+            BootAttemptStatus::Unblessed
+        );
+
+        // Verification failure #2 on Slot B: decrements tries_left 1 -> 0, marks Bad, falls back to Slot A.
+        let fb2 = store
+            .begin_attempt_or_fallback(
+                "local:os-slot-b.conf",
+                &cands_b_bad,
+                min_seq,
+                1_700_000_030,
+            )
+            .unwrap();
+        assert_eq!(fb2.attempt.qualified_id, "local:os-slot-a.conf");
+        assert!(fb2.fallback_used);
+        assert_eq!(store.entries["local:os-slot-b.conf"].tries_left, 0);
+        assert_eq!(store.entries["local:os-slot-b.conf"].status, BootAttemptStatus::Bad);
+
+        // Stage 1 / instantiation boot failure fallback helper (`fallback_after_boot_failure`):
+        store
+            .register_tries("local:os-slot-c.conf", 1, Some(7), 1_700_000_040)
+            .unwrap();
+        let cands_c = vec![
+            cand("local:os-slot-c.conf", BlsEntrySource::Local, 7, &sha_c, true),
+            cand("cloud:acme/esp/os-cloud.conf", cloud_src, 99, &sha_cloud, true),
+            cand("local:os-slot-a.conf", BlsEntrySource::Local, 5, &sha_a, true),
+        ];
+        let c_try = store
+            .begin_attempt_or_fallback("local:os-slot-c.conf", &cands_c, min_seq, 1_700_000_050)
+            .unwrap();
+        assert_eq!(c_try.attempt.qualified_id, "local:os-slot-c.conf");
+        assert_eq!(store.entries["local:os-slot-c.conf"].tries_left, 0);
+
+        let fb3 = store
+            .fallback_after_boot_failure(
+                "local:os-slot-c.conf",
+                true,
+                &cands_c,
+                min_seq,
+                "stage1 boot failed",
+                1_700_000_055,
+            )
+            .unwrap();
+        assert_eq!(fb3.attempt.qualified_id, "local:os-slot-a.conf");
+        assert!(fb3.fallback_used);
+        assert_eq!(
+            fb3.fallback_from_qualified_id.as_deref(),
+            Some("local:os-slot-c.conf")
+        );
+        assert_eq!(store.entries["local:os-slot-c.conf"].status, BootAttemptStatus::Bad);
     }
 }

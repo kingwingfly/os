@@ -71,6 +71,27 @@ export function formatBootAttemptBadge(attemptRecord, securityFloor = null) {
   return badges;
 }
 
+export function formatKernelMetaBadges(meta) {
+  const badges = [];
+  if (!meta || typeof meta !== 'object') return badges;
+  if (meta.is_uki) {
+    badges.push({ cls: 'uki', label: 'UKI', kind: 'uki' });
+  }
+  if (meta.wasm_location_kind === 'esp') {
+    badges.push({ cls: 'kernel-esp', label: 'Custom Kernel', kind: 'esp-kernel' });
+  }
+  if (typeof meta.release_seq === 'number' && Number.isSafeInteger(meta.release_seq) && meta.release_seq > 0) {
+    badges.push({ cls: 'seq', label: `seq #${meta.release_seq}`, kind: 'release-seq', releaseSeq: meta.release_seq });
+  }
+  if (typeof meta.sha384 === 'string' && HEX96_RE.test(meta.sha384)) {
+    badges.push({ cls: 'digest', label: meta.sha384.slice(0, 12), kind: 'digest', sha384: meta.sha384 });
+  }
+  if (meta.valid === false) {
+    badges.push({ cls: 'bad', label: 'Invalid Kernel', kind: 'invalid', tooltip: meta.error || 'Kernel descriptor invalid' });
+  }
+  return badges;
+}
+
 function escHtml(s) {
   return String(s ?? '')
     .replace(/&/g, '&amp;')
@@ -221,6 +242,9 @@ function failureHeading(failureOrKind) {
     case 'not_bootable': return 'Root Filesystem Is Not Bootable';
     case 'subvol_missing': return 'Subvolume Not Found';
     case 'volume_missing': return 'Volume Not Found';
+    case 'kernel_verify_failed': return 'Kernel Verification Failed';
+    case 'kernel_compat_failed': return 'Incompatible Kernel ABI / Binary';
+    case 'kernel_rollback_blocked': return 'Kernel Rollback Refused';
     case 'stage0_inspect_failed': return 'Boot Menu Inspection Failed';
     default: return 'Boot Halted';
   }
@@ -962,6 +986,7 @@ export function installStage0BootMenu() {
         esp_read_only: res.esp_read_only !== false,
         entries: normalizedEntries,
         extra_sidecars: res.extra_sidecars ?? res.esp?.extra_sidecars ?? {},
+        kernel_meta: res.kernel_meta ?? res.esp?.kernel_meta ?? {},
         expectedPublicRoot: expectedPublicRoot || null,
       });
       if (expectedPublicRoot) {
@@ -1042,6 +1067,8 @@ export function installStage0BootMenu() {
         payload.bootEntryOverride = cleanEntry;
       } else if (!autoBoot) {
         payload.bootEntry = targetQid;
+      } else {
+        payload.autoBoot = true;
       }
       if (!overrideEntry && editorOpen) {
         payload.cmdlineOverride = editorText.trim();
@@ -1619,6 +1646,14 @@ export function installStage0BootMenu() {
     const bootAttemptsMap = state.esp?.boot_attempts && typeof state.esp.boot_attempts === 'object'
       ? state.esp.boot_attempts
       : {};
+    const kernelMetaMap = {
+      ...(state.esp?.kernel_meta && typeof state.esp.kernel_meta === 'object' ? state.esp.kernel_meta : {}),
+    };
+    for (const rec of loadedCloudEsps.values()) {
+      if (rec?.kernel_meta && typeof rec.kernel_meta === 'object') {
+        Object.assign(kernelMetaMap, rec.kernel_meta);
+      }
+    }
 
     const listHtml = entries.map((entry, idx) => {
       const isSel = idx === selectedIdx;
@@ -1626,6 +1661,7 @@ export function installStage0BootMenu() {
       const isCloud = isCloudEspEntry(entry);
       const isLocalEsp = entry._source === 'esp' && !isCloud;
       const sourceKind = isCloud ? 'cloud' : entry._source === 'cloud-preset' ? 'cloud-preset' : 'local';
+      const kernelMeta = kernelMetaMap[qid] ?? kernelMetaMap[entry.id] ?? null;
       const badges = [];
       if (isCloud) {
         const { tenant, volumeId } = parseCloudSourceFromEntry(entry);
@@ -1642,6 +1678,15 @@ export function installStage0BootMenu() {
       if (entry._source === 'one-shot' || (isLocalEsp && (qid === localOneshotQid || entry.id === oneshotId))) {
         badges.push('<span class="stage0-badge oneshot">One-Shot</span>');
       }
+      for (const kb of formatKernelMetaBadges(kernelMeta)) {
+        if (kb.kind === 'digest') {
+          badges.push(`<span class="stage0-badge ${kb.cls}" data-stage0-kernel-sha384="${escHtml(kb.sha384)}" title="Kernel WASM SHA-384: ${escHtml(kb.sha384)}">${escHtml(kb.label)}</span>`);
+        } else if (kb.tooltip) {
+          badges.push(`<span class="stage0-badge ${kb.cls}" data-stage0-kernel-badge="${escHtml(kb.kind)}" data-tooltip="${escHtml(kb.tooltip)}">${escHtml(kb.label)}</span>`);
+        } else {
+          badges.push(`<span class="stage0-badge ${kb.cls}" data-stage0-kernel-badge="${escHtml(kb.kind)}">${escHtml(kb.label)}</span>`);
+        }
+      }
       const attemptRecord = bootAttemptsMap[qid] ?? bootAttemptsMap[entry.id] ?? null;
       for (const b of formatBootAttemptBadge(attemptRecord, securityFloor)) {
         if (b.rollbackBlocked) {
@@ -1650,6 +1695,9 @@ export function installStage0BootMenu() {
           badges.push(`<span class="stage0-badge ${b.cls}" data-stage0-attempt-status="${escHtml(b.status)}" data-stage0-tries-left="${b.triesLeft}">${escHtml(b.label)}</span>`);
         }
       }
+      const kernelPathMeta = kernelMeta?.wasm_path
+        ? `<span class="stage0-entry-kernel" data-stage0-kernel-wasm-path="${escHtml(kernelMeta.wasm_path)}">${escHtml(kernelMeta.wasm_path)}</span>`
+        : '';
       return `
         <button type="button" role="option" aria-selected="${isSel ? 'true' : 'false'}" class="stage0-entry ${isSel ? 'selected' : ''}" data-stage0-entry-idx="${idx}" data-stage0-entry-id="${escHtml(qid)}" data-stage0-entry-bare-id="${escHtml(entry.id)}" data-stage0-entry-source="${escHtml(sourceKind)}" ${bgDisabled ? 'disabled' : ''}>
           <div class="stage0-entry-main">
@@ -1659,6 +1707,7 @@ export function installStage0BootMenu() {
           </div>
           <div class="stage0-entry-sub">
             <span>${escHtml(qid)}</span>
+            ${kernelPathMeta}
             <code>${escHtml(extractRootPreview(entry))}</code>
           </div>
         </button>

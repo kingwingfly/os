@@ -2046,8 +2046,13 @@ impl Kernel {
             .await
             {
                 Ok((mut active, unlocked_mappers)) => {
-                    if attempt_selection.fallback_used {
-                        active.fallback_used = true;
+                    let release_seq = attempt_selection
+                        .attempt
+                        .release_seq
+                        .or(active.release_seq);
+                    if attempt_selection.fallback_used || release_seq != active.release_seq {
+                        active.fallback_used = attempt_selection.fallback_used;
+                        active.release_seq = release_seq;
                         if let Ok(bytes) = serde_json::to_vec_pretty(&active) {
                             let _ = crate::boot_ctl::write_vfs_file_ro(
                                 &vfs,

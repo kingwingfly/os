@@ -9,8 +9,8 @@ use super::boot_policy::populate_stage1_tmpfs;
 use super::esp::NativeEspReleaseBinding;
 use super::esp::NativeResolvedStage1Esp;
 use super::esp::native_fs_read_file;
-use super::esp::resolve_native_stage1_esp_on_volume;
-use super::esp::resolve_native_stage1_esp_with_boot_state;
+use super::esp::resolve_native_stage1_esp_on_volume_with_entry;
+use super::esp::resolve_native_stage1_esp_with_boot_state_entry;
 use super::esp::resolve_native_uki_cowtree_root_pin;
 use super::esp::write_file_on_vfs;
 use super::loop_run::rebind_vblk_slot;
@@ -389,6 +389,8 @@ impl KernelActor {
             tpm2_device,
             None,
             Vec::new(),
+            None,
+            None,
             gui_event_tx,
         )
         .await
@@ -396,7 +398,7 @@ impl KernelActor {
 
     /// Bootstrap Stage 1 (`initramfs`) optionally backed by a partitioned raw GPT `--disk-image`
     /// (with Stage 0 GPT ESP discovery for both `vfat` FAT32 and `os-cowfs` ESPs, plus Stage 1
-    /// `rd.luks.name=` LUKS2 root unlock).
+    /// `rd.luks.name=` LUKS2 root unlock) and optional explicit `--boot-entry <ID>` selection.
     #[allow(clippy::too_many_arguments)]
     pub async fn boot_stage1_with_disk(
         instance_id: String,
@@ -411,6 +413,8 @@ impl KernelActor {
         tpm2_device: String,
         disk_image: Option<PathBuf>,
         luks_passphrases: Vec<zeroize::Zeroizing<Vec<u8>>>,
+        boot_entry: Option<String>,
+        stage1_fallback: Option<crate::boot_ctl::NativeStage1FallbackCtx>,
         gui_event_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::gui_host::NativeGuiEvent>>,
     ) -> Result<(Self, Arc<SignalControl>, LoadedImage), String> {
         fs::create_dir_all(&state_dir)
@@ -2568,6 +2572,8 @@ impl KernelActor {
                 initramfs_descriptor_sha384: release.initramfs_descriptor_sha384.as_deref(),
                 root_template_sha384: Some(&release.release.root_template),
                 release_seq,
+                release_id: Some(&release.release_id),
+                bundle_dir: Some(&release.bundle_dir),
             };
             let (resolved_stage1, esp_partuuid_opt) = if disk_image.is_some() {
                 let (disk_esp, disk_esp_ro, disk_esp_src, disk_esp_slot, disk_esp_partuuid) =
@@ -2584,7 +2590,7 @@ impl KernelActor {
                 }
                 let version =
                     abi::boot::boot_version_for_generation(boot_profile.generation.as_deref())?;
-                let mut resolved = resolve_native_stage1_esp_on_volume(
+                let mut resolved = resolve_native_stage1_esp_on_volume_with_entry(
                     disk_esp,
                     disk_esp_ro,
                     disk_esp_src,
@@ -2595,6 +2601,8 @@ impl KernelActor {
                     effective_security,
                     Some(release_binding),
                     Some(&state_dir),
+                    boot_entry.as_deref(),
+                    stage1_fallback.as_ref(),
                 )
                 .await?;
                 if resolved.locked_policy.volatile_mode && !resolved.esp_ro {
@@ -2607,7 +2615,7 @@ impl KernelActor {
                 let _ = disk_esp_slot;
                 (resolved, disk_esp_partuuid)
             } else {
-                let resolved = resolve_native_stage1_esp_with_boot_state(
+                let resolved = resolve_native_stage1_esp_with_boot_state_entry(
                     Rc::clone(&head_store),
                     Rc::clone(&pack_store),
                     &boot_profile,
@@ -2618,6 +2626,8 @@ impl KernelActor {
                     signed_initramfs,
                     Some(release_binding),
                     Some(&state_dir),
+                    boot_entry.as_deref(),
+                    stage1_fallback.as_ref(),
                 )
                 .await?;
                 (resolved, None)
@@ -2627,6 +2637,7 @@ impl KernelActor {
                 esp_ro,
                 esp_source,
                 active: active_entry,
+                dispatched_kernel: _dispatched_kernel,
                 cmdline: effective_cmdline,
                 locked_policy,
                 verified_sidecars,

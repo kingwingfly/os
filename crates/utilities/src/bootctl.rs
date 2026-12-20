@@ -9,11 +9,14 @@ use abi::boot::{
     BOOT_DEFAULT_KERNEL_PATH, BOOT_DIR, BOOT_ENTRIES_DIR, BOOT_LOADER_CONF, BOOT_LOADER_DIR,
     BOOT_ONESHOT_PATH, BlsEntry, BlsEntrySource, EMPTY_SHA384, LoaderConfig, LoaderTimeout,
     PROC_CMDLINE_PATH, default_initramfs_descriptor, default_kernel_descriptor,
-    default_loader_conf_text, default_local_bls_entry, default_uki_descriptor, format_bls_entry,
-    format_loader_conf, format_qualified_bls_id, is_lower_hex_sha384, parse_bls_entry_with_source,
-    parse_kernel_descriptor, parse_loader_conf, parse_local_or_qualified_bls_id,
-    resolve_boot_entry, sort_bls_entries, valid_bls_entry_id, valid_boot_cmdline,
+    default_kernel_descriptor_with_digests, default_loader_conf_text, default_local_bls_entry,
+    default_uki_descriptor, format_bls_entry, format_loader_conf, format_qualified_bls_id,
+    is_lower_hex_sha384, parse_bls_entry_with_source, parse_kernel_descriptor, parse_loader_conf,
+    parse_local_or_qualified_bls_id, resolve_boot_entry, resolve_kernel_wasm_location,
+    sort_bls_entries, valid_bls_entry_id, valid_boot_cmdline,
 };
+use abi::boot_ctl::{BootAttemptStatus, BootRegisterTriesReq, BootStateStore, MAX_BOOT_TRIES};
+use os_utilities::bless_boot::{BootCtlBackend, OsBootCtlBackend};
 use serde_json::json;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -29,7 +32,7 @@ Usage:
   bootctl set-oneshot [ENTRY] [--esp-path PATH]
   bootctl set-timeout SECONDS|menu-force|menu-hidden [--esp-path PATH]
   bootctl add ID --title TITLE --linux PATH [--initrd PATH] [--version VER] [--options OPTS] [--sort-key KEY] [--esp-path PATH]
-  bootctl add-entry ID [--title TITLE] [--linux PATH] [--initrd PATH] [--version VER] [--options OPTS] [--root SPEC] [--catalog-id ID] [--uki] [--kernel-sha384 HEX] [--initramfs-sha384 HEX] [--expected-root-sha384 HEX] [--default-cmdline CMD] [--sort-key KEY] [--set-default] [--esp-path PATH]
+  bootctl add-entry ID [--title TITLE] [--linux PATH] [--initrd PATH] [--version VER] [--options OPTS] [--root SPEC] [--catalog-id ID] [--uki | --kernel] [--wasm-path PATH] [--kernel-sha384 HEX] [--initramfs-sha384 HEX] [--expected-root-sha384 HEX] [--default-cmdline CMD] [--release-seq N] [--js-glue-path PATH] [--js-glue-sha384 HEX] [--tries N] [--sort-key KEY] [--set-default] [--esp-path PATH]
   bootctl remove ID [--force] [--esp-path PATH]
   bootctl install|update [--esp-path PATH]
 ";
@@ -247,6 +250,45 @@ fn read_oneshot(esp: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn read_esp_boot_state_strict(esp: &Path) -> Result<Option<BootStateStore>, String> {
+    let path = esp.join("loader/boot-state.json");
+    let raw = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("bootctl: read {}: {e}", path.display())),
+    };
+    let store: BootStateStore = serde_json::from_slice(&raw)
+        .map_err(|e| format!("bootctl: parse {} (refusing to overwrite): {e}", path.display()))?;
+    store
+        .validate()
+        .map_err(|e| format!("bootctl: invalid {} (refusing to overwrite): {e}", path.display()))?;
+    Ok(Some(store))
+}
+
+fn read_esp_boot_state(esp: &Path) -> Option<BootStateStore> {
+    read_esp_boot_state_strict(esp).ok().flatten()
+}
+
+fn infer_entry_slot(entry: &BlsEntry) -> Option<String> {
+    let lower_id = entry.id.to_ascii_lowercase();
+    if lower_id.contains("slot-a") || lower_id.contains("slot_a") || lower_id.ends_with("-a.conf") {
+        return Some("A".to_string());
+    }
+    if lower_id.contains("slot-b") || lower_id.contains("slot_b") || lower_id.ends_with("-b.conf") {
+        return Some("B".to_string());
+    }
+    if let Some(ref sk) = entry.sort_key {
+        let lower_sk = sk.to_ascii_lowercase();
+        if lower_sk.contains("slot-a") || lower_sk == "a" {
+            return Some("A".to_string());
+        }
+        if lower_sk.contains("slot-b") || lower_sk == "b" {
+            return Some("B".to_string());
+        }
+    }
+    None
+}
+
 /// Atomically publish `text` to `path` via sibling temp file (`O_CREAT | O_EXCL`), `sync_all`,
 /// and `rename` so readers never observe truncated ESP files (`USER2-P2-08`).
 fn write_text_file(path: &Path, text: &str) -> Result<(), String> {
@@ -358,6 +400,7 @@ pub(crate) fn run_with_context(
             let loader = read_loader(&esp);
             let oneshot = read_oneshot(&esp);
             let entries = read_entries(&esp);
+            let boot_state = read_esp_boot_state(&esp);
             let resolved_default = resolve_boot_entry(&entries, &loader, None);
             let active: Option<ActiveBootEntry> = fs::read_to_string(ACTIVE_BOOT_ENTRY_PATH)
                 .ok()
@@ -377,6 +420,10 @@ pub(crate) fn run_with_context(
                     "default_entry": resolved_default.map(|e| &e.id),
                     "default_qualified_id": resolved_default.and_then(|e| e.effective_qualified_id().ok()),
                     "active": active,
+                    "active_wasm_path": active.as_ref().and_then(|a| a.kernel.as_ref()).map(|k| k.wasm_path.as_str()),
+                    "active_wasm_sha384": active.as_ref().and_then(|a| a.kernel.as_ref()).map(|k| k.sha384.as_str()),
+                    "active_release_seq": active.as_ref().and_then(|a| a.release_seq.or_else(|| a.kernel.as_ref().and_then(|k| k.effective_release_seq()))),
+                    "boot_state_entries": boot_state.as_ref().map_or(0, |s| s.entries.len()),
                     "cmdline": cmdline,
                     "entries_count": entries.len(),
                 });
@@ -428,6 +475,10 @@ pub(crate) fn run_with_context(
                         "        Kernel: {} ({}, kind={}, wasm={})\n",
                         k.name, k.architecture, k.kind, k.wasm_path
                     ));
+                    out.push_str(&format!("   WASM SHA384: {}\n", k.sha384));
+                    if let Some(seq) = act.release_seq.or_else(|| k.effective_release_seq()) {
+                        out.push_str(&format!("   Release Seq: {seq}\n"));
+                    }
                     if let Some(ref dc) = k.default_cmdline {
                         out.push_str(&format!("   UKI Cmdline: {dc}\n"));
                     }
@@ -449,6 +500,7 @@ pub(crate) fn run_with_context(
             let loader = read_loader(&esp);
             let oneshot = read_oneshot(&esp);
             let entries = read_entries(&esp);
+            let boot_state = read_esp_boot_state(&esp);
             let default_id = resolve_boot_entry(&entries, &loader, None).map(|e| e.id.clone());
             let active_qid = fs::read_to_string(ACTIVE_BOOT_ENTRY_PATH)
                 .ok()
@@ -467,6 +519,8 @@ pub(crate) fn run_with_context(
                     .iter()
                     .map(|e| {
                         let kpath = kernel_artifact_path(&esp, &e.linux);
+                        let sig_path = PathBuf::from(format!("{}.sig", kpath.display()));
+                        let has_signature = sig_path.is_file();
                         let parsed_kernel = fs::read(&kpath)
                             .ok()
                             .and_then(|b| parse_kernel_descriptor(&b).ok());
@@ -474,10 +528,25 @@ pub(crate) fn run_with_context(
                         let qid = e
                             .effective_qualified_id()
                             .unwrap_or_else(|_| format!("local:{}", e.id));
+                        let attempt = boot_state
+                            .as_ref()
+                            .and_then(|s| s.entries.get(&qid));
+                        let blessed = attempt.is_some_and(|r| r.status == BootAttemptStatus::Good);
+                        let boot_status = attempt.map_or("untracked", |r| match r.status {
+                            BootAttemptStatus::Good => "good",
+                            BootAttemptStatus::Unblessed => "unblessed",
+                            BootAttemptStatus::Bad => "bad",
+                            BootAttemptStatus::Indeterminate => "indeterminate",
+                        });
+                        let release_seq = parsed_kernel
+                            .as_ref()
+                            .and_then(|k| k.effective_release_seq())
+                            .or_else(|| attempt.and_then(|r| r.release_seq));
                         json!({
                             "id": e.id,
                             "qualified_id": qid,
                             "source": e.source,
+                            "slot": infer_entry_slot(e),
                             "title": e.title,
                             "version": e.version,
                             "sort_key": e.sort_key,
@@ -487,8 +556,17 @@ pub(crate) fn run_with_context(
                             "is_default": default_id.as_deref() == Some(e.id.as_str()),
                             "is_oneshot": oneshot.as_deref() == Some(e.id.as_str()),
                             "is_selected": active_qid.as_deref() == Some(qid.as_str()),
+                            "boot_status": boot_status,
+                            "blessed": blessed,
+                            "tries_left": attempt.map(|r| r.tries_left),
+                            "tries_done": attempt.map(|r| r.tries_done),
                             "kernel_valid": kernel_valid,
+                            "has_signature": has_signature,
                             "is_uki": parsed_kernel.as_ref().is_some_and(|k| k.is_uki()),
+                            "abi_version": parsed_kernel.as_ref().map(|k| k.abi_version),
+                            "wasm_path": parsed_kernel.as_ref().map(|k| k.wasm_path.as_str()),
+                            "wasm_sha384": parsed_kernel.as_ref().map(|k| k.sha384.as_str()),
+                            "release_seq": release_seq,
                             "default_cmdline": parsed_kernel.as_ref().and_then(|k| k.default_cmdline.as_deref()),
                             "expected_root_sha384": parsed_kernel.as_ref().and_then(|k| k.expected_root_sha384.as_deref()),
                         })
@@ -522,6 +600,15 @@ pub(crate) fn run_with_context(
                 if active_qid.as_deref() == Some(qid.as_str()) {
                     tags.push("selected");
                 }
+                let attempt = boot_state.as_ref().and_then(|s| s.entries.get(&qid));
+                if let Some(rec) = attempt {
+                    match rec.status {
+                        BootAttemptStatus::Good => tags.push("blessed"),
+                        BootAttemptStatus::Bad => tags.push("bad"),
+                        BootAttemptStatus::Unblessed => tags.push("unblessed"),
+                        BootAttemptStatus::Indeterminate => tags.push("indeterminate"),
+                    }
+                }
                 let tag_suffix = if tags.is_empty() {
                     String::new()
                 } else {
@@ -530,10 +617,29 @@ pub(crate) fn run_with_context(
                 out.push_str(&format!("        title: {}{}\n", e.title, tag_suffix));
                 out.push_str(&format!("           id: {}\n", e.id));
                 out.push_str(&format!(" qualified-id: {qid}\n"));
+                if let Some(slot) = infer_entry_slot(e) {
+                    out.push_str(&format!("         slot: {slot}\n"));
+                }
                 if let Some(ref v) = e.version {
                     out.push_str(&format!("      version: {v}\n"));
                 }
+                if let Some(rec) = attempt {
+                    out.push_str(&format!(
+                        "        tries: left={}, done={} ({:?})\n",
+                        rec.tries_left, rec.tries_done, rec.status
+                    ));
+                }
                 out.push_str(&format!("        linux: {}\n", e.linux));
+                let kpath = kernel_artifact_path(&esp, &e.linux);
+                if let Ok(raw) = fs::read(&kpath)
+                    && let Ok(kdesc) = parse_kernel_descriptor(&raw)
+                {
+                    out.push_str(&format!("    wasm-path: {}\n", kdesc.wasm_path));
+                    out.push_str(&format!("  wasm-sha384: {}\n", kdesc.sha384));
+                    if let Some(seq) = kdesc.effective_release_seq() {
+                        out.push_str(&format!("  release-seq: {seq}\n"));
+                    }
+                }
                 for initrd in &e.initrd {
                     out.push_str(&format!("       initrd: {initrd}\n"));
                 }
@@ -734,10 +840,16 @@ pub(crate) fn run_with_context(
             let mut root_spec: Option<String> = None;
             let mut catalog_id: Option<String> = None;
             let mut uki_mode = false;
+            let mut kernel_mode = false;
+            let mut wasm_path_opt: Option<String> = None;
             let mut kernel_sha384: Option<String> = None;
             let mut initramfs_sha384: Option<String> = None;
             let mut expected_root_sha384: Option<String> = None;
             let mut default_cmdline: Option<String> = None;
+            let mut release_seq: Option<u64> = None;
+            let mut js_glue_path: Option<String> = None;
+            let mut js_glue_sha384: Option<String> = None;
+            let mut tries_opt: Option<u32> = None;
             let mut set_default = false;
             let mut j = 1;
             while j < rest.len() {
@@ -782,6 +894,14 @@ pub(crate) fn run_with_context(
                         uki_mode = true;
                         j += 1;
                     }
+                    "--kernel" => {
+                        kernel_mode = true;
+                        j += 1;
+                    }
+                    "--wasm-path" => {
+                        wasm_path_opt = rest.get(j + 1).cloned();
+                        j += 2;
+                    }
                     "--kernel-sha384" => {
                         kernel_sha384 = rest.get(j + 1).cloned();
                         j += 2;
@@ -796,6 +916,34 @@ pub(crate) fn run_with_context(
                     }
                     "--default-cmdline" => {
                         default_cmdline = rest.get(j + 1).cloned();
+                        j += 2;
+                    }
+                    "--release-seq" => {
+                        let Some(raw) = rest.get(j + 1) else {
+                            return (String::new(), vec!["bootctl: --release-seq requires a positive integer".into()], 2);
+                        };
+                        match raw.parse::<u64>() {
+                            Ok(n) if n >= 1 => release_seq = Some(n),
+                            _ => return (String::new(), vec![format!("bootctl: invalid --release-seq '{raw}'")], 2),
+                        }
+                        j += 2;
+                    }
+                    "--js-glue-path" => {
+                        js_glue_path = rest.get(j + 1).cloned();
+                        j += 2;
+                    }
+                    "--js-glue-sha384" => {
+                        js_glue_sha384 = rest.get(j + 1).cloned();
+                        j += 2;
+                    }
+                    "--tries" => {
+                        let Some(raw) = rest.get(j + 1) else {
+                            return (String::new(), vec!["bootctl: --tries requires 1..=16".into()], 2);
+                        };
+                        match raw.parse::<u32>() {
+                            Ok(n) if (1..=MAX_BOOT_TRIES).contains(&n) => tries_opt = Some(n),
+                            _ => return (String::new(), vec![format!("bootctl: --tries must be in 1..={MAX_BOOT_TRIES}")], 2),
+                        }
                         j += 2;
                     }
                     "--set-default" => {
@@ -820,10 +968,20 @@ pub(crate) fn run_with_context(
                     2,
                 );
             }
+            if let Some(ref wp) = wasm_path_opt
+                && let Err(e) = resolve_kernel_wasm_location(wp)
+            {
+                return (
+                    String::new(),
+                    vec![format!("bootctl: invalid --wasm-path: {e}")],
+                    2,
+                );
+            }
             for (flag, val) in [
                 ("--kernel-sha384", kernel_sha384.as_deref()),
                 ("--initramfs-sha384", initramfs_sha384.as_deref()),
                 ("--expected-root-sha384", expected_root_sha384.as_deref()),
+                ("--js-glue-sha384", js_glue_sha384.as_deref()),
             ] {
                 if let Some(h) = val
                     && !is_lower_hex_sha384(h)
@@ -868,6 +1026,8 @@ pub(crate) fn run_with_context(
                 None if cmd == "add-entry" => {
                     if uki_mode {
                         format!("/vmlinuz-uki-{}", id.trim_end_matches(".conf"))
+                    } else if kernel_mode || wasm_path_opt.is_some() {
+                        format!("/vmlinuz-{}", id.trim_end_matches(".conf"))
                     } else {
                         BOOT_DEFAULT_KERNEL_PATH
                             .strip_prefix("/boot")
@@ -912,32 +1072,106 @@ pub(crate) fn run_with_context(
                 Ok(g) => g,
                 Err(e) => return (String::new(), vec![e], 1),
             };
-            if uki_mode {
+            if uki_mode || kernel_mode || wasm_path_opt.is_some() {
                 let ver = version.as_deref().unwrap_or("3.0.0-os");
-                let ksha = kernel_sha384.as_deref().unwrap_or(EMPTY_SHA384);
+                let computed_ksha = if kernel_sha384.is_none()
+                    && let Some(ref wp) = wasm_path_opt
+                    && let Ok(abi::boot::KernelWasmLocation::EspPath { rel_parts, .. }) =
+                        resolve_kernel_wasm_location(wp)
+                {
+                    let mut p = esp.clone();
+                    for seg in &rel_parts {
+                        p.push(seg);
+                    }
+                    fs::read(&p).ok().map(|b| os_sha256::sha384_hex(&b))
+                } else {
+                    None
+                };
+                let ksha = kernel_sha384
+                    .as_deref()
+                    .or(computed_ksha.as_deref())
+                    .unwrap_or(EMPTY_SHA384);
                 let isha = initramfs_sha384.as_deref().unwrap_or(EMPTY_SHA384);
                 let eff_default_cmd = default_cmdline
                     .clone()
                     .or_else(|| (!options.is_empty()).then(|| options.join(" ")));
-                let uki_desc = default_uki_descriptor(
-                    ver,
-                    ksha,
-                    isha,
-                    eff_default_cmd.as_deref(),
-                    expected_root_sha384.as_deref(),
-                );
-                if let Err(e) = uki_desc.validate() {
-                    return (String::new(), vec![format!("bootctl: invalid UKI descriptor: {e}")], 2);
+                let mut desc = if uki_mode {
+                    default_uki_descriptor(
+                        ver,
+                        ksha,
+                        isha,
+                        eff_default_cmd.as_deref(),
+                        expected_root_sha384.as_deref(),
+                    )
+                } else {
+                    let mut d = default_kernel_descriptor_with_digests(ver, ksha, isha);
+                    d.default_cmdline = default_cmdline.clone();
+                    d.expected_root_sha384 = expected_root_sha384.clone();
+                    d
+                };
+                if let Some(ref wp) = wasm_path_opt {
+                    desc.wasm_path = wp.clone();
                 }
-                let uki_path = kernel_artifact_path(&esp, &linux);
-                let uki_json = serde_json::to_string_pretty(&uki_desc).unwrap_or_default() + "\n";
-                if let Err(e) = write_text_file(&uki_path, &uki_json) {
+                desc.release_seq = release_seq;
+                desc.js_glue_path = js_glue_path.clone();
+                desc.js_glue_sha384 = js_glue_sha384.clone();
+                if let Err(e) = desc.validate() {
+                    return (String::new(), vec![format!("bootctl: invalid kernel descriptor: {e}")], 2);
+                }
+                let desc_path = kernel_artifact_path(&esp, &linux);
+                let desc_json = serde_json::to_string_pretty(&desc).unwrap_or_default() + "\n";
+                if let Err(e) = write_text_file(&desc_path, &desc_json) {
                     return (String::new(), vec![e], 1);
                 }
             }
             let dst = esp.join("loader/entries").join(&id);
             if let Err(e) = write_text_file(&dst, &format_bls_entry(&entry)) {
                 return (String::new(), vec![e], 1);
+            }
+            if let Some(tries_left) = tries_opt {
+                let mut registered_authoritative = false;
+                if esp == Path::new(BOOT_DIR) {
+                    let req = BootRegisterTriesReq {
+                        qualified_id: qualified_id.clone(),
+                        tries_left,
+                        release_seq,
+                    };
+                    let mut backend = OsBootCtlBackend::new();
+                    match backend.register_tries(&req) {
+                        Ok(_) => {
+                            registered_authoritative = true;
+                        }
+                        Err(e)
+                            if matches!(
+                                os_posix::errno_of(&e),
+                                Some(abi::Errno::ENOENT | abi::Errno::ENODEV | abi::Errno::ENOSYS)
+                            ) || e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return (
+                                String::new(),
+                                vec![format!("bootctl: BOOT_IOC_REGISTER_TRIES failed: {e}")],
+                                1,
+                            );
+                        }
+                    }
+                }
+                if !registered_authoritative {
+                    let mut bstate = match read_esp_boot_state_strict(&esp) {
+                        Ok(Some(s)) => s,
+                        Ok(None) => BootStateStore::new(),
+                        Err(e) => return (String::new(), vec![e], 1),
+                    };
+                    let now_sec = current_epoch_ms() / 1000;
+                    if let Err(e) =
+                        bstate.register_tries(&qualified_id, tries_left, release_seq, now_sec)
+                    {
+                        return (String::new(), vec![format!("bootctl: register tries: {e}")], 1);
+                    }
+                    let raw_bs = serde_json::to_string_pretty(&bstate).unwrap_or_default() + "\n";
+                    if let Err(e) = write_text_file(&esp.join("loader/boot-state.json"), &raw_bs) {
+                        return (String::new(), vec![e], 1);
+                    }
+                }
             }
             if set_default {
                 let mut loader = match read_loader_strict(&esp) {
@@ -1425,6 +1659,162 @@ mod tests {
             Some(0),
         );
         assert_eq!(code, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multikernel_bootctl_add_entry_list_and_status_metadata() {
+        let dir = std::env::temp_dir().join(format!("bootctl-multikernel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("kernels")).unwrap();
+
+        let wasm_a = b"\0asm\x01\x00\x00\x00slot-a-binary";
+        let wasm_b = b"\0asm\x01\x00\x00\x00slot-b-binary";
+        fs::write(dir.join("kernels/slot-a.wasm"), wasm_a).unwrap();
+        fs::write(dir.join("kernels/slot-b.wasm"), wasm_b).unwrap();
+        let sha_a = os_sha256::sha384_hex(wasm_a);
+        let sha_b = os_sha256::sha384_hex(wasm_b);
+
+        // Add Slot A (auto-computing SHA-384 from ESP wasm file).
+        let (out_a, errs_a, code_a) = run_with_context(
+            &s(&[
+                "add-entry",
+                "os-slot-a",
+                "--title",
+                "OS Slot A",
+                "--version",
+                "5.0.0",
+                "--kernel",
+                "--wasm-path",
+                "/kernels/slot-a.wasm",
+                "--release-seq",
+                "10",
+                "--set-default",
+            ]),
+            &dir,
+            Some(0),
+        );
+        assert_eq!(code_a, 0, "errs={errs_a:?}");
+        assert!(out_a.contains("local:os-slot-a.conf"), "out={out_a}");
+
+        // Mark Slot A as blessed Good in boot-state.json.
+        let mut bstate = abi::boot_ctl::BootStateStore::new();
+        let cand_a = abi::boot_ctl::BootCandidate {
+            qualified_id: "local:os-slot-a.conf".into(),
+            source: BlsEntrySource::Local,
+            release_seq: Some(10),
+            uki_sha384: sha_a.clone(),
+            initrd_sha384: None,
+            signature_valid: true,
+        };
+        let sel = bstate
+            .begin_attempt_or_fallback("local:os-slot-a.conf", &[cand_a], 0, 1_700_000_000)
+            .unwrap();
+        bstate
+            .bless_attempt(
+                abi::boot_ctl::BootBlessAction::Good,
+                sel.attempt.attempt_id,
+                1_700_000_001,
+            )
+            .unwrap();
+        fs::write(
+            dir.join("loader/boot-state.json"),
+            serde_json::to_vec_pretty(&bstate).unwrap(),
+        )
+        .unwrap();
+
+        // Add Slot B with explicit tries + signature placeholder.
+        let (out_b, errs_b, code_b) = run_with_context(
+            &s(&[
+                "add-entry",
+                "os-slot-b",
+                "--title",
+                "OS Slot B",
+                "--version",
+                "5.1.0",
+                "--uki",
+                "--wasm-path",
+                "/kernels/slot-b.wasm",
+                "--release-seq",
+                "11",
+                "--tries",
+                "3",
+                "--set-default",
+            ]),
+            &dir,
+            Some(0),
+        );
+        assert_eq!(code_b, 0, "errs={errs_b:?}");
+        assert!(out_b.contains("local:os-slot-b.conf"), "out={out_b}");
+        fs::write(dir.join("vmlinuz-uki-os-slot-b.sig"), b"{}").unwrap();
+
+        let (list_json, errs, code) = run_with_context(&s(&["list", "--json"]), &dir, Some(0));
+        assert_eq!(code, 0, "errs={errs:?}");
+        let v: serde_json::Value = serde_json::from_str(&list_json).unwrap();
+        let entries = v["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+
+        let slot_b = entries
+            .iter()
+            .find(|e| e["id"] == "os-slot-b.conf")
+            .expect("slot-b entry");
+        assert_eq!(slot_b["slot"], "B");
+        assert_eq!(slot_b["is_uki"], true);
+        assert_eq!(slot_b["wasm_path"], "/kernels/slot-b.wasm");
+        assert_eq!(slot_b["wasm_sha384"], sha_b);
+        assert_eq!(slot_b["release_seq"], 11);
+        assert_eq!(slot_b["tries_left"], 3);
+        assert_eq!(slot_b["blessed"], false);
+        assert_eq!(slot_b["has_signature"], true);
+
+        let slot_a = entries
+            .iter()
+            .find(|e| e["id"] == "os-slot-a.conf")
+            .expect("slot-a entry");
+        assert_eq!(slot_a["slot"], "A");
+        assert_eq!(slot_a["wasm_path"], "/kernels/slot-a.wasm");
+        assert_eq!(slot_a["wasm_sha384"], sha_a);
+        assert_eq!(slot_a["release_seq"], 10);
+        assert_eq!(slot_a["blessed"], true);
+        assert_eq!(slot_a["boot_status"], "good");
+
+        let (list_txt, errs_txt, code_txt) = run_with_context(&s(&["list"]), &dir, Some(0));
+        assert_eq!(code_txt, 0, "errs={errs_txt:?}");
+        assert!(list_txt.contains("/kernels/slot-b.wasm"), "list={list_txt}");
+        assert!(list_txt.contains("tries: left=3"), "list={list_txt}");
+        assert!(list_txt.contains("blessed"), "list={list_txt}");
+
+        // Corrupt/unreadable boot-state.json MUST fail closed without overwriting!
+        let corrupt = b"{not-valid-json";
+        fs::write(dir.join("loader/boot-state.json"), corrupt).unwrap();
+        let (_, corrupt_errs, corrupt_code) = run_with_context(
+            &s(&[
+                "add-entry",
+                "os-slot-c",
+                "--title",
+                "OS Slot C",
+                "--kernel",
+                "--wasm-path",
+                "/kernels/slot-b.wasm",
+                "--release-seq",
+                "12",
+                "--tries",
+                "3",
+            ]),
+            &dir,
+            Some(0),
+        );
+        assert_eq!(corrupt_code, 1, "corrupt boot-state.json must fail closed");
+        assert!(
+            corrupt_errs.iter().any(|e| e.contains("refusing to overwrite")),
+            "corrupt_errs={corrupt_errs:?}"
+        );
+        assert_eq!(
+            fs::read(dir.join("loader/boot-state.json")).unwrap(),
+            corrupt,
+            "corrupt boot-state.json must be preserved untouched"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

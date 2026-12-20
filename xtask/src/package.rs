@@ -881,6 +881,7 @@ pub fn boot_with_options(
             Some(&root_template_id),
         );
         uki.expected_root_kind = Some(abi::boot::EXPECTED_ROOT_KIND_ROOT_TEMPLATE.into());
+        uki.release_seq = release_seq.filter(|&s| s > 0);
         uki
     } else {
         // R2-B1 (#134): The generic packaged multi-root release kernel serves local, CloudFS,
@@ -895,6 +896,7 @@ pub fn boot_with_options(
         );
         desc.expected_root_sha384 = Some(root_template_id.clone());
         desc.expected_root_kind = Some(abi::boot::EXPECTED_ROOT_KIND_ROOT_TEMPLATE.into());
+        desc.release_seq = release_seq.filter(|&s| s > 0);
         desc
     };
     let kernel_bytes = serde_json::to_vec(&kernel_desc)?;
@@ -1351,6 +1353,147 @@ pub fn stage_recovery_media(
     Ok((id, trust_sha384))
 }
 
+/// Parameters for assembling a dual-PQC signed A/B multi-kernel slot on an ESP directory
+/// (`/boot/kernels/<slot>.wasm`, `/boot/vmlinuz-<slot>`, `.sig`, and `/boot/loader/entries/<id>`).
+#[allow(dead_code)]
+pub struct MultiKernelEspSlot<'a> {
+    pub entry_id: &'a str,
+    pub title: &'a str,
+    pub version: &'a str,
+    pub sort_key: Option<&'a str>,
+    pub linux_rel: &'a str,
+    pub wasm_rel: &'a str,
+    pub wasm_bytes: &'a [u8],
+    pub initrd_rel: &'a str,
+    pub initramfs_sha384: &'a str,
+    pub expected_root_sha384: Option<&'a str>,
+    pub expected_root_kind: Option<&'a str>,
+    pub cmdline: &'a str,
+    pub is_uki: bool,
+    pub release_seq: u64,
+    pub set_default: bool,
+    pub tries_left: Option<u32>,
+}
+
+/// Write a dual-PQC (`ML-DSA-87` + `SLH-DSA-SHA2-256s`, `os.kernel.v4`) signed kernel/UKI slot,
+/// its verified WebAssembly kernel binary, its BLS Type #1 entry, and optional `loader.conf` /
+/// `boot-state.json` try-count metadata into an ESP root directory.
+#[allow(dead_code)]
+pub fn install_multikernel_esp_slot(
+    esp_root: &Path,
+    slot: &MultiKernelEspSlot<'_>,
+    mldsa_seed: &[u8; os_image::ML_DSA_87_SEED_LEN],
+    slh_sk: &[u8; os_image::SLH_DSA_SHA2_256S_SECRET_KEY_LEN],
+) -> Result<abi::boot::WasmKernelDescriptor> {
+    if !abi::boot::valid_bls_entry_id(slot.entry_id) {
+        return Err(format!("invalid BLS entry id '{}'", slot.entry_id).into());
+    }
+    abi::boot::validate_wasm_binary_header(slot.wasm_bytes)
+        .map_err(|e| format!("invalid kernel WASM binary: {e}"))?;
+    let wasm_sha384 = digest(slot.wasm_bytes);
+    let wasm_clean = slot.wasm_rel.trim_start_matches("/boot/").trim_start_matches('/');
+    let linux_clean = slot.linux_rel.trim_start_matches("/boot/").trim_start_matches('/');
+    let wasm_path_canonical = format!("/boot/{wasm_clean}");
+    abi::boot::resolve_kernel_wasm_location(&wasm_path_canonical)
+        .map_err(|e| format!("invalid wasm_rel '{}': {e}", slot.wasm_rel))?;
+
+    let mut desc = if slot.is_uki {
+        abi::boot::default_uki_descriptor(
+            slot.version,
+            &wasm_sha384,
+            slot.initramfs_sha384,
+            Some(slot.cmdline),
+            slot.expected_root_sha384,
+        )
+    } else {
+        let mut d = abi::boot::default_kernel_descriptor_with_digests(
+            slot.version,
+            &wasm_sha384,
+            slot.initramfs_sha384,
+        );
+        d.default_cmdline = Some(slot.cmdline.to_string());
+        d.expected_root_sha384 = slot.expected_root_sha384.map(str::to_string);
+        d
+    };
+    if let Some(kind) = slot.expected_root_kind {
+        desc.expected_root_kind = Some(kind.to_string());
+    }
+    desc.wasm_path = wasm_path_canonical;
+    desc.release_seq = Some(slot.release_seq);
+    desc.validate()
+        .map_err(|e| format!("invalid multi-kernel descriptor: {e}"))?;
+
+    let desc_bytes = serde_json::to_vec_pretty(&desc)?;
+    let sig = os_image::sign_dual_v4(
+        SIGNING_DOMAIN_KERNEL_V4,
+        &desc_bytes,
+        mldsa_seed,
+        slh_sk,
+    )?;
+    let sig_bytes = serde_json::to_vec_pretty(&sig)?;
+
+    replace(&esp_root.join(wasm_clean), slot.wasm_bytes)?;
+    replace(&esp_root.join(linux_clean), &desc_bytes)?;
+    replace(&esp_root.join(format!("{linux_clean}.sig")), &sig_bytes)?;
+
+    let qualified_id =
+        abi::boot::format_qualified_bls_id(&abi::boot::BlsEntrySource::Local, slot.entry_id)?;
+    let entry = abi::boot::BlsEntry {
+        id: slot.entry_id.to_string(),
+        source: abi::boot::BlsEntrySource::Local,
+        qualified_id: qualified_id.clone(),
+        title: slot.title.to_string(),
+        version: Some(slot.version.to_string()),
+        machine_id: None,
+        sort_key: slot.sort_key.map(str::to_string),
+        linux: format!("/{linux_clean}"),
+        initrd: vec![format!(
+            "/{}",
+            slot.initrd_rel.trim_start_matches("/boot/").trim_start_matches('/')
+        )],
+        options: vec![slot.cmdline.to_string()],
+        architecture: Some("wasm32".to_string()),
+    };
+    replace(
+        &esp_root.join("loader/entries").join(slot.entry_id),
+        abi::boot::format_bls_entry(&entry).as_bytes(),
+    )?;
+
+    let loader_path = esp_root.join("loader/loader.conf");
+    let mut loader = fs::read_to_string(&loader_path)
+        .ok()
+        .map(|s| abi::boot::parse_loader_conf(&s))
+        .unwrap_or_default();
+    if slot.set_default || loader.default.is_none() {
+        loader.default = Some(slot.entry_id.to_string());
+    }
+    replace(&loader_path, abi::boot::format_loader_conf(&loader).as_bytes())?;
+
+    if let Some(tries) = slot.tries_left {
+        let bs_path = esp_root.join("loader/boot-state.json");
+        let mut bstate: abi::boot_ctl::BootStateStore = match fs::read(&bs_path) {
+            Ok(bytes) => {
+                let parsed: abi::boot_ctl::BootStateStore = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("parse {} (refusing to overwrite): {e}", bs_path.display()))?;
+                parsed
+                    .validate()
+                    .map_err(|e| format!("invalid {} (refusing to overwrite): {e}", bs_path.display()))?;
+                parsed
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                abi::boot_ctl::BootStateStore::new()
+            }
+            Err(e) => return Err(format!("read {}: {e}", bs_path.display()).into()),
+        };
+        bstate
+            .register_tries(&qualified_id, tries, Some(slot.release_seq), 1_700_000_000)
+            .map_err(|e| format!("register slot tries: {e}"))?;
+        replace(&bs_path, &serde_json::to_vec_pretty(&bstate)?)?;
+    }
+
+    Ok(desc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::replace;
@@ -1635,6 +1778,125 @@ mod tests {
         assert!(super::no_overlap_boot(&assets, &assets).is_err());
         assert!(super::no_overlap_boot(&assets, &dir).is_err());
         assert!(super::no_overlap_boot(&assets, &assets.join("usr")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_multikernel_esp_slot_writes_dual_signed_ab_slots_and_tries() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-xtask-multikernel-esp-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mldsa_seed = [0x42u8; os_image::ML_DSA_87_SEED_LEN];
+        let slh_sk = os_image::unhex::<128>(
+            "1635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a5978970ba60f68a6b44ee491e7dded3de1eda5ac3d5a4851097cbccd8717961edffc8b",
+        )
+        .unwrap();
+        let pk = os_image::mldsa87_public_key_from_seed(&mldsa_seed);
+        let slh_pk = os_image::slh_dsa_public_key_from_secret(&slh_sk).unwrap();
+        let mut trust = os_image::Trust::default();
+        trust.add_release_key(&pk).unwrap();
+        trust.add_release_slh_key(&slh_pk).unwrap();
+        let initrd_sha = os_image::digest(b"initramfs-ab-test");
+        let root_tpl_sha = os_image::digest(b"root-template-ab-test");
+        let wasm_a = b"\0asm\x01\x00\x00\x00\x00\x08\x06slot-a\x01";
+        let wasm_b = b"\0asm\x01\x00\x00\x00\x00\x08\x06slot-b\x02";
+
+        let desc_a = super::install_multikernel_esp_slot(
+            &dir,
+            &super::MultiKernelEspSlot {
+                entry_id: "os-slot-a.conf",
+                title: "OS Slot A",
+                version: "4.1.0",
+                sort_key: Some("os"),
+                linux_rel: "vmlinuz-slot-a",
+                initrd_rel: "initramfs-os.img",
+                wasm_rel: "kernels/slot-a.wasm",
+                wasm_bytes: wasm_a,
+                initramfs_sha384: &initrd_sha,
+                expected_root_sha384: Some(&root_tpl_sha),
+                expected_root_kind: Some(abi::boot::EXPECTED_ROOT_KIND_ROOT_TEMPLATE),
+                cmdline: "root=cowfs:UUID=auto ro os.release_seq=10 init=/usr/bin/init",
+                is_uki: true,
+                release_seq: 10,
+                set_default: true,
+                tries_left: None,
+            },
+            &mldsa_seed,
+            &slh_sk,
+        )
+        .unwrap();
+        assert_eq!(desc_a.wasm_path, "/boot/kernels/slot-a.wasm");
+        assert_eq!(desc_a.sha384, os_image::digest(wasm_a));
+        assert_eq!(desc_a.release_seq, Some(10));
+        assert_eq!(desc_a.expected_root_sha384.as_deref(), Some(root_tpl_sha.as_str()));
+        desc_a
+            .validate_multi_kernel_payload(&desc_a.sha384, Some(&initrd_sha), Some(&root_tpl_sha))
+            .expect("packaged UKI slot must satisfy production validate_multi_kernel_payload");
+
+        let desc_b = super::install_multikernel_esp_slot(
+            &dir,
+            &super::MultiKernelEspSlot {
+                entry_id: "os-slot-b.conf",
+                title: "OS Slot B",
+                version: "4.2.0",
+                sort_key: Some("os"),
+                linux_rel: "vmlinuz-slot-b",
+                initrd_rel: "initramfs-os.img",
+                wasm_rel: "kernels/slot-b.wasm",
+                wasm_bytes: wasm_b,
+                initramfs_sha384: &initrd_sha,
+                expected_root_sha384: Some(&root_tpl_sha),
+                expected_root_kind: Some(abi::boot::EXPECTED_ROOT_KIND_ROOT_TEMPLATE),
+                cmdline: "root=cowfs:UUID=auto ro os.release_seq=11 init=/usr/bin/init",
+                is_uki: false,
+                release_seq: 11,
+                set_default: true,
+                tries_left: Some(2),
+            },
+            &mldsa_seed,
+            &slh_sk,
+        )
+        .unwrap();
+        assert_eq!(desc_b.wasm_path, "/boot/kernels/slot-b.wasm");
+        assert_eq!(desc_b.sha384, os_image::digest(wasm_b));
+        assert_eq!(desc_b.release_seq, Some(11));
+
+        // Verify both dual-PQC signatures against the trust anchor.
+        for (linux_rel, expected_wasm) in [
+            ("vmlinuz-slot-a", wasm_a.as_slice()),
+            ("vmlinuz-slot-b", wasm_b.as_slice()),
+        ] {
+            let raw = fs::read(dir.join(linux_rel)).unwrap();
+            let sig_raw = fs::read(dir.join(format!("{linux_rel}.sig"))).unwrap();
+            trust
+                .verify_dual(os_image::SIGNING_DOMAIN_KERNEL_V4, &raw, &sig_raw)
+                .expect("dual-PQC kernel slot signature must verify");
+            let parsed = abi::boot::parse_kernel_descriptor(&raw).unwrap();
+            let wasm_disk = fs::read(
+                dir.join(parsed.wasm_path.trim_start_matches("/boot/")),
+            )
+            .unwrap();
+            assert_eq!(wasm_disk, expected_wasm);
+        }
+
+        let loader = abi::boot::parse_loader_conf(
+            &fs::read_to_string(dir.join("loader/loader.conf")).unwrap(),
+        );
+        assert_eq!(loader.default.as_deref(), Some("os-slot-b.conf"));
+
+        let bstate: abi::boot_ctl::BootStateStore =
+            serde_json::from_slice(&fs::read(dir.join("loader/boot-state.json")).unwrap()).unwrap();
+        let rec_b = bstate
+            .entries
+            .get("local:os-slot-b.conf")
+            .expect("slot-b tries record");
+        assert_eq!(rec_b.tries_left, 2);
+        assert_eq!(rec_b.release_seq, Some(11));
 
         let _ = fs::remove_dir_all(&dir);
     }

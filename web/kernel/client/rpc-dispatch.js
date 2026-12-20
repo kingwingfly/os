@@ -186,6 +186,9 @@ async function dispatch(message, host, tab, internal = false) {
           ? (typeof args.opts === 'string' ? JSON.parse(args.opts) : args.opts)
           : {};
         const mergedOpts = kernelCtx.mergeAuthenticatedBootOpts(callerOpts, kernelCtx.bootOptsCached);
+        if (typeof kernelCtx.activeKernelWasmSha384 === 'string' && kernelCtx.activeKernelWasmSha384) {
+          mergedOpts.dispatchedKernelSha384 = kernelCtx.activeKernelWasmSha384;
+        }
         const optsJson = Object.keys(mergedOpts).length > 0 ? JSON.stringify(mergedOpts) : undefined;
         const raw = await kernelCtx.kernel.boot_cowfs_root(
           store,

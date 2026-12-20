@@ -120,6 +120,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     let mut state_dir: Option<PathBuf> = None;
     let mut disk_image: Option<PathBuf> = None;
     let mut luks_key_files: Vec<PathBuf> = Vec::new();
+    let mut boot_entry: Option<String> = None;
     let mut trust_path: Option<PathBuf> = None;
     let mut allow_unsigned_dev = false;
     let mut listen: Option<SocketAddr> = None;
@@ -165,6 +166,9 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
             }
             "--luks-key-file" => {
                 luks_key_files.push(PathBuf::from(next_arg(args, &mut i, "--luks-key-file")?));
+            }
+            "--boot-entry" => {
+                boot_entry = Some(next_arg(args, &mut i, "--boot-entry")?);
             }
             "--trust" => trust_path = Some(PathBuf::from(next_arg(args, &mut i, "--trust")?)),
             "--allow-unsigned-dev" => allow_unsigned_dev = true,
@@ -340,6 +344,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
 
     let mut boot_cfg = NativeBootConfig::new(bundle_dir, state_dir.clone());
     boot_cfg.disk_image = disk_image;
+    boot_cfg.boot_entry = boot_entry;
     for key_path in luks_key_files {
         let meta = std::fs::symlink_metadata(&key_path)
             .map_err(|e| format!("stat --luks-key-file {}: {e}", key_path.display()))?;
@@ -805,13 +810,18 @@ async fn cmd_inspect(args: &[String]) -> Result<i32, String> {
                 println!("{}", serde_json::to_string_pretty(&info).unwrap());
             } else {
                 println!(
-                    "instance={} release={} stage={} boot_healthy={} root={:?} epoch={} pids={:?} ptys={:?}",
+                    "instance={} release={} stage={} boot_healthy={} root={:?} epoch={} entry={:?} wasm_path={:?} release_seq={:?} wasm_sha384={:?} fallback={:?} pids={:?} ptys={:?}",
                     info.instance_id,
                     info.release_id,
                     info.stage,
                     info.boot_healthy,
                     info.root_volume,
                     info.root_epoch,
+                    info.boot_entry_id,
+                    info.kernel_wasm_path,
+                    info.kernel_release_seq,
+                    info.kernel_wasm_sha384,
+                    info.boot_fallback_used,
                     info.pids,
                     info.pty_numbers
                 );

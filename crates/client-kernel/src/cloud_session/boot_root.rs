@@ -3367,8 +3367,34 @@ impl Kernel {
                     .await;
                 active_boot_entry_opt = Some(match published {
                     Ok((mut active, unlocked_mappers)) => {
-                        if attempt_selection.fallback_used {
-                            active.fallback_used = true;
+                        let stage0_fallback = security.stage0_fallback_from.is_some();
+                        let fallback_used = attempt_selection.fallback_used || stage0_fallback;
+                        let release_seq = attempt_selection
+                            .attempt
+                            .release_seq
+                            .or(active.release_seq);
+                        if stage0_fallback && !attempt_selection.fallback_used {
+                            let from_qid = security
+                                .stage0_fallback_from
+                                .clone()
+                                .unwrap_or_default();
+                            let reason = security
+                                .stage0_fallback_reason
+                                .clone()
+                                .unwrap_or_else(|| {
+                                    "Stage 0 kernel verification fallback".to_string()
+                                });
+                            self.vfs_rt.borrow_mut().boot_ctl.last_auto_fallback =
+                                Some(crate::boot_ctl::AutoFallbackNotice {
+                                    from_qualified_id: from_qid,
+                                    to_qualified_id: active.qualified_id.clone(),
+                                    reason,
+                                });
+                        }
+                        if fallback_used != active.fallback_used || release_seq != active.release_seq
+                        {
+                            active.fallback_used = fallback_used;
+                            active.release_seq = release_seq;
                             if let Ok(bytes) = serde_json::to_vec_pretty(&active) {
                                 let _ = crate::boot_ctl::write_vfs_file_ro(
                                     &vfs,
