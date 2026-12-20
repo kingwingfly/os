@@ -1075,6 +1075,9 @@ pub struct KernelVerificationPolicy<'a> {
     pub binding: Option<&'a ReleaseKernelBinding>,
     /// Explicit dev/test escape hatch ONLY honored when `trust.is_none()` and `binding.is_none()`.
     pub allow_unsigned_kernel: bool,
+    /// Optional 96-hex SHA-384 of the exact WASM kernel binary dynamically verified and
+    /// instantiated by Stage 0 multi-kernel dispatch (`dispatchedKernelSha384`).
+    pub dispatched_kernel_sha384: Option<&'a str>,
 }
 
 /// Request payload serialized to camelCase JSON and delivered to Worker-local
@@ -1227,6 +1230,7 @@ where
             cmdline: cmdline.to_string(),
             oneshot_used,
             fallback_used: false,
+            release_seq: kernel.effective_release_seq(),
             kernel: Some(kernel),
         };
         ensure_dir(vfs, "/run/os", 0o755).await?;
@@ -2730,10 +2734,243 @@ pub async fn read_verified_esp_kernel_descriptor_with_binding_fs<F: Filesystem +
         .await
 }
 
+/// Raw ESP kernel bundle returned by Stage 0 inspection (`read_esp_kernel_bundle_fs`) so browser
+/// Stage 0 can cryptographically verify dual-PQC signatures, `security-state` floors, and exact
+/// SHA-384 payload digests BEFORE calling `WebAssembly.compile` or instantiating the kernel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EspKernelBundle {
+    pub linux_path: String,
+    pub descriptor_bytes: Vec<u8>,
+    pub sig_bytes: Option<Vec<u8>>,
+    pub wasm_location_kind: Option<String>,
+    pub wasm_path: Option<String>,
+    pub wasm_bytes: Option<Vec<u8>>,
+    pub wasm_error: Option<String>,
+    pub js_glue_path: Option<String>,
+    pub js_glue_bytes: Option<Vec<u8>>,
+    pub js_glue_error: Option<String>,
+}
+
+/// Non-authoritative Stage 0 display metadata for a BLS entry's kernel descriptor (`stage0_inspect`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stage0KernelMeta {
+    pub linux: String,
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub wasm_path: Option<String>,
+    pub wasm_location_kind: Option<String>,
+    pub sha384: Option<String>,
+    pub release_seq: Option<u64>,
+    pub abi_version: Option<u32>,
+    pub is_uki: bool,
+    pub has_sig: bool,
+    pub valid: bool,
+    pub error: Option<String>,
+}
+
+fn esp_rel_parts_from_path(path: &str) -> vfs::Result<Vec<&str>> {
+    let rel = path
+        .strip_prefix("/boot/")
+        .or_else(|| path.strip_prefix('/'))
+        .unwrap_or(path);
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|s| s.is_empty() || *s == "." || *s == ".." || s.contains(['\\', '\0']))
+    {
+        return Err(Errno::EINVAL);
+    }
+    Ok(parts)
+}
+
+/// Read raw kernel descriptor bytes, optional detached `.sig`, and (when `wasm_path` /
+/// `js_glue_path` reside on the ESP) their bounded raw bytes WITHOUT executing or trusting them.
+pub async fn read_esp_kernel_bundle_fs<F: Filesystem + ?Sized>(
+    esp: &F,
+    linux_path: &str,
+) -> vfs::Result<EspKernelBundle> {
+    let parts = esp_rel_parts_from_path(linux_path)?;
+    let descriptor_bytes = esp_read_file_fs(esp, &parts).await?;
+    let mut sig_parts: Vec<String> = parts.iter().map(|s| (*s).to_string()).collect();
+    if let Some(last) = sig_parts.last_mut() {
+        last.push_str(".sig");
+    }
+    let sig_refs: Vec<&str> = sig_parts.iter().map(String::as_str).collect();
+    let sig_bytes = match esp_read_file_fs(esp, &sig_refs).await {
+        Ok(bytes) => Some(bytes),
+        Err(Errno::ENOENT) => None,
+        Err(e) => return Err(e),
+    };
+
+    let mut wasm_location_kind = None;
+    let mut wasm_path = None;
+    let mut wasm_bytes = None;
+    let mut wasm_error = None;
+    let mut js_glue_path = None;
+    let mut js_glue_bytes = None;
+    let mut js_glue_error = None;
+
+    if let Ok(desc) = parse_kernel_descriptor(&descriptor_bytes) {
+        wasm_path = Some(desc.wasm_path.clone());
+        match abi::boot::resolve_kernel_wasm_location(&desc.wasm_path) {
+            Ok(abi::boot::KernelWasmLocation::BundledRelease) => {
+                wasm_location_kind = Some("bundled".to_string());
+            }
+            Ok(abi::boot::KernelWasmLocation::StagedRelease { .. }) => {
+                wasm_location_kind = Some("staged".to_string());
+            }
+            Ok(abi::boot::KernelWasmLocation::EspPath { rel_parts, .. }) => {
+                wasm_location_kind = Some("esp".to_string());
+                let refs: Vec<&str> = rel_parts.iter().map(String::as_str).collect();
+                match esp_read_file_fs_capped(esp, &refs, abi::boot::MAX_KERNEL_WASM_BYTES).await {
+                    Ok(bytes) => wasm_bytes = Some(bytes),
+                    Err(e) => wasm_error = Some(format!("{e:?}")),
+                }
+            }
+            Err(msg) => {
+                wasm_location_kind = Some("invalid".to_string());
+                wasm_error = Some(msg);
+            }
+        }
+        if let Some(ref glue_path) = desc.js_glue_path {
+            js_glue_path = Some(glue_path.clone());
+            match abi::boot::resolve_kernel_wasm_location(glue_path) {
+                Ok(abi::boot::KernelWasmLocation::EspPath { rel_parts, .. }) => {
+                    let refs: Vec<&str> = rel_parts.iter().map(String::as_str).collect();
+                    match esp_read_file_fs_capped(esp, &refs, abi::boot::MAX_KERNEL_JS_GLUE_BYTES)
+                        .await
+                    {
+                        Ok(bytes) => js_glue_bytes = Some(bytes),
+                        Err(e) => js_glue_error = Some(format!("{e:?}")),
+                    }
+                }
+                Ok(_) => {}
+                Err(msg) => js_glue_error = Some(msg),
+            }
+        }
+    }
+
+    Ok(EspKernelBundle {
+        linux_path: abi::boot::resolve_boot_artifact_path(linux_path),
+        descriptor_bytes,
+        sig_bytes,
+        wasm_location_kind,
+        wasm_path,
+        wasm_bytes,
+        wasm_error,
+        js_glue_path,
+        js_glue_bytes,
+        js_glue_error,
+    })
+}
+
+/// Inspect a BLS entry's kernel descriptor metadata from `esp` for Stage 0 UI display.
+pub async fn inspect_esp_entry_kernel_meta_fs<F: Filesystem + ?Sized>(
+    esp: &F,
+    entry: &BlsEntry,
+) -> Stage0KernelMeta {
+    let linux = entry.kernel_path();
+    let parts = match esp_rel_parts_from_path(&linux) {
+        Ok(p) => p,
+        Err(e) => {
+            return Stage0KernelMeta {
+                linux,
+                kind: None,
+                name: None,
+                version: None,
+                wasm_path: None,
+                wasm_location_kind: None,
+                sha384: None,
+                release_seq: None,
+                abi_version: None,
+                is_uki: false,
+                has_sig: false,
+                valid: false,
+                error: Some(format!("{e:?}")),
+            };
+        }
+    };
+    let raw = match esp_read_file_fs(esp, &parts).await {
+        Ok(b) => b,
+        Err(e) => {
+            return Stage0KernelMeta {
+                linux,
+                kind: None,
+                name: None,
+                version: None,
+                wasm_path: None,
+                wasm_location_kind: None,
+                sha384: None,
+                release_seq: None,
+                abi_version: None,
+                is_uki: false,
+                has_sig: false,
+                valid: false,
+                error: Some(format!("{e:?}")),
+            };
+        }
+    };
+    let mut sig_parts: Vec<String> = parts.iter().map(|s| (*s).to_string()).collect();
+    if let Some(last) = sig_parts.last_mut() {
+        last.push_str(".sig");
+    }
+    let sig_refs: Vec<&str> = sig_parts.iter().map(String::as_str).collect();
+    let has_sig = esp_read_file_fs(esp, &sig_refs).await.is_ok();
+    match parse_kernel_descriptor(&raw) {
+        Ok(desc) => {
+            let loc_kind = match abi::boot::resolve_kernel_wasm_location(&desc.wasm_path) {
+                Ok(abi::boot::KernelWasmLocation::BundledRelease) => Some("bundled".to_string()),
+                Ok(abi::boot::KernelWasmLocation::EspPath { .. }) => Some("esp".to_string()),
+                Ok(abi::boot::KernelWasmLocation::StagedRelease { .. }) => {
+                    Some("staged".to_string())
+                }
+                Err(_) => Some("invalid".to_string()),
+            };
+            let valid = desc.is_bootable_kernel() && desc.architecture == "wasm32";
+            Stage0KernelMeta {
+                linux,
+                kind: Some(desc.kind.clone()),
+                name: Some(desc.name.clone()),
+                version: Some(desc.version.clone()),
+                wasm_path: Some(desc.wasm_path.clone()),
+                wasm_location_kind: loc_kind,
+                sha384: Some(desc.sha384.clone()),
+                release_seq: desc.effective_release_seq(),
+                abi_version: Some(desc.abi_version),
+                is_uki: desc.is_uki(),
+                has_sig,
+                valid,
+                error: if valid {
+                    None
+                } else {
+                    Some("unsupported kernel kind or architecture".to_string())
+                },
+            }
+        }
+        Err(msg) => Stage0KernelMeta {
+            linux,
+            kind: None,
+            name: None,
+            version: None,
+            wasm_path: None,
+            wasm_location_kind: None,
+            sha384: None,
+            release_seq: None,
+            abi_version: None,
+            is_uki: false,
+            has_sig,
+            valid: false,
+            error: Some(msg),
+        },
+    }
+}
+
 /// Like [`read_verified_esp_kernel_descriptor_with_binding_fs`], scoping exact
 /// `kernel_descriptor_sha384` pinning strictly to `is_primary == true` while verifying dual PQC
-/// signatures + `client_kernel_sha384`/`initramfs_sha384` binding on all fallback entries
-/// (Phase 5 H1).
+/// signatures + `wasm_path` payload integrity (`EspPath` / `BundledRelease` / `StagedRelease`)
+/// and `initramfs_sha384` binding on all entries (Phase 5 H1 + Track 4A Dynamic Multi-Kernel).
 pub async fn read_verified_esp_kernel_descriptor_with_binding_mode_fs<F: Filesystem + ?Sized>(
     esp: &F,
     linux_path: &str,
@@ -2741,14 +2978,26 @@ pub async fn read_verified_esp_kernel_descriptor_with_binding_mode_fs<F: Filesys
     binding: Option<&ReleaseKernelBinding>,
     is_primary: bool,
 ) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
-    let rel = linux_path
-        .strip_prefix("/boot/")
-        .or_else(|| linux_path.strip_prefix('/'))
-        .unwrap_or(linux_path);
-    let parts: Vec<_> = rel.split('/').collect();
-    if parts.is_empty() || parts.iter().any(|s| matches!(*s, "" | "." | "..")) {
-        return Err(Errno::EINVAL);
-    }
+    read_verified_esp_kernel_descriptor_with_policy_mode_fs(
+        esp,
+        linux_path,
+        trust,
+        binding,
+        None,
+        is_primary,
+    )
+    .await
+}
+
+async fn read_verified_esp_kernel_descriptor_with_policy_mode_fs<F: Filesystem + ?Sized>(
+    esp: &F,
+    linux_path: &str,
+    trust: &image::Trust,
+    binding: Option<&ReleaseKernelBinding>,
+    dispatched_kernel_sha384: Option<&str>,
+    is_primary: bool,
+) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    let parts = esp_rel_parts_from_path(linux_path)?;
     let raw = esp_read_file_fs(esp, &parts).await?;
     let mut sig_parts: Vec<String> = parts.iter().map(|s| (*s).to_string()).collect();
     if let Some(last) = sig_parts.last_mut() {
@@ -2763,11 +3012,68 @@ pub async fn read_verified_esp_kernel_descriptor_with_binding_mode_fs<F: Filesys
         }
     })?;
     let desc = verify_descriptor(&raw, &sig, trust)?;
-    if let Some(b) = binding {
-        if is_primary {
-            b.verify_descriptor(&raw, &desc)?;
-        } else {
-            b.verify_fallback_descriptor(&desc)?;
+    let wasm_loc =
+        abi::boot::resolve_kernel_wasm_location(&desc.wasm_path).map_err(|_| Errno::EINVAL)?;
+    match wasm_loc {
+        abi::boot::KernelWasmLocation::BundledRelease => {
+            if let Some(b) = binding {
+                let canonical_linux = abi::boot::resolve_boot_artifact_path(linux_path);
+                let pin_primary_desc = is_primary
+                    && (dispatched_kernel_sha384.is_none()
+                        || canonical_linux == BOOT_DEFAULT_KERNEL_PATH);
+                if pin_primary_desc {
+                    b.verify_descriptor(&raw, &desc)?;
+                } else {
+                    b.verify_fallback_descriptor(&desc)?;
+                }
+            }
+        }
+        abi::boot::KernelWasmLocation::EspPath { rel_parts, .. } => {
+            let part_refs: Vec<&str> = rel_parts.iter().map(String::as_str).collect();
+            let wasm_bytes =
+                esp_read_file_fs_capped(esp, &part_refs, abi::boot::MAX_KERNEL_WASM_BYTES).await?;
+            abi::boot::validate_wasm_binary_header(&wasm_bytes).map_err(|_| Errno::ENOEXEC)?;
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            validate_wasm_module(&wasm_bytes)?;
+            let actual_wasm_sha = image::digest(&wasm_bytes);
+            if let (Some(glue_path), Some(expected_glue_sha)) =
+                (desc.js_glue_path.as_deref(), desc.js_glue_sha384.as_deref())
+            {
+                let glue_loc = abi::boot::resolve_kernel_wasm_location(glue_path)
+                    .map_err(|_| Errno::EINVAL)?;
+                if let abi::boot::KernelWasmLocation::EspPath {
+                    rel_parts: gparts, ..
+                } = glue_loc
+                {
+                    let grefs: Vec<&str> = gparts.iter().map(String::as_str).collect();
+                    let glue_bytes = esp_read_file_fs_capped(
+                        esp,
+                        &grefs,
+                        abi::boot::MAX_KERNEL_JS_GLUE_BYTES,
+                    )
+                    .await?;
+                    if image::digest(&glue_bytes) != expected_glue_sha {
+                        return Err(Errno::EACCES);
+                    }
+                }
+            }
+            desc.validate_multi_kernel_payload(
+                &actual_wasm_sha,
+                binding.map(|b| b.initramfs_sha384.as_str()),
+                binding.and_then(|b| b.root_template_sha384.as_deref()),
+            )
+            .map_err(|_| Errno::EACCES)?;
+        }
+        abi::boot::KernelWasmLocation::StagedRelease { .. } => {
+            let expected_wasm_sha = dispatched_kernel_sha384
+                .or_else(|| binding.map(|b| b.client_kernel_sha384.as_str()))
+                .unwrap_or(&desc.sha384);
+            desc.validate_multi_kernel_payload(
+                expected_wasm_sha,
+                binding.map(|b| b.initramfs_sha384.as_str()),
+                binding.and_then(|b| b.root_template_sha384.as_deref()),
+            )
+            .map_err(|_| Errno::EACCES)?;
         }
     }
     Ok(desc)
@@ -2898,14 +3204,17 @@ pub async fn verify_esp_boot_kernel_fs_with_primary<F: Filesystem + ?Sized>(
 ) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
     let linux_path = entry.kernel_path();
     if let Some(trust) = policy.trust {
-        let desc = read_verified_esp_kernel_descriptor_with_binding_mode_fs(
+        let desc = read_verified_esp_kernel_descriptor_with_policy_mode_fs(
             esp,
             &linux_path,
             trust,
             policy.binding,
+            policy.dispatched_kernel_sha384,
             is_primary,
         )
         .await?;
+        let wasm_loc =
+            abi::boot::resolve_kernel_wasm_location(&desc.wasm_path).map_err(|_| Errno::EINVAL)?;
         let mut initrd_paths: Vec<String> = entry
             .initrd
             .iter()
@@ -2920,12 +3229,17 @@ pub async fn verify_esp_boot_kernel_fs_with_primary<F: Filesystem + ?Sized>(
             return Err(Errno::EACCES);
         }
         for initrd_path in &initrd_paths {
+            let pin_primary_initrd_desc = is_primary
+                && matches!(wasm_loc, abi::boot::KernelWasmLocation::BundledRelease)
+                && (policy.dispatched_kernel_sha384.is_none()
+                    || abi::boot::resolve_boot_artifact_path(initrd_path)
+                        == BOOT_DEFAULT_INITRD_PATH);
             let initrd_desc = read_verified_esp_initramfs_descriptor_with_binding_mode_fs(
                 esp,
                 initrd_path,
                 trust,
                 policy.binding,
-                is_primary,
+                pin_primary_initrd_desc,
             )
             .await?;
             if let Some(expected_initrd) = desc.initramfs_sha384.as_deref() {
@@ -2936,7 +3250,20 @@ pub async fn verify_esp_boot_kernel_fs_with_primary<F: Filesystem + ?Sized>(
         }
         Ok(desc)
     } else if policy.allow_unsigned_kernel && policy.binding.is_none() {
-        read_esp_kernel_descriptor_fs(esp, &linux_path).await
+        let desc = read_esp_kernel_descriptor_fs(esp, &linux_path).await?;
+        if let Ok(abi::boot::KernelWasmLocation::EspPath { rel_parts, .. }) =
+            abi::boot::resolve_kernel_wasm_location(&desc.wasm_path)
+            && desc.sha384 != abi::boot::EMPTY_SHA384
+        {
+            let part_refs: Vec<&str> = rel_parts.iter().map(String::as_str).collect();
+            let wasm_bytes =
+                esp_read_file_fs_capped(esp, &part_refs, abi::boot::MAX_KERNEL_WASM_BYTES).await?;
+            abi::boot::validate_wasm_binary_header(&wasm_bytes).map_err(|_| Errno::ENOEXEC)?;
+            if image::digest(&wasm_bytes) != desc.sha384 {
+                return Err(Errno::EACCES);
+            }
+        }
+        Ok(desc)
     } else {
         Err(Errno::EACCES)
     }
@@ -5800,6 +6127,7 @@ mod tests {
                     trust: Some(&trust),
                     binding: Some(&binding),
                     allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: None,
                 },
             )
             .await
@@ -5820,6 +6148,7 @@ mod tests {
                         trust: Some(&trust),
                         binding: Some(&binding),
                         allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: None,
                     },
                 )
                 .await
@@ -5838,6 +6167,7 @@ mod tests {
                         trust: Some(&trust),
                         binding: Some(&binding),
                         allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: None,
                     },
                 )
                 .await
@@ -5868,6 +6198,7 @@ mod tests {
                         trust: Some(&trust),
                         binding: Some(&binding),
                         allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: None,
                     },
                 )
                 .await
@@ -5886,6 +6217,7 @@ mod tests {
                         trust: Some(&trust),
                         binding: Some(&wrong_kd),
                         allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: None,
                     },
                 )
                 .await
@@ -5904,6 +6236,7 @@ mod tests {
                         trust: Some(&trust),
                         binding: Some(&wrong_k),
                         allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: None,
                     },
                 )
                 .await
@@ -5922,6 +6255,7 @@ mod tests {
                         trust: Some(&trust),
                         binding: Some(&wrong_init),
                         allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: None,
                     },
                 )
                 .await
@@ -5938,6 +6272,7 @@ mod tests {
                         trust: None,
                         binding: None,
                         allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: None,
                     },
                 )
                 .await
@@ -5952,6 +6287,7 @@ mod tests {
                         trust: None,
                         binding: Some(&binding),
                         allow_unsigned_kernel: true,
+                    dispatched_kernel_sha384: None,
                     },
                 )
                 .await
@@ -5966,6 +6302,7 @@ mod tests {
                         trust: None,
                         binding: None,
                         allow_unsigned_kernel: true,
+                    dispatched_kernel_sha384: None,
                     },
                 )
                 .await
@@ -5985,6 +6322,7 @@ mod tests {
                         trust: Some(&trust),
                         binding: Some(&binding),
                         allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: None,
                     },
                 )
                 .await
@@ -6012,6 +6350,7 @@ mod tests {
                         trust: Some(&trust),
                         binding: Some(&binding),
                         allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: None,
                     },
                 )
                 .await
@@ -6031,6 +6370,7 @@ mod tests {
                         trust: Some(&trust),
                         binding: None,
                         allow_unsigned_kernel: true,
+                    dispatched_kernel_sha384: None,
                     },
                 )
                 .await
@@ -6136,6 +6476,7 @@ mod tests {
                         trust: Some(&trust),
                         binding: Some(&bind_a),
                         allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: None,
                     },
                 )
                 .await
@@ -6197,6 +6538,7 @@ mod tests {
                         trust: Some(&trust),
                         binding: Some(&bind_b),
                         allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: None,
                     },
                 )
                 .await
@@ -6244,6 +6586,7 @@ mod tests {
                         trust: Some(&trust),
                         binding: Some(&bind_b),
                         allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: None,
                     },
                 )
                 .await
@@ -9248,5 +9591,333 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
         drop(root);
         block_on(unwind_dm_mappers(&dm_reg, &owned));
         assert!(dm_reg.list_devices().is_empty());
+    }
+
+    #[test]
+    fn dynamic_multikernel_esp_bundle_verification_tamper_symlink_and_toctou_fallback() {
+        block_on(async {
+            let release_seed = [0x66u8; 32];
+            let (trust, slh_sk) = test_dual_trust(&release_seed, 2, 5);
+            let init_img_raw = b"{\"kind\":\"initramfs\",\"rev\":\"multikernel\"}";
+            let init_sha = image::digest(init_img_raw);
+            let init_desc = abi::boot::default_initramfs_descriptor_with_digest("5.0.0", &init_sha);
+            let init_desc_raw = serde_json::to_vec(&init_desc).unwrap();
+            let init_desc_sha = image::digest(&init_desc_raw);
+            let init_desc_sig = test_sign_dual_bytes(
+                image::SIGNING_DOMAIN_KERNEL_V4,
+                &init_desc_raw,
+                &release_seed,
+                &slh_sk,
+            );
+
+            // Real spec-valid WebAssembly v1 payloads for Slot A and Slot B.
+            let wasm_a = b"\0asm\x01\x00\x00\x00\x00\x08\x06slot-a\x01";
+            let wasm_b = b"\0asm\x01\x00\x00\x00\x00\x08\x06slot-b\x02";
+            let glue_b = b"export default function slot_b_glue() { return 2; }";
+            let sha_a = image::digest(wasm_a);
+            let sha_b = image::digest(wasm_b);
+            let glue_b_sha = image::digest(glue_b);
+
+            let mut desc_a = abi::boot::default_kernel_descriptor_with_digests("5.0.0", &sha_a, &init_sha);
+            desc_a.wasm_path = "/boot/kernels/slot-a.wasm".into();
+            desc_a.release_seq = Some(5);
+            desc_a.default_cmdline = Some("root=cowfs:UUID=auto ro os.release_seq=5 init=/usr/bin/init".into());
+            let raw_a = serde_json::to_vec(&desc_a).unwrap();
+            let sig_a = test_sign_dual_bytes(
+                image::SIGNING_DOMAIN_KERNEL_V4,
+                &raw_a,
+                &release_seed,
+                &slh_sk,
+            );
+
+            let mut desc_b = abi::boot::default_uki_descriptor(
+                "5.1.0",
+                &sha_b,
+                &init_sha,
+                Some("root=cowfs:UUID=auto ro os.release_seq=6 init=/usr/bin/init"),
+                None,
+            );
+            desc_b.wasm_path = "/boot/kernels/slot-b.wasm".into();
+            desc_b.release_seq = Some(6);
+            desc_b.js_glue_path = Some("/boot/kernels/slot-b.js".into());
+            desc_b.js_glue_sha384 = Some(glue_b_sha.clone());
+            let raw_b = serde_json::to_vec(&desc_b).unwrap();
+            let sig_b = test_sign_dual_bytes(
+                image::SIGNING_DOMAIN_KERNEL_V4,
+                &raw_b,
+                &release_seed,
+                &slh_sk,
+            );
+
+            let head = Rc::new(cowtree::memory::MemoryHeadStore::new());
+            let pack = Rc::new(cowtree::memory::MemoryPackStore::new());
+            let clock: Rc<dyn Fn() -> Timespec> = Rc::new(|| Timespec {
+                sec: 1_735_100_000,
+                nsec: 0,
+            });
+            let opened = open_or_create_esp_with_seed(
+                Rc::clone(&head),
+                Rc::clone(&pack),
+                Some("vol-mk"),
+                "5.0.0",
+                CowFsConfig::local_browser(clock),
+                EspSeedArtifacts {
+                    kernel_raw: Some(&raw_a),
+                    kernel_sig: Some(&sig_a),
+                    initramfs_desc_raw: Some(&init_desc_raw),
+                    initramfs_sig: Some(&init_desc_sig),
+                    initramfs_sha384: Some(&init_sha),
+                    authenticated_upgrade: None,
+                },
+            )
+            .await
+            .unwrap();
+            let esp = &opened.fs;
+            esp_write_file(esp, &["kernels"], "slot-a.wasm", wasm_a).await.unwrap();
+            esp_write_file(esp, &["kernels"], "slot-b.wasm", wasm_b).await.unwrap();
+            esp_write_file(esp, &["kernels"], "slot-b.js", glue_b).await.unwrap();
+            esp_write_file(esp, &[], "vmlinuz-slot-a", &raw_a).await.unwrap();
+            esp_write_file(esp, &[], "vmlinuz-slot-a.sig", &sig_a).await.unwrap();
+            esp_write_file(esp, &[], "vmlinuz-slot-b", &raw_b).await.unwrap();
+            esp_write_file(esp, &[], "vmlinuz-slot-b.sig", &sig_b).await.unwrap();
+
+            let entry_a = BlsEntry {
+                id: "os-slot-a.conf".into(),
+                source: abi::boot::BlsEntrySource::Local,
+                qualified_id: "local:os-slot-a.conf".into(),
+                title: "OS Slot A".into(),
+                version: Some("5.0.0".into()),
+                machine_id: None,
+                sort_key: Some("os".into()),
+                linux: "/vmlinuz-slot-a".into(),
+                initrd: vec!["/initramfs-os.img".into()],
+                options: vec!["root=cowfs:UUID=auto ro os.release_seq=5 init=/usr/bin/init".into()],
+                architecture: Some("wasm32".into()),
+            };
+            let entry_b = BlsEntry {
+                id: "os-slot-b.conf".into(),
+                source: abi::boot::BlsEntrySource::Local,
+                qualified_id: "local:os-slot-b.conf".into(),
+                title: "OS Slot B".into(),
+                version: Some("5.1.0".into()),
+                machine_id: None,
+                sort_key: Some("os".into()),
+                linux: "/vmlinuz-slot-b".into(),
+                initrd: vec!["/initramfs-os.img".into()],
+                options: vec!["root=cowfs:UUID=auto ro os.release_seq=6 init=/usr/bin/init".into()],
+                architecture: Some("wasm32".into()),
+            };
+
+            // 1. Read ESP kernel bundle and Stage 0 metadata for Slot B.
+            let esp_fs = esp.as_ref();
+            let bundle_b = read_esp_kernel_bundle_fs(esp_fs, "/vmlinuz-slot-b").await.unwrap();
+            assert_eq!(bundle_b.descriptor_bytes, raw_b);
+            assert_eq!(bundle_b.sig_bytes.as_deref(), Some(sig_b.as_slice()));
+            assert_eq!(bundle_b.wasm_bytes.as_deref(), Some(wasm_b.as_slice()));
+            assert_eq!(bundle_b.js_glue_bytes.as_deref(), Some(glue_b.as_slice()));
+            let meta_b = inspect_esp_entry_kernel_meta_fs(esp_fs, &entry_b).await;
+            assert!(meta_b.valid);
+            assert!(meta_b.is_uki);
+            assert_eq!(meta_b.wasm_path.as_deref(), Some("/boot/kernels/slot-b.wasm"));
+            assert_eq!(meta_b.sha384.as_deref(), Some(sha_b.as_str()));
+            assert_eq!(meta_b.release_seq, Some(6));
+            assert!(meta_b.has_sig);
+
+            // 2. Verify Slot B with a bundled-release binding pointing at Slot A (multi-kernel ESP
+            //    payload verification succeeds because Slot B is dual-signed & self-contained on ESP).
+            let binding = ReleaseKernelBinding {
+                release_seq: Some(5),
+                kernel_descriptor_sha384: image::digest(&raw_a),
+                initramfs_descriptor_sha384: init_desc_sha,
+                initramfs_sha384: init_sha.clone(),
+                client_kernel_sha384: sha_a.clone(),
+                root_template_sha384: None,
+            };
+            let verified_b = verify_esp_boot_kernel_fs_with_primary(
+                esp_fs,
+                &entry_b,
+                &KernelVerificationPolicy {
+                    trust: Some(&trust),
+                    binding: Some(&binding),
+                    allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: Some(&sha_b),
+                },
+                true,
+            )
+            .await
+            .expect("valid dual-signed ESP Slot B with matching wasm_path + js_glue_path must verify");
+            assert_eq!(verified_b, desc_b);
+
+            // 3. Stage 1 TOCTOU protection: dispatched_kernel_sha384 != verified Slot B -> EXDEV,
+            //    and boot_state MUST remain unchanged!
+            let mut ctl = crate::boot_ctl::BootCtlState::default();
+            ctl.security_state.min_release_seq = 5;
+            let cand_a = abi::boot_ctl::BootCandidate {
+                qualified_id: "local:os-slot-a.conf".into(),
+                source: abi::boot::BlsEntrySource::Local,
+                release_seq: Some(5),
+                uki_sha384: sha_a.clone(),
+                initrd_sha384: Some(init_sha.clone()),
+                signature_valid: true,
+            };
+            let a_sel = ctl
+                .boot_state
+                .begin_attempt_or_fallback(
+                    "local:os-slot-a.conf",
+                    &[cand_a],
+                    ctl.security_state.min_release_seq,
+                    1_735_100_000,
+                )
+                .unwrap();
+            ctl.boot_state
+                .bless_attempt(
+                    abi::boot_ctl::BootBlessAction::Good,
+                    a_sel.attempt.attempt_id,
+                    1_735_100_001,
+                )
+                .unwrap();
+            ctl.boot_state
+                .register_tries("local:os-slot-b.conf", 2, Some(6), 1_735_100_002)
+                .unwrap();
+            let before_state = ctl.boot_state.clone();
+            let all = vec![entry_b.clone(), entry_a.clone()];
+            let toctou_err = crate::boot_ctl::select_boot_attempt_with_fallback(
+                esp_fs,
+                &mut ctl,
+                &entry_b,
+                &all,
+                &KernelVerificationPolicy {
+                    trust: Some(&trust),
+                    binding: Some(&binding),
+                    allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: Some(&sha_a),
+                },
+                false,
+                1_735_100_010,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(toctou_err.errno, Errno::EXDEV);
+            assert_eq!(ctl.boot_state, before_state);
+
+            // 4. Tamper Slot B's JS glue on ESP -> EACCES.
+            esp_write_file(esp, &["kernels"], "slot-b.js", b"export default function evil() {}")
+                .await
+                .unwrap();
+            let glue_err = verify_esp_boot_kernel_fs_with_primary(
+                esp_fs,
+                &entry_b,
+                &KernelVerificationPolicy {
+                    trust: Some(&trust),
+                    binding: Some(&binding),
+                    allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: None,
+                },
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(glue_err, Errno::EACCES);
+            esp_write_file(esp, &["kernels"], "slot-b.js", glue_b).await.unwrap();
+
+            // 5. Tamper Slot B's wasm_path binary on ESP -> direct verify fails EACCES, AND
+            //    `select_boot_attempt_with_fallback` decrements Slot B tries (2 -> 1) and falls back
+            //    to blessed Slot A!
+            esp_write_file(
+                esp,
+                &["kernels"],
+                "slot-b.wasm",
+                b"\0asm\x01\x00\x00\x00\x00\x08\x06slot-b\xff",
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                verify_esp_boot_kernel_fs_with_primary(
+                    esp_fs,
+                    &entry_b,
+                    &KernelVerificationPolicy {
+                        trust: Some(&trust),
+                        binding: Some(&binding),
+                        allow_unsigned_kernel: false,
+                        dispatched_kernel_sha384: None,
+                    },
+                    true,
+                )
+                .await
+                .unwrap_err(),
+                Errno::EACCES
+            );
+            let (fb_entry, fb_kdesc, fb_sel) = crate::boot_ctl::select_boot_attempt_with_fallback(
+                esp_fs,
+                &mut ctl,
+                &entry_b,
+                &all,
+                &KernelVerificationPolicy {
+                    trust: Some(&trust),
+                    binding: Some(&binding),
+                    allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: Some(&sha_a),
+                },
+                false,
+                1_735_100_020,
+            )
+            .await
+            .expect("tampered unblessed Slot B must decrement tries and fall back to blessed Slot A");
+            assert_eq!(fb_entry.qualified_id, "local:os-slot-a.conf");
+            assert_eq!(fb_kdesc.sha384, sha_a);
+            assert!(fb_sel.fallback_used);
+            assert_eq!(
+                ctl.boot_state.entries["local:os-slot-b.conf"].tries_left,
+                1
+            );
+
+            // 6. Symlink `wasm_path` on ESP MUST fail closed with ELOOP.
+            let root_cred = Cred::root();
+            let kdir = esp.lookup(&root_cred, &esp.root(), "kernels").await.unwrap();
+            esp.unlink(&root_cred, &kdir.handle, "slot-b.wasm").await.unwrap();
+            esp.symlink(&root_cred, &kdir.handle, "slot-b.wasm", "/kernels/slot-a.wasm")
+                .await
+                .unwrap();
+            assert_eq!(
+                verify_esp_boot_kernel_fs_with_primary(
+                    esp_fs,
+                    &entry_b,
+                    &KernelVerificationPolicy {
+                        trust: Some(&trust),
+                        binding: Some(&binding),
+                        allow_unsigned_kernel: false,
+                        dispatched_kernel_sha384: None,
+                    },
+                    true,
+                )
+                .await
+                .unwrap_err(),
+                Errno::ELOOP
+            );
+
+            // 7. Unsigned raw `\0asm` placed directly as `linux` entry MUST fail closed.
+            esp_write_file(esp, &[], "vmlinuz-raw-asm", wasm_b).await.unwrap();
+            let mut raw_entry = entry_b.clone();
+            raw_entry.id = "os-raw.conf".into();
+            raw_entry.qualified_id = "local:os-raw.conf".into();
+            raw_entry.linux = "/vmlinuz-raw-asm".into();
+            let raw_err = verify_esp_boot_kernel_fs_with_primary(
+                esp_fs,
+                &raw_entry,
+                &KernelVerificationPolicy {
+                    trust: Some(&trust),
+                    binding: Some(&binding),
+                    allow_unsigned_kernel: false,
+                    dispatched_kernel_sha384: None,
+                },
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(raw_err, Errno::EACCES | Errno::ENOEXEC),
+                "raw unsigned wasm must be rejected, got {raw_err:?}"
+            );
+        });
     }
 }

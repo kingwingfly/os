@@ -73,6 +73,12 @@ struct KernelBootSecurityOpts {
     release_sig: Option<String>,
     #[serde(default, alias = "allow_unsigned_kernel")]
     allow_unsigned_kernel: bool,
+    #[serde(default, alias = "dispatched_kernel_sha384")]
+    dispatched_kernel_sha384: Option<String>,
+    #[serde(default, alias = "stage0_fallback_from")]
+    stage0_fallback_from: Option<String>,
+    #[serde(default, alias = "stage0_fallback_reason")]
+    stage0_fallback_reason: Option<String>,
 }
 
 struct ParsedKernelBootSecurity {
@@ -84,6 +90,9 @@ struct ParsedKernelBootSecurity {
     initramfs_sig: Option<Vec<u8>>,
     binding: Option<crate::linux_boot::ReleaseKernelBinding>,
     allow_unsigned_kernel: bool,
+    dispatched_kernel_sha384: Option<String>,
+    stage0_fallback_from: Option<String>,
+    stage0_fallback_reason: Option<String>,
 }
 
 impl ParsedKernelBootSecurity {
@@ -166,6 +175,35 @@ impl ParsedKernelBootSecurity {
             .initramfs_sig
             .filter(|s| !s.trim().is_empty())
             .map(String::into_bytes);
+        let dispatched_kernel_sha384 = match raw_opts
+            .dispatched_kernel_sha384
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(sha) => {
+                if !abi::boot::is_lower_hex_sha384(sha) {
+                    return Err(Error::because(
+                        Errno::EINVAL,
+                        "dispatchedKernelSha384 must be a 96-character lowercase hex SHA-384 digest",
+                    ));
+                }
+                Some(sha.to_string())
+            }
+            None => None,
+        };
+        let stage0_fallback_from = raw_opts
+            .stage0_fallback_from
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let stage0_fallback_reason = raw_opts
+            .stage0_fallback_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         Ok(Self {
             trust,
             trust_raw,
@@ -175,6 +213,9 @@ impl ParsedKernelBootSecurity {
             initramfs_sig,
             binding,
             allow_unsigned_kernel: raw_opts.allow_unsigned_kernel,
+            dispatched_kernel_sha384,
+            stage0_fallback_from,
+            stage0_fallback_reason,
         })
     }
 
@@ -245,6 +286,7 @@ impl ParsedKernelBootSecurity {
             trust: self.trust.as_ref(),
             binding: self.binding.as_ref(),
             allow_unsigned_kernel: self.allow_unsigned_kernel,
+            dispatched_kernel_sha384: self.dispatched_kernel_sha384.as_deref(),
         }
     }
 }

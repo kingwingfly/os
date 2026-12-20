@@ -35,14 +35,37 @@ pub(super) async fn native_cowfs_ensure_dir(
     Ok(dir)
 }
 
-pub(super) async fn native_fs_read_file(
+pub(super) async fn native_fs_read_file_bounded(
     fs: &dyn Filesystem,
     rel_parts: &[&str],
+    max_bytes: usize,
 ) -> vfs::Result<Vec<u8>> {
+    if rel_parts.is_empty()
+        || rel_parts
+            .iter()
+            .any(|s| s.is_empty() || *s == "." || *s == ".." || s.contains(['/', '\\', '\0']))
+    {
+        return Err(Errno::EINVAL);
+    }
     let cred = Cred::root();
     let mut cur = fs.root();
-    for seg in rel_parts {
+    for (idx, seg) in rel_parts.iter().enumerate() {
         let e = fs.lookup(&cred, &cur, seg).await?;
+        let is_last = idx + 1 == rel_parts.len();
+        let kind = e.metadata.file_type;
+        if kind == abi::fs::FileType::Symlink {
+            return Err(Errno::ELOOP);
+        }
+        if is_last {
+            if kind != abi::fs::FileType::File {
+                return Err(Errno::EINVAL);
+            }
+            if e.metadata.size > max_bytes as u64 {
+                return Err(Errno::EFBIG);
+            }
+        } else if kind != abi::fs::FileType::Dir {
+            return Err(Errno::ENOTDIR);
+        }
         cur = e.handle;
     }
     let mut ro = OpenOptions::new();
@@ -62,8 +85,7 @@ pub(super) async fn native_fs_read_file(
         if n == 0 {
             break;
         }
-        const NATIVE_MAX_BOOT_FILE_BYTES: usize = 4 * 1024 * 1024;
-        if out.len().saturating_add(n) > NATIVE_MAX_BOOT_FILE_BYTES {
+        if out.len().saturating_add(n) > max_bytes {
             let _ = fs.release(&open).await;
             return Err(Errno::EFBIG);
         }
@@ -72,6 +94,22 @@ pub(super) async fn native_fs_read_file(
     }
     let _ = fs.release(&open).await;
     Ok(out)
+}
+
+pub(super) async fn native_fs_read_file(
+    fs: &dyn Filesystem,
+    rel_parts: &[&str],
+) -> vfs::Result<Vec<u8>> {
+    const NATIVE_MAX_BOOT_FILE_BYTES: usize = 4 * 1024 * 1024;
+    native_fs_read_file_bounded(fs, rel_parts, NATIVE_MAX_BOOT_FILE_BYTES).await
+}
+
+fn validate_native_wasm_binary(bytes: &[u8]) -> Result<(), String> {
+    abi::boot::validate_wasm_binary_header(bytes)?;
+    static VALIDATOR_ENGINE: std::sync::OnceLock<wasmtime::Engine> = std::sync::OnceLock::new();
+    let engine = VALIDATOR_ENGINE.get_or_init(wasmtime::Engine::default);
+    wasmtime::Module::validate(engine, bytes)
+        .map_err(|e| format!("WebAssembly binary validation failed: {e}"))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -908,33 +946,107 @@ pub(super) async fn verify_native_esp_entry_kernel_and_initrds(
         validate_native_esp_kernel(&kernel_raw)
             .map_err(|e| format!("invalid kernel {kpath}: {e:?}"))?
     };
-    if let Some(binding) = release_binding {
-        if is_primary
-            && trust.is_some()
-            && os_image::digest(&kernel_raw) != binding.kernel_descriptor_sha384
-        {
-            return Err(format!(
-                "ESP kernel descriptor {kpath} digest does not match selected release"
-            ));
+    let wasm_loc = abi::boot::resolve_kernel_wasm_location(&kernel.wasm_path)
+        .map_err(|e| format!("ESP kernel descriptor {kpath} invalid wasm_path: {e}"))?;
+    match &wasm_loc {
+        abi::boot::KernelWasmLocation::BundledRelease => {
+            if let Some(binding) = release_binding {
+                if is_primary
+                    && trust.is_some()
+                    && abi::boot::resolve_boot_artifact_path(&kpath)
+                        == abi::boot::BOOT_DEFAULT_KERNEL_PATH
+                    && os_image::digest(&kernel_raw) != binding.kernel_descriptor_sha384
+                {
+                    return Err(format!(
+                        "ESP kernel descriptor {kpath} digest does not match selected release"
+                    ));
+                }
+                if kernel.sha384 != binding.client_kernel_sha384 {
+                    return Err(format!(
+                        "ESP kernel descriptor {kpath} sha384 does not match selected release"
+                    ));
+                }
+                if kernel.initramfs_sha384.as_deref() != Some(binding.initramfs_sha384) {
+                    return Err(format!(
+                        "ESP kernel descriptor {kpath} initramfs_sha384 does not match selected release initramfs"
+                    ));
+                }
+                if let Some(exp_root) = binding.root_template_sha384 {
+                    kernel
+                        .validate_uki_binding(
+                            binding.client_kernel_sha384,
+                            binding.initramfs_sha384,
+                            Some(exp_root),
+                        )
+                        .map_err(|e| format!("ESP kernel descriptor {kpath} UKI binding: {e}"))?;
+                }
+            }
         }
-        if kernel.sha384 != binding.client_kernel_sha384 {
-            return Err(format!(
-                "ESP kernel descriptor {kpath} sha384 does not match selected release"
-            ));
-        }
-        if kernel.initramfs_sha384.as_deref() != Some(binding.initramfs_sha384) {
-            return Err(format!(
-                "ESP kernel descriptor {kpath} initramfs_sha384 does not match selected release initramfs"
-            ));
-        }
-        if let Some(exp_root) = binding.root_template_sha384 {
-            kernel
-                .validate_uki_binding(
-                    binding.client_kernel_sha384,
-                    binding.initramfs_sha384,
-                    Some(exp_root),
+        abi::boot::KernelWasmLocation::EspPath { rel_parts, .. } => {
+            let part_refs: Vec<&str> = rel_parts.iter().map(String::as_str).collect();
+            let wasm_bytes =
+                native_fs_read_file_bounded(esp, &part_refs, abi::boot::MAX_KERNEL_WASM_BYTES)
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "read ESP kernel payload {} for {kpath}: {e:?}",
+                            kernel.wasm_path
+                        )
+                    })?;
+            validate_native_wasm_binary(&wasm_bytes).map_err(|e| {
+                format!(
+                    "ESP kernel payload {} for {kpath} invalid WASM binary: {e}",
+                    kernel.wasm_path
                 )
-                .map_err(|e| format!("ESP kernel descriptor {kpath} UKI binding: {e}"))?;
+            })?;
+            let actual_wasm_sha = os_image::digest(&wasm_bytes);
+            if let (Some(glue_path), Some(expected_glue_sha)) = (
+                kernel.js_glue_path.as_deref(),
+                kernel.js_glue_sha384.as_deref(),
+            ) {
+                let glue_loc = abi::boot::resolve_kernel_wasm_location(glue_path)
+                    .map_err(|e| format!("ESP kernel {kpath} invalid js_glue_path: {e}"))?;
+                if let abi::boot::KernelWasmLocation::EspPath {
+                    rel_parts: gparts, ..
+                } = glue_loc
+                {
+                    let grefs: Vec<&str> = gparts.iter().map(String::as_str).collect();
+                    let glue_bytes = native_fs_read_file_bounded(
+                        esp,
+                        &grefs,
+                        abi::boot::MAX_KERNEL_JS_GLUE_BYTES,
+                    )
+                    .await
+                    .map_err(|e| {
+                        format!("read ESP kernel js_glue {glue_path} for {kpath}: {e:?}")
+                    })?;
+                    if os_image::digest(&glue_bytes) != expected_glue_sha {
+                        return Err(format!(
+                            "ESP kernel js_glue {glue_path} SHA-384 mismatch for {kpath}"
+                        ));
+                    }
+                }
+            }
+            kernel
+                .validate_multi_kernel_payload(
+                    &actual_wasm_sha,
+                    release_binding.map(|b| b.initramfs_sha384),
+                    release_binding.and_then(|b| b.root_template_sha384),
+                )
+                .map_err(|e| format!("ESP multi-kernel payload {kpath} failed verification: {e}"))?;
+        }
+        abi::boot::KernelWasmLocation::StagedRelease { .. } => {
+            if let Some(binding) = release_binding {
+                kernel
+                    .validate_multi_kernel_payload(
+                        binding.client_kernel_sha384,
+                        Some(binding.initramfs_sha384),
+                        binding.root_template_sha384,
+                    )
+                    .map_err(|e| {
+                        format!("ESP staged kernel {kpath} failed release binding: {e}")
+                    })?;
+            }
         }
     }
     let mut initrd_paths: Vec<String> = entry
@@ -992,7 +1104,12 @@ pub(super) async fn verify_native_esp_entry_kernel_and_initrds(
                 })?;
         }
         if let Some(binding) = release_binding {
-            if is_primary && trust.is_some() {
+            if is_primary
+                && trust.is_some()
+                && matches!(wasm_loc, abi::boot::KernelWasmLocation::BundledRelease)
+                && abi::boot::resolve_boot_artifact_path(ipath)
+                    == abi::boot::BOOT_DEFAULT_INITRD_PATH
+            {
                 let expected_desc_sha = binding.initramfs_descriptor_sha384.ok_or_else(|| {
                     "missing release initramfs_descriptor_sha384 binding".to_string()
                 })?;
@@ -1081,7 +1198,7 @@ pub(super) async fn resolve_native_stage1_esp_with_policy(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(super) async fn resolve_native_stage1_esp_with_boot_state(
     head_store: Rc<NativeSqliteHeadStore>,
     pack_store: Rc<NativePackStore>,
@@ -1093,6 +1210,36 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
     signed_initramfs: Option<(&[u8], &[u8])>,
     release_binding: Option<NativeEspReleaseBinding<'_>>,
     state_dir: Option<&Path>,
+) -> Result<NativeResolvedStage1Esp, String> {
+    resolve_native_stage1_esp_with_boot_state_entry(
+        head_store,
+        pack_store,
+        boot_profile,
+        clock,
+        trust,
+        trust_raw,
+        signed_kernel,
+        signed_initramfs,
+        release_binding,
+        state_dir,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn resolve_native_stage1_esp_with_boot_state_entry(
+    head_store: Rc<NativeSqliteHeadStore>,
+    pack_store: Rc<NativePackStore>,
+    boot_profile: &NativeBootProfile,
+    clock: Rc<dyn Fn() -> Timespec>,
+    trust: Option<&os_image::Trust>,
+    trust_raw: Option<&[u8]>,
+    signed_kernel: Option<(&[u8], &[u8])>,
+    signed_initramfs: Option<(&[u8], &[u8])>,
+    release_binding: Option<NativeEspReleaseBinding<'_>>,
+    state_dir: Option<&Path>,
+    explicit_boot_entry: Option<&str>,
 ) -> Result<NativeResolvedStage1Esp, String> {
     let now_sec = (clock)().sec;
     let mut effective_security = match state_dir {
@@ -1187,7 +1334,7 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
     .map_err(|e| format!("open independent ESP {}: {e:?}", abi::boot::ESP_VOLUME_ID))?;
 
     let esp_source = format!("cowfs:{}", abi::boot::ESP_VOLUME_ID);
-    let mut resolved = resolve_native_stage1_esp_on_volume(
+    let mut resolved = resolve_native_stage1_esp_on_volume_with_entry(
         NativeEspVolume::SqliteCowfs(esp),
         esp_ro,
         esp_source,
@@ -1198,6 +1345,7 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
         effective_security,
         release_binding,
         state_dir,
+        explicit_boot_entry,
     )
     .await?;
 
@@ -1227,8 +1375,37 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
 /// homed signer keys, publisher pins, try-counting, and `LockedBootPolicy` directly from any
 /// opened [`NativeEspVolume`] (SQLite `os-cowfs` ESP, raw GPT `os-cowfs` ESP, or pure-Rust FAT32
 /// `vfat` ESP created by `mkfs.fat`).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(super) async fn resolve_native_stage1_esp_on_volume(
+    esp_vol: NativeEspVolume,
+    esp_ro: bool,
+    esp_source: String,
+    version: &str,
+    boot_profile: &NativeBootProfile,
+    clock: Rc<dyn Fn() -> Timespec>,
+    trust: Option<&os_image::Trust>,
+    effective_security: abi::boot_ctl::SecurityStateRecord,
+    release_binding: Option<NativeEspReleaseBinding<'_>>,
+    state_dir: Option<&Path>,
+) -> Result<NativeResolvedStage1Esp, String> {
+    resolve_native_stage1_esp_on_volume_with_entry(
+        esp_vol,
+        esp_ro,
+        esp_source,
+        version,
+        boot_profile,
+        clock,
+        trust,
+        effective_security,
+        release_binding,
+        state_dir,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn resolve_native_stage1_esp_on_volume_with_entry(
     esp_vol: NativeEspVolume,
     esp_ro: bool,
     esp_source: String,
@@ -1239,6 +1416,7 @@ pub(super) async fn resolve_native_stage1_esp_on_volume(
     mut effective_security: abi::boot_ctl::SecurityStateRecord,
     release_binding: Option<NativeEspReleaseBinding<'_>>,
     state_dir: Option<&Path>,
+    explicit_boot_entry: Option<&str>,
 ) -> Result<NativeResolvedStage1Esp, String> {
     let now_sec = (clock)().sec;
     let esp_fs = esp_vol.as_fs();
@@ -1325,22 +1503,59 @@ pub(super) async fn resolve_native_stage1_esp_on_volume(
             );
         }
         abi::boot::sort_bls_entries(&mut entries);
-        let primary_entry = abi::boot::resolve_boot_entry(&entries, &loader, oneshot.as_deref())
-            .ok_or_else(|| {
-                format!(
-                    "no selectable BLS entry under {}",
-                    abi::boot::BOOT_ENTRIES_DIR
-                )
-            })?
-            .clone();
+        let explicit_trimmed = explicit_boot_entry
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let primary_entry = if let Some(raw_id) = explicit_trimmed {
+            let (src, bare_id) = abi::boot::parse_local_or_qualified_bls_id(raw_id)
+                .map_err(|e| format!("invalid --boot-entry '{raw_id}': {e}"))?;
+            if !src.is_local() {
+                return Err(format!(
+                    "explicit --boot-entry '{raw_id}' must reference a local ESP entry"
+                ));
+            }
+            entries
+                .iter()
+                .find(|e| e.source.is_local() && e.id == bare_id)
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "explicit --boot-entry '{raw_id}' not found under {}",
+                        abi::boot::BOOT_ENTRIES_DIR
+                    )
+                })?
+        } else {
+            abi::boot::resolve_boot_entry(&entries, &loader, oneshot.as_deref())
+                .ok_or_else(|| {
+                    format!(
+                        "no selectable BLS entry under {}",
+                        abi::boot::BOOT_ENTRIES_DIR
+                    )
+                })?
+                .clone()
+        };
         let primary_qid = primary_entry.effective_qualified_id()?;
+        let primary_exhausted_or_bad = boot_state.entries.get(&primary_qid).is_some_and(|r| {
+            r.status == abi::boot_ctl::BootAttemptStatus::Bad
+                || (!r.status.is_good() && r.tries_left == 0)
+        });
 
         let mut verified_kernels: HashMap<String, abi::boot::WasmKernelDescriptor> = HashMap::new();
         let mut entries_by_qid: HashMap<String, abi::boot::BlsEntry> = HashMap::new();
         let mut candidates: Vec<abi::boot_ctl::BootCandidate> = Vec::with_capacity(entries.len());
         let mut primary_verify_err: Option<String> = None;
 
+        // Place `primary_entry` strictly first, followed by all other same-source entries in
+        // sorted BLS priority order so fallback picks the highest-priority blessed entry.
+        let mut ordered_entries: Vec<&abi::boot::BlsEntry> = Vec::with_capacity(entries.len());
+        ordered_entries.push(&primary_entry);
         for entry in &entries {
+            if entry.effective_qualified_id().ok().as_deref() != Some(primary_qid.as_str()) {
+                ordered_entries.push(entry);
+            }
+        }
+
+        for entry in ordered_entries {
             let qid = entry.effective_qualified_id()?;
             let is_primary = qid == primary_qid;
             entries_by_qid.insert(qid.clone(), entry.clone());
@@ -1354,11 +1569,11 @@ pub(super) async fn resolve_native_stage1_esp_on_volume(
             .await
             {
                 Ok(kdesc) => {
-                    let release_seq = crate::boot_ctl::resolve_candidate_release_seq(
+                    let release_seq = crate::boot_ctl::resolve_candidate_release_seq_for_descriptor(
                         &boot_state,
                         &qid,
                         &entry.cmdline(),
-                        kdesc.default_cmdline.as_deref(),
+                        Some(&kdesc),
                         if is_primary {
                             release_binding.and_then(|b| b.release_seq)
                         } else {
@@ -1379,7 +1594,7 @@ pub(super) async fn resolve_native_stage1_esp_on_volume(
                     if is_primary {
                         primary_verify_err = Some(err);
                     }
-                    let release_seq = crate::boot_ctl::resolve_candidate_release_seq(
+                    let release_seq = crate::boot_ctl::resolve_candidate_release_seq_for_descriptor(
                         &boot_state,
                         &qid,
                         &entry.cmdline(),
@@ -1395,6 +1610,22 @@ pub(super) async fn resolve_native_stage1_esp_on_volume(
                         signature_valid: false,
                     });
                 }
+            }
+        }
+
+        if explicit_trimmed.is_some() && !primary_exhausted_or_bad {
+            if let Some(orig) = primary_verify_err {
+                return Err(format!(
+                    "explicit --boot-entry '{primary_qid}' failed verification: {orig}"
+                ));
+            }
+            if let Some(primary_cand) = candidates.first()
+                && !primary_cand.meets_release_floor(effective_security.min_release_seq)
+            {
+                return Err(format!(
+                    "explicit --boot-entry '{primary_qid}' release_seq {:?} is below min_release_seq {}",
+                    primary_cand.release_seq, effective_security.min_release_seq
+                ));
             }
         }
 
@@ -1432,7 +1663,8 @@ pub(super) async fn resolve_native_stage1_esp_on_volume(
                     selection.attempt.qualified_id
                 )
             })?;
-        let oneshot_used = !selection.fallback_used
+        let oneshot_used = explicit_trimmed.is_none()
+            && !selection.fallback_used
             && (oneshot.as_deref() == Some(selected.id.as_str())
                 || oneshot.as_deref() == Some(selected.qualified_id.as_str()));
 
@@ -1594,6 +1826,10 @@ pub(super) async fn resolve_native_stage1_esp_on_volume(
             cmdline: cmdline.clone(),
             oneshot_used,
             fallback_used: selection.fallback_used,
+            release_seq: selection
+                .attempt
+                .release_seq
+                .or_else(|| kernel.effective_release_seq()),
             kernel: Some(kernel),
         };
         Ok(ResolvedEspPayload {

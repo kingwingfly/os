@@ -13559,3 +13559,774 @@ pub(crate) async fn build_test_actor_for_p2(
 ) {
     phase5_native_tests::build_p2_actor(dir, instance_id).await
 }
+
+async fn write_file_on_any_fs(
+    fs: &dyn Filesystem,
+    parent_parts: &[&str],
+    name: &str,
+    bytes: &[u8],
+) -> vfs::Result<()> {
+    let mut cred = Cred::root();
+    cred.umask = 0;
+    let mut dir = fs.root();
+    for part in parent_parts {
+        dir = match fs.lookup(&cred, &dir, part).await {
+            Ok(ent) => ent.handle,
+            Err(Errno::ENOENT) => fs.mkdir(&cred, &dir, part, 0o755).await?.handle,
+            Err(e) => return Err(e),
+        };
+    }
+    let _ = fs.unlink(&cred, &dir, name).await;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    let (_, open) = fs.create(&cred, &dir, name, 0o644, &opts).await?;
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let w = fs
+            .write_at(&open, &bytes[off..], WriteAt::Offset(off as u64))
+            .await?;
+        if w.len == 0 {
+            let _ = fs.release(&open).await;
+            return Err(Errno::EIO);
+        }
+        off += w.len;
+    }
+    fs.release(&open).await
+}
+
+#[tokio::test]
+async fn native_multikernel_cowfs_esp_selection_tamper_symlink_and_tries_fallback() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let dir = std::env::temp_dir().join(crate::dev_backend::new_uuid_v4());
+            fs::create_dir_all(&dir).unwrap();
+            let hs = Rc::new(NativeSqliteHeadStore::open(&dir).unwrap());
+            let ps = Rc::new(NativePackStore::open(&dir).unwrap());
+            let clk: Rc<dyn Fn() -> Timespec> = Rc::new(|| Timespec {
+                sec: 1_735_200_000,
+                nsec: 0,
+            });
+            let profile = NativeBootProfile::default();
+
+            let seed = [0x73u8; 32];
+            let slh_sk = crate::release::test_slh_secret_key(0x73);
+            let pk = os_image::mldsa87_public_key_from_seed(&seed);
+            let slh_pk = os_image::slh_dsa_public_key_from_secret(&slh_sk).unwrap();
+            let mut trust = os_image::Trust::default();
+            trust.add_release_key(&pk).unwrap();
+            trust.add_release_slh_key(&slh_pk).unwrap();
+            trust.min_release_seq = 10;
+
+            let init_sha = os_image::digest(b"native-mk-initramfs");
+            let i_raw = serde_json::to_vec(
+                &abi::boot::default_initramfs_descriptor_with_digest("6.0.0", &init_sha),
+            )
+            .unwrap();
+            let i_sig = serde_json::to_vec(
+                &os_image::sign_dual_v4(
+                    os_image::SIGNING_DOMAIN_KERNEL_V4,
+                    &i_raw,
+                    &seed,
+                    &slh_sk,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+            // Two distinct spec-valid WebAssembly v1 binaries (validated by wasmtime).
+            let wasm_a = b"\0asm\x01\x00\x00\x00\x00\x08\x06slot-a\x01";
+            let wasm_b = b"\0asm\x01\x00\x00\x00\x00\x08\x06slot-b\x02";
+            let sha_a = os_image::digest(wasm_a);
+            let sha_b = os_image::digest(wasm_b);
+
+            let mut desc_a =
+                abi::boot::default_kernel_descriptor_with_digests("6.0.0", &sha_a, &init_sha);
+            desc_a.wasm_path = "/boot/kernels/slot-a.wasm".into();
+            desc_a.release_seq = Some(10);
+            desc_a.default_cmdline =
+                Some("root=cowfs:UUID=auto ro os.release_seq=10 init=/usr/bin/init".into());
+            let raw_a = serde_json::to_vec(&desc_a).unwrap();
+            let sig_a = serde_json::to_vec(
+                &os_image::sign_dual_v4(
+                    os_image::SIGNING_DOMAIN_KERNEL_V4,
+                    &raw_a,
+                    &seed,
+                    &slh_sk,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+            let mut desc_b = abi::boot::default_uki_descriptor(
+                "6.1.0",
+                &sha_b,
+                &init_sha,
+                Some("root=cowfs:UUID=auto ro os.release_seq=11 init=/usr/bin/init"),
+                None,
+            );
+            desc_b.wasm_path = "/boot/kernels/slot-b.wasm".into();
+            desc_b.release_seq = Some(11);
+            let raw_b = serde_json::to_vec(&desc_b).unwrap();
+            let sig_b = serde_json::to_vec(
+                &os_image::sign_dual_v4(
+                    os_image::SIGNING_DOMAIN_KERNEL_V4,
+                    &raw_b,
+                    &seed,
+                    &slh_sk,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+            // Format and populate CowFS ESP with Slot A (blessed) + Slot B (default, 2 tries).
+            let esp_vid = VolumeId(abi::boot::ESP_VOLUME_ID.to_string());
+            CowFs::format_volume_with_role(
+                hs.as_ref(),
+                ps.as_ref(),
+                esp_vid.clone(),
+                0,
+                0,
+                0o755,
+                (clk)(),
+                Some("esp"),
+                Some("esp"),
+            )
+            .await
+            .unwrap();
+            let esp = Rc::new(
+                CowFs::open(
+                    Rc::clone(&hs),
+                    Rc::clone(&ps),
+                    esp_vid,
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_native(Rc::clone(&clk)),
+                )
+                .await
+                .unwrap(),
+            );
+            native_cowfs_write_file(&esp, &[], "initramfs-os.img", &i_raw, 0o644)
+                .await
+                .unwrap();
+            native_cowfs_write_file(&esp, &[], "initramfs-os.img.sig", &i_sig, 0o644)
+                .await
+                .unwrap();
+            native_cowfs_write_file(&esp, &["kernels"], "slot-a.wasm", wasm_a, 0o644)
+                .await
+                .unwrap();
+            native_cowfs_write_file(&esp, &["kernels"], "slot-b.wasm", wasm_b, 0o644)
+                .await
+                .unwrap();
+            native_cowfs_write_file(&esp, &[], "vmlinuz-slot-a", &raw_a, 0o644)
+                .await
+                .unwrap();
+            native_cowfs_write_file(&esp, &[], "vmlinuz-slot-a.sig", &sig_a, 0o644)
+                .await
+                .unwrap();
+            native_cowfs_write_file(&esp, &[], "vmlinuz-slot-b", &raw_b, 0o644)
+                .await
+                .unwrap();
+            native_cowfs_write_file(&esp, &[], "vmlinuz-slot-b.sig", &sig_b, 0o644)
+                .await
+                .unwrap();
+            native_cowfs_write_file(&esp, &[], "vmlinuz-raw", wasm_b, 0o644)
+                .await
+                .unwrap();
+
+            let bls_a = "title OS Slot A\nversion 6.0.0\nsort-key os\nlinux /vmlinuz-slot-a\ninitrd /initramfs-os.img\noptions root=cowfs:UUID=auto ro os.release_seq=10 init=/usr/bin/init\n";
+            let bls_b = "title OS Slot B\nversion 6.1.0\nsort-key os\nlinux /vmlinuz-slot-b\ninitrd /initramfs-os.img\noptions root=cowfs:UUID=auto ro os.release_seq=11 init=/usr/bin/init\n";
+            let bls_raw = "title Raw Unsigned WASM\nlinux /vmlinuz-raw\ninitrd /initramfs-os.img\noptions root=cowfs:UUID=auto ro os.release_seq=12 init=/usr/bin/init\n";
+            native_cowfs_write_file(
+                &esp,
+                &["loader", "entries"],
+                "os-slot-a.conf",
+                bls_a.as_bytes(),
+                0o644,
+            )
+            .await
+            .unwrap();
+            native_cowfs_write_file(
+                &esp,
+                &["loader", "entries"],
+                "os-slot-b.conf",
+                bls_b.as_bytes(),
+                0o644,
+            )
+            .await
+            .unwrap();
+            native_cowfs_write_file(
+                &esp,
+                &["loader", "entries"],
+                "os-raw.conf",
+                bls_raw.as_bytes(),
+                0o644,
+            )
+            .await
+            .unwrap();
+            native_cowfs_write_file(
+                &esp,
+                &["loader"],
+                "loader.conf",
+                b"default os-slot-b.conf\ntimeout 3\n",
+                0o644,
+            )
+            .await
+            .unwrap();
+
+            // Seed host boot-state: Slot A blessed Good (seq 10), Slot B unblessed (2 tries, seq 11).
+            let mut bstate = abi::boot_ctl::BootStateStore::new();
+            let mut sec = abi::boot_ctl::SecurityStateRecord::new();
+            sec.min_release_seq = 10;
+            let cand_a = abi::boot_ctl::BootCandidate {
+                qualified_id: "local:os-slot-a.conf".into(),
+                source: abi::boot::BlsEntrySource::Local,
+                release_seq: Some(10),
+                uki_sha384: sha_a.clone(),
+                initrd_sha384: Some(init_sha.clone()),
+                signature_valid: true,
+            };
+            let a_sel = bstate
+                .begin_attempt_or_fallback(
+                    "local:os-slot-a.conf",
+                    &[cand_a.clone()],
+                    sec.min_release_seq,
+                    1_735_200_000,
+                )
+                .unwrap();
+            bstate
+                .bless_attempt(
+                    abi::boot_ctl::BootBlessAction::Good,
+                    a_sel.attempt.attempt_id,
+                    1_735_200_001,
+                )
+                .unwrap();
+            bstate
+                .register_tries("local:os-slot-b.conf", 2, Some(11), 1_735_200_002)
+                .unwrap();
+            crate::boot_ctl::save_host_boot_state(&dir, &bstate).unwrap();
+            crate::boot_ctl::merge_and_save_host_security_state(&dir, &sec).unwrap();
+            esp.close_clean().await.unwrap();
+            drop(esp);
+
+            // 1. Default boot dispatches Slot B with exact metadata.
+            let res_b = resolve_native_stage1_esp_with_boot_state_entry(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                &profile,
+                Rc::clone(&clk),
+                Some(&trust),
+                None,
+                None,
+                None,
+                None,
+                Some(&dir),
+                None,
+            )
+            .await
+            .expect("default Slot B must verify and boot");
+            assert_eq!(res_b.active.entry_id, "os-slot-b.conf");
+            assert_eq!(res_b.active.release_seq, Some(11));
+            assert!(!res_b.active.fallback_used);
+            let kb = res_b.active.kernel.as_ref().expect("Slot B descriptor");
+            assert_eq!(kb.wasm_path, "/boot/kernels/slot-b.wasm");
+            assert_eq!(kb.sha384, sha_b);
+            res_b.esp.close_clean().await.unwrap();
+
+            // 2. Explicit `--boot-entry os-slot-a.conf` dispatches Slot A.
+            let res_a = resolve_native_stage1_esp_with_boot_state_entry(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                &profile,
+                Rc::clone(&clk),
+                Some(&trust),
+                None,
+                None,
+                None,
+                None,
+                Some(&dir),
+                Some("os-slot-a.conf"),
+            )
+            .await
+            .expect("explicit Slot A must verify and boot");
+            assert_eq!(res_a.active.entry_id, "os-slot-a.conf");
+            assert_eq!(res_a.active.release_seq, Some(10));
+            let ka = res_a.active.kernel.as_ref().expect("Slot A descriptor");
+            assert_eq!(ka.wasm_path, "/boot/kernels/slot-a.wasm");
+            assert_eq!(ka.sha384, sha_a);
+            res_a.esp.close_clean().await.unwrap();
+
+            // 3. Explicit raw unsigned `\0asm` entry MUST fail closed.
+            let raw_err = resolve_native_stage1_esp_with_boot_state_entry(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                &profile,
+                Rc::clone(&clk),
+                Some(&trust),
+                None,
+                None,
+                None,
+                None,
+                Some(&dir),
+                Some("os-raw.conf"),
+            )
+            .await
+            .err()
+            .expect("raw unsigned wasm entry must fail closed");
+            assert!(
+                raw_err.contains("verify") || raw_err.contains("signature") || raw_err.contains("raw WebAssembly"),
+                "unexpected raw wasm error: {raw_err}"
+            );
+
+            // 4. Tamper Slot B's `wasm_path` binary on ESP -> default boot fails Slot B verification,
+            //    decrements remaining tries (1 -> 0, Bad), and automatically falls back to blessed Slot A!
+            let esp_tamper = Rc::new(
+                CowFs::open(
+                    Rc::clone(&hs),
+                    Rc::clone(&ps),
+                    VolumeId(abi::boot::ESP_VOLUME_ID.to_string()),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_native(Rc::clone(&clk)),
+                )
+                .await
+                .unwrap(),
+            );
+            native_cowfs_write_file(
+                &esp_tamper,
+                &["kernels"],
+                "slot-b.wasm",
+                b"\0asm\x01\x00\x00\x00\x00\x08\x06slot-b\xff",
+                0o644,
+            )
+            .await
+            .unwrap();
+            esp_tamper.close_clean().await.unwrap();
+            drop(esp_tamper);
+
+            let res_fb = resolve_native_stage1_esp_with_boot_state_entry(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                &profile,
+                Rc::clone(&clk),
+                Some(&trust),
+                None,
+                None,
+                None,
+                None,
+                Some(&dir),
+                None,
+            )
+            .await
+            .expect("tampered unblessed Slot B must automatically fall back to blessed Slot A");
+            assert_eq!(res_fb.active.entry_id, "os-slot-a.conf");
+            assert!(res_fb.active.fallback_used);
+            assert_eq!(res_fb.active.kernel.as_ref().unwrap().sha384, sha_a);
+            res_fb.esp.close_clean().await.unwrap();
+
+            let post_state = crate::boot_ctl::load_host_boot_state(&dir).unwrap();
+            assert_eq!(post_state.entries["local:os-slot-b.conf"].tries_left, 0);
+            assert_eq!(
+                post_state.entries["local:os-slot-b.conf"].status,
+                abi::boot_ctl::BootAttemptStatus::Bad
+            );
+
+            // 5. Symlink at `kernels/slot-b.wasm` fails closed when Slot B is re-registered and selected.
+            let esp_sym = Rc::new(
+                CowFs::open(
+                    Rc::clone(&hs),
+                    Rc::clone(&ps),
+                    VolumeId(abi::boot::ESP_VOLUME_ID.to_string()),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_native(Rc::clone(&clk)),
+                )
+                .await
+                .unwrap(),
+            );
+            let root_cred = Cred::root();
+            let kdir = esp_sym.lookup(&root_cred, &esp_sym.root(), "kernels").await.unwrap();
+            esp_sym.unlink(&root_cred, &kdir.handle, "slot-b.wasm").await.unwrap();
+            esp_sym
+                .symlink(&root_cred, &kdir.handle, "slot-b.wasm", "/kernels/slot-a.wasm")
+                .await
+                .unwrap();
+            esp_sym.close_clean().await.unwrap();
+            drop(esp_sym);
+
+            let mut fresh_state = abi::boot_ctl::BootStateStore::new();
+            fresh_state
+                .register_tries("local:os-slot-b.conf", 2, Some(11), 1_735_200_100)
+                .unwrap();
+            crate::boot_ctl::save_host_boot_state(&dir, &fresh_state).unwrap();
+
+            let sym_err = resolve_native_stage1_esp_with_boot_state_entry(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                &profile,
+                Rc::clone(&clk),
+                Some(&trust),
+                None,
+                None,
+                None,
+                None,
+                Some(&dir),
+                Some("os-slot-b.conf"),
+            )
+            .await
+            .err()
+            .expect("symlink wasm_path with no blessed fallback must fail closed");
+            assert!(
+                sym_err.contains("ELOOP") || sym_err.contains("symlink"),
+                "expected symlink rejection, got: {sym_err}"
+            );
+
+            // 6. Stage 1 failure fallback helper selects blessed Slot A without wiping user data.
+            let mut s1_state = abi::boot_ctl::BootStateStore::new();
+            let s1_a = s1_state
+                .begin_attempt_or_fallback(
+                    "local:os-slot-a.conf",
+                    &[cand_a.clone()],
+                    sec.min_release_seq,
+                    1_735_200_200,
+                )
+                .unwrap();
+            s1_state
+                .bless_attempt(
+                    abi::boot_ctl::BootBlessAction::Good,
+                    s1_a.attempt.attempt_id,
+                    1_735_200_201,
+                )
+                .unwrap();
+            s1_state
+                .register_tries("local:os-slot-b.conf", 1, Some(11), 1_735_200_202)
+                .unwrap();
+            let cand_b = abi::boot_ctl::BootCandidate {
+                qualified_id: "local:os-slot-b.conf".into(),
+                source: abi::boot::BlsEntrySource::Local,
+                release_seq: Some(11),
+                uki_sha384: sha_b.clone(),
+                initrd_sha384: Some(init_sha.clone()),
+                signature_valid: true,
+            };
+            s1_state
+                .begin_attempt_or_fallback(
+                    "local:os-slot-b.conf",
+                    &[cand_b, cand_a],
+                    sec.min_release_seq,
+                    1_735_200_203,
+                )
+                .unwrap();
+            crate::boot_ctl::save_host_boot_state(&dir, &s1_state).unwrap();
+            let fb_id = crate::boot_ctl::select_blessed_fallback_after_stage1_failure(&dir)
+                .unwrap();
+            assert_eq!(fb_id.as_deref(), Some("local:os-slot-a.conf"));
+            let after_s1 = crate::boot_ctl::load_host_boot_state(&dir).unwrap();
+            assert_eq!(
+                after_s1.entries["local:os-slot-b.conf"].status,
+                abi::boot_ctl::BootAttemptStatus::Bad
+            );
+
+            let _ = fs::remove_dir_all(&dir);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn native_multikernel_vfat_fat32_esp_ab_switching_and_fallback_parity() {
+    use os_utilities::mkfs_fat::{self, FAT32_MIN_BYTES, FatTarget};
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    struct LocalFileFatTarget(std::fs::File, u64);
+    impl FatTarget for LocalFileFatTarget {
+        fn size_bytes(&self) -> std::io::Result<u64> {
+            Ok(self.1)
+        }
+        fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+            self.0.seek(SeekFrom::Start(offset))?;
+            self.0.read_exact(dst)
+        }
+        fn write_all_at(&mut self, offset: u64, src: &[u8]) -> std::io::Result<()> {
+            self.0.seek(SeekFrom::Start(offset))?;
+            self.0.write_all(src)
+        }
+        fn flush_all(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let dir = std::env::temp_dir().join(crate::dev_backend::new_uuid_v4());
+            fs::create_dir_all(&dir).unwrap();
+            let fat_path = dir.join("esp-fat32.img");
+            let img_bytes = FAT32_MIN_BYTES + 1024 * 1024;
+            {
+                let f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&fat_path)
+                    .unwrap();
+                f.set_len(img_bytes).unwrap();
+                let mut target = LocalFileFatTarget(f, img_bytes);
+                mkfs_fat::format_fat32(&mut target, Some("OS-ESP"), Some(0x1234_5678), None)
+                    .expect("format FAT32 ESP image");
+            }
+
+            let clk: Rc<dyn Fn() -> Timespec> = Rc::new(|| Timespec {
+                sec: 1_735_300_000,
+                nsec: 0,
+            });
+            let profile = NativeBootProfile::default();
+
+            let seed = [0x84u8; 32];
+            let slh_sk = crate::release::test_slh_secret_key(0x84);
+            let pk = os_image::mldsa87_public_key_from_seed(&seed);
+            let slh_pk = os_image::slh_dsa_public_key_from_secret(&slh_sk).unwrap();
+            let mut trust = os_image::Trust::default();
+            trust.add_release_key(&pk).unwrap();
+            trust.add_release_slh_key(&slh_pk).unwrap();
+            trust.min_release_seq = 20;
+
+            let init_sha = os_image::digest(b"vfat-mk-initramfs");
+            let i_raw = serde_json::to_vec(
+                &abi::boot::default_initramfs_descriptor_with_digest("7.0.0", &init_sha),
+            )
+            .unwrap();
+            let i_sig = serde_json::to_vec(
+                &os_image::sign_dual_v4(
+                    os_image::SIGNING_DOMAIN_KERNEL_V4,
+                    &i_raw,
+                    &seed,
+                    &slh_sk,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+            let wasm_a = b"\0asm\x01\x00\x00\x00\x00\x08\x06vfat-a\x01";
+            let wasm_b = b"\0asm\x01\x00\x00\x00\x00\x08\x06vfat-b\x02";
+            let sha_a = os_image::digest(wasm_a);
+            let sha_b = os_image::digest(wasm_b);
+
+            let mut desc_a =
+                abi::boot::default_kernel_descriptor_with_digests("7.0.0", &sha_a, &init_sha);
+            desc_a.wasm_path = "/boot/kernels/slot-a.wasm".into();
+            desc_a.release_seq = Some(20);
+            desc_a.default_cmdline =
+                Some("root=cowfs:UUID=auto ro os.release_seq=20 init=/usr/bin/init".into());
+            let raw_a = serde_json::to_vec(&desc_a).unwrap();
+            let sig_a = serde_json::to_vec(
+                &os_image::sign_dual_v4(
+                    os_image::SIGNING_DOMAIN_KERNEL_V4,
+                    &raw_a,
+                    &seed,
+                    &slh_sk,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+            let mut desc_b = abi::boot::default_uki_descriptor(
+                "7.1.0",
+                &sha_b,
+                &init_sha,
+                Some("root=cowfs:UUID=auto ro os.release_seq=21 init=/usr/bin/init"),
+                None,
+            );
+            desc_b.wasm_path = "/boot/kernels/slot-b.wasm".into();
+            desc_b.release_seq = Some(21);
+            let raw_b = serde_json::to_vec(&desc_b).unwrap();
+            let sig_b = serde_json::to_vec(
+                &os_image::sign_dual_v4(
+                    os_image::SIGNING_DOMAIN_KERNEL_V4,
+                    &raw_b,
+                    &seed,
+                    &slh_sk,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+            let open_vfat = || async {
+                let raw_dev = Rc::new(crate::gpt_disk::FileRawBlockDevice::open(&fat_path, false).unwrap());
+                let backing = Rc::new(
+                    os_cowfs::VolumeDeviceBlockBacking::new(raw_dev as Rc<dyn vfs::vblk::VolumeDevice>)
+                        .unwrap(),
+                );
+                Rc::new(
+                    os_cowfs::VfatFs::open(backing, false, Rc::clone(&clk))
+                        .await
+                        .unwrap(),
+                )
+            };
+
+            // Populate FAT32 ESP with Slot A (blessed) + Slot B (default, 2 tries).
+            let vfat = open_vfat().await;
+            write_file_on_any_fs(vfat.as_ref(), &[], "initramfs-os.img", &i_raw)
+                .await
+                .unwrap();
+            write_file_on_any_fs(vfat.as_ref(), &[], "initramfs-os.img.sig", &i_sig)
+                .await
+                .unwrap();
+            write_file_on_any_fs(vfat.as_ref(), &["kernels"], "slot-a.wasm", wasm_a)
+                .await
+                .unwrap();
+            write_file_on_any_fs(vfat.as_ref(), &["kernels"], "slot-b.wasm", wasm_b)
+                .await
+                .unwrap();
+            write_file_on_any_fs(vfat.as_ref(), &[], "vmlinuz-slot-a", &raw_a)
+                .await
+                .unwrap();
+            write_file_on_any_fs(vfat.as_ref(), &[], "vmlinuz-slot-a.sig", &sig_a)
+                .await
+                .unwrap();
+            write_file_on_any_fs(vfat.as_ref(), &[], "vmlinuz-slot-b", &raw_b)
+                .await
+                .unwrap();
+            write_file_on_any_fs(vfat.as_ref(), &[], "vmlinuz-slot-b.sig", &sig_b)
+                .await
+                .unwrap();
+            write_file_on_any_fs(
+                vfat.as_ref(),
+                &["loader", "entries"],
+                "os-slot-a.conf",
+                b"title VFAT Slot A\nversion 7.0.0\nsort-key os\nlinux /vmlinuz-slot-a\ninitrd /initramfs-os.img\noptions root=cowfs:UUID=auto ro os.release_seq=20 init=/usr/bin/init\n",
+            )
+            .await
+            .unwrap();
+            write_file_on_any_fs(
+                vfat.as_ref(),
+                &["loader", "entries"],
+                "os-slot-b.conf",
+                b"title VFAT Slot B\nversion 7.1.0\nsort-key os\nlinux /vmlinuz-slot-b\ninitrd /initramfs-os.img\noptions root=cowfs:UUID=auto ro os.release_seq=21 init=/usr/bin/init\n",
+            )
+            .await
+            .unwrap();
+            write_file_on_any_fs(
+                vfat.as_ref(),
+                &["loader"],
+                "loader.conf",
+                b"default os-slot-b.conf\ntimeout 3\n",
+            )
+            .await
+            .unwrap();
+            vfat.flush_all().await.unwrap();
+            drop(vfat);
+
+            let mut sec = abi::boot_ctl::SecurityStateRecord::new();
+            sec.min_release_seq = 20;
+            let mut bstate = abi::boot_ctl::BootStateStore::new();
+            let cand_vfat_a = abi::boot_ctl::BootCandidate {
+                qualified_id: "local:os-slot-a.conf".into(),
+                source: abi::boot::BlsEntrySource::Local,
+                release_seq: Some(20),
+                uki_sha384: sha_a.clone(),
+                initrd_sha384: Some(init_sha.clone()),
+                signature_valid: true,
+            };
+            let a_sel = bstate
+                .begin_attempt_or_fallback(
+                    "local:os-slot-a.conf",
+                    &[cand_vfat_a],
+                    sec.min_release_seq,
+                    1_735_300_000,
+                )
+                .unwrap();
+            bstate
+                .bless_attempt(
+                    abi::boot_ctl::BootBlessAction::Good,
+                    a_sel.attempt.attempt_id,
+                    1_735_300_001,
+                )
+                .unwrap();
+            bstate
+                .register_tries("local:os-slot-b.conf", 2, Some(21), 1_735_300_002)
+                .unwrap();
+            crate::boot_ctl::save_host_boot_state(&dir, &bstate).unwrap();
+            crate::boot_ctl::merge_and_save_host_security_state(&dir, &sec).unwrap();
+
+            // 1. Default FAT32 ESP boot dispatches Slot B.
+            let res_b = resolve_native_stage1_esp_on_volume_with_entry(
+                NativeEspVolume::Vfat(open_vfat().await),
+                false,
+                "vfat:/dev/vd0p1".into(),
+                "7.1.0",
+                &profile,
+                Rc::clone(&clk),
+                Some(&trust),
+                sec.clone(),
+                None,
+                Some(&dir),
+                None,
+            )
+            .await
+            .expect("FAT32 ESP Slot B must verify and boot");
+            assert_eq!(res_b.active.entry_id, "os-slot-b.conf");
+            assert_eq!(res_b.active.release_seq, Some(21));
+            assert!(!res_b.active.fallback_used);
+            assert_eq!(
+                res_b.active.kernel.as_ref().unwrap().wasm_path,
+                "/boot/kernels/slot-b.wasm"
+            );
+            assert_eq!(res_b.active.kernel.as_ref().unwrap().sha384, sha_b);
+            res_b.esp.close_clean().await.unwrap();
+
+            // 2. Explicit `--boot-entry os-slot-a.conf` dispatches Slot A on FAT32 ESP.
+            let res_a = resolve_native_stage1_esp_on_volume_with_entry(
+                NativeEspVolume::Vfat(open_vfat().await),
+                false,
+                "vfat:/dev/vd0p1".into(),
+                "7.0.0",
+                &profile,
+                Rc::clone(&clk),
+                Some(&trust),
+                sec.clone(),
+                None,
+                Some(&dir),
+                Some("os-slot-a.conf"),
+            )
+            .await
+            .expect("FAT32 ESP Slot A must verify and boot");
+            assert_eq!(res_a.active.entry_id, "os-slot-a.conf");
+            assert_eq!(res_a.active.release_seq, Some(20));
+            assert_eq!(res_a.active.kernel.as_ref().unwrap().sha384, sha_a);
+            res_a.esp.close_clean().await.unwrap();
+
+            // 3. Tamper `/kernels/slot-b.wasm` on FAT32 ESP -> automatic tries-based fallback to blessed Slot A!
+            let vfat_tamper = open_vfat().await;
+            write_file_on_any_fs(
+                vfat_tamper.as_ref(),
+                &["kernels"],
+                "slot-b.wasm",
+                b"\0asm\x01\x00\x00\x00\x00\x08\x06vfat-b\xff",
+            )
+            .await
+            .unwrap();
+            vfat_tamper.flush_all().await.unwrap();
+            drop(vfat_tamper);
+
+            let res_fb = resolve_native_stage1_esp_on_volume_with_entry(
+                NativeEspVolume::Vfat(open_vfat().await),
+                false,
+                "vfat:/dev/vd0p1".into(),
+                "7.1.0",
+                &profile,
+                Rc::clone(&clk),
+                Some(&trust),
+                sec.clone(),
+                None,
+                Some(&dir),
+                None,
+            )
+            .await
+            .expect("tampered unblessed Slot B on FAT32 ESP must fall back to blessed Slot A");
+            assert_eq!(res_fb.active.entry_id, "os-slot-a.conf");
+            assert!(res_fb.active.fallback_used);
+            assert_eq!(res_fb.active.kernel.as_ref().unwrap().sha384, sha_a);
+            res_fb.esp.close_clean().await.unwrap();
+
+            let _ = fs::remove_dir_all(&dir);
+        })
+        .await;
+}

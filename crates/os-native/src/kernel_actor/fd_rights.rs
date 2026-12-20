@@ -683,6 +683,7 @@ impl KernelActor {
                     .map(|fs| fs.current_head().epoch)
             })
             .unwrap_or(0);
+        let active_boot = self.boot_ctl.active_boot_entry.as_ref();
         HostInspect {
             instance_id: self.instance_id.clone(),
             release_id: self
@@ -697,6 +698,19 @@ impl KernelActor {
             pids: self.proc_table.borrow().all_pids(),
             pty_numbers: self.ptys.list_numbers(),
             shutdown_clean,
+            boot_entry_id: active_boot.map(|a| a.entry_id.clone()),
+            boot_qualified_id: active_boot.map(|a| a.qualified_id.clone()),
+            kernel_wasm_path: active_boot
+                .and_then(|a| a.kernel.as_ref())
+                .map(|k| k.wasm_path.clone()),
+            kernel_wasm_sha384: active_boot
+                .and_then(|a| a.kernel.as_ref())
+                .map(|k| k.sha384.clone()),
+            kernel_release_seq: active_boot.and_then(|a| {
+                a.release_seq
+                    .or_else(|| a.kernel.as_ref().and_then(|k| k.effective_release_seq()))
+            }),
+            boot_fallback_used: active_boot.map(|a| a.fallback_used),
         }
     }
 }

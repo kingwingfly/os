@@ -262,6 +262,18 @@ pub struct HostInspect {
     pub pids: Vec<u32>,
     pub pty_numbers: Vec<u32>,
     pub shutdown_clean: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_qualified_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_wasm_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_wasm_sha384: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_release_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_fallback_used: Option<bool>,
 }
 
 /// Every operation a guest Wasm process (or host/seat task) can ask of the Kernel Actor.

@@ -27,11 +27,14 @@ import {
   SIGNING_DOMAIN_KERNEL_V4,
   SIGNING_DOMAIN_CATALOG_DDI_V4,
   SIGNING_DOMAIN_DELEGATION_V4,
+  KERNEL_ABI_VERSION,
   KERNEL_KIND_KERNEL,
   KERNEL_KIND_INITRAMFS,
   KERNEL_KIND_UKI,
   EXPECTED_ROOT_KIND_ROOT_TEMPLATE,
   EXPECTED_ROOT_KIND_COWFS_ROOT,
+  rejectRawWasmDescriptor,
+  validateWasmKernelDescriptor,
   isV4SigningDomain,
   isV4ArtifactDomain,
   isLegacyV3ArtifactDomain,
@@ -88,11 +91,14 @@ export {
   SIGNING_DOMAIN_KERNEL_V4,
   SIGNING_DOMAIN_CATALOG_DDI_V4,
   SIGNING_DOMAIN_DELEGATION_V4,
+  KERNEL_ABI_VERSION,
   KERNEL_KIND_KERNEL,
   KERNEL_KIND_INITRAMFS,
   KERNEL_KIND_UKI,
   EXPECTED_ROOT_KIND_ROOT_TEMPLATE,
   EXPECTED_ROOT_KIND_COWFS_ROOT,
+  rejectRawWasmDescriptor,
+  validateWasmKernelDescriptor,
   RELEASE_VERSION,
   TRUST_VERSION,
   SIGNATURE_VERSION,
@@ -183,7 +189,6 @@ const PINNED_PQC_VERIFY_JS_SHA384 = typeof __OS_PQC_VERIFY_JS_SHA384__ === 'stri
 const PINNED_PQC_VERIFY_WASM_SHA384 = typeof __OS_PQC_VERIFY_WASM_SHA384__ === 'string' && HEX96.test(__OS_PQC_VERIFY_WASM_SHA384__)
   ? __OS_PQC_VERIFY_WASM_SHA384__
   : null;
-const KERNEL_ABI_VERSION = 1;
 
 async function readResponseBytesCapped(res, maxBytes, label) {
   const cl = res.headers?.get?.('Content-Length');
@@ -928,85 +933,7 @@ function validateReleaseMetadataV4(release) {
 }
 
 function validateWasmDescriptorCommon(desc, allowedKinds, label) {
-  const kinds = Array.isArray(allowedKinds) ? allowedKinds : [allowedKinds];
-  assertPlainObjectWithKeys(
-    desc,
-    ['abi_version', 'kind', 'name', 'version', 'architecture', 'wasm_path', 'sha384'],
-    ['initramfs', 'initramfs_sha384', 'default_cmdline', 'expected_root_sha384', 'expected_root_kind', 'capabilities'],
-    label,
-  );
-  if (!isStrictU32Field(desc, 'abi_version') || desc.abi_version !== KERNEL_ABI_VERSION) {
-    throw new Error(`Unsupported ${label} ABI version ${desc.abi_version} (expected ${KERNEL_ABI_VERSION}).`);
-  }
-  if (!kinds.includes(desc.kind)) {
-    throw new Error(`Unsupported ${label} kind '${desc.kind}' (expected ${kinds.map(k => `'${k}'`).join(' or ')}).`);
-  }
-  if (typeof desc.name !== 'string' || !desc.name.trim()) {
-    throw new Error(`${label} missing name.`);
-  }
-  if (typeof desc.version !== 'string') {
-    throw new Error(`Invalid ${label} version.`);
-  }
-  if (desc.architecture !== 'wasm32') {
-    throw new Error(`Unsupported ${label} architecture '${desc.architecture}' (expected 'wasm32').`);
-  }
-  if (typeof desc.wasm_path !== 'string' || !desc.wasm_path.trim()) {
-    throw new Error(`${label} missing wasm_path.`);
-  }
-  if (typeof desc.sha384 !== 'string' || !HEX96.test(desc.sha384)) {
-    throw new Error(`${label} missing valid 96-hex sha384 digest.`);
-  }
-  if (desc.initramfs !== undefined && desc.initramfs !== null && typeof desc.initramfs !== 'string') {
-    throw new Error(`Invalid ${label} initramfs path.`);
-  }
-  if ((desc.initramfs !== undefined && desc.initramfs !== null) || desc.kind === KERNEL_KIND_UKI) {
-    if (typeof desc.initramfs_sha384 !== 'string' || !HEX96.test(desc.initramfs_sha384)) {
-      throw new Error(`${label} with initramfs or UKI kind requires valid 96-hex initramfs_sha384.`);
-    }
-  } else if (desc.initramfs_sha384 !== undefined && desc.initramfs_sha384 !== null) {
-    if (typeof desc.initramfs_sha384 !== 'string' || !HEX96.test(desc.initramfs_sha384)) {
-      throw new Error(`${label} has invalid initramfs_sha384.`);
-    }
-  }
-  if (desc.default_cmdline !== undefined && desc.default_cmdline !== null) {
-    if (!validBootCmdline(desc.default_cmdline)) {
-      throw new Error(`${label} default_cmdline contains NUL/control characters or exceeds max length.`);
-    }
-  }
-  if (desc.expected_root_sha384 !== undefined && desc.expected_root_sha384 !== null) {
-    if (typeof desc.expected_root_sha384 !== 'string' || !HEX96.test(desc.expected_root_sha384)) {
-      throw new Error(`${label} expected_root_sha384 must be a 96-character lowercase hex SHA-384 digest.`);
-    }
-  }
-  if (desc.expected_root_kind !== undefined && desc.expected_root_kind !== null) {
-    if (
-      desc.expected_root_kind !== EXPECTED_ROOT_KIND_ROOT_TEMPLATE
-      && desc.expected_root_kind !== EXPECTED_ROOT_KIND_COWFS_ROOT
-    ) {
-      throw new Error(`Unsupported ${label} expected_root_kind '${desc.expected_root_kind}'.`);
-    }
-    if (desc.expected_root_sha384 === undefined || desc.expected_root_sha384 === null) {
-      throw new Error(`${label} expected_root_kind requires expected_root_sha384.`);
-    }
-  }
-  if (desc.capabilities !== undefined) {
-    if (!Array.isArray(desc.capabilities) || !desc.capabilities.every(c => typeof c === 'string')) {
-      throw new Error(`Invalid ${label} capabilities.`);
-    }
-  }
-  return desc;
-}
-
-function rejectRawWasmDescriptor(bytes, label) {
-  if (
-    bytes.byteLength >= 4
-    && bytes[0] === 0x00
-    && bytes[1] === 0x61
-    && bytes[2] === 0x73
-    && bytes[3] === 0x6d
-  ) {
-    throw new Error(`Unsigned raw WASM ${label} binaries are rejected; provide a signed JSON descriptor.`);
-  }
+  return validateWasmKernelDescriptor(desc, allowedKinds, label);
 }
 
 async function verifyKernelDescriptorV4Bytes(

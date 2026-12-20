@@ -302,8 +302,10 @@ await build({
   },
 });
 const executorHostV = await fileVersion('executor-host.js');
-const clientKernelJsV = await fileVersion('client_kernel.js');
-const clientKernelWasmV = await fileVersion('client_kernel_bg.wasm');
+const clientKernelJsSha384 = await fileSha384('client_kernel.js');
+const clientKernelWasmSha384 = await fileSha384('client_kernel_bg.wasm');
+const clientKernelJsV = clientKernelJsSha384.slice(0, 16);
+const clientKernelWasmV = clientKernelWasmSha384.slice(0, 16);
 
 await build({
   absWorkingDir: root,
@@ -316,6 +318,8 @@ await build({
     __OS_BUILD_ASSET_SIZES__: JSON.stringify(sizes),
     __OS_CLIENT_KERNEL_JS_V__: JSON.stringify(clientKernelJsV),
     __OS_CLIENT_KERNEL_WASM_V__: JSON.stringify(clientKernelWasmV),
+    __OS_CLIENT_KERNEL_JS_SHA384__: JSON.stringify(clientKernelJsSha384),
+    __OS_CLIENT_KERNEL_WASM_SHA384__: JSON.stringify(clientKernelWasmSha384),
     __OS_EXECUTOR_HOST_V__: JSON.stringify(executorHostV),
     __OS_WS_HOST_V__: JSON.stringify(wsHostV),
     __OS_LOGIN_SESSION_V__: JSON.stringify(loginSessionV),

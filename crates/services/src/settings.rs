@@ -1308,6 +1308,7 @@ mod tests {
             cmdline: "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=u1 rw".into(),
             oneshot_used: false,
             fallback_used: false,
+            release_seq: None,
             kernel: None,
         };
         write_rel(ACTIVE_BOOT_ENTRY_PATH, &serde_json::to_string(&active).unwrap());

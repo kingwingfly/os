@@ -967,6 +967,17 @@ impl Kernel {
         .map_err(|e| fail(Error::from(e)))?;
 
         let state = crate::linux_boot::read_esp_boot_state(&opened.fs, None, false).await;
+        let mut kernel_meta = BTreeMap::new();
+        if let Ok(ref st) = state {
+            for entry in &st.entries {
+                if let Ok(qid) = entry.effective_qualified_id() {
+                    let meta =
+                        crate::linux_boot::inspect_esp_entry_kernel_meta_fs(&*opened.fs, entry)
+                            .await;
+                    kernel_meta.insert(qid, meta);
+                }
+            }
+        }
         {
             let mut boot_ctl = std::mem::take(&mut self.vfs_rt.borrow_mut().boot_ctl);
             crate::boot_ctl::hydrate_boot_ctl_from_esp(
@@ -1015,6 +1026,7 @@ impl Kernel {
             "boot_attempts": boot_attempts,
             "security_floor": security_floor,
             "auto_fallback": auto_fallback,
+            "kernel_meta": kernel_meta,
         })
         .to_string())
     }
@@ -1047,6 +1059,7 @@ impl Kernel {
             (
                 crate::linux_boot::EspBootState,
                 BTreeMap<String, Vec<abi::boot::ExtraSidecarEntry>>,
+                BTreeMap<String, crate::linux_boot::Stage0KernelMeta>,
             ),
             Error,
         > = async {
@@ -1060,6 +1073,7 @@ impl Kernel {
             )
             .await?;
             let mut extra_sidecars = BTreeMap::new();
+            let mut kernel_meta = BTreeMap::new();
             for entry in &state.entries {
                 let qid = entry
                     .effective_qualified_id()
@@ -1076,10 +1090,16 @@ impl Kernel {
                     )
                 })?;
                 if !sidecars.is_empty() {
-                    extra_sidecars.insert(qid, sidecars);
+                    extra_sidecars.insert(qid.clone(), sidecars);
                 }
+                let meta = crate::linux_boot::inspect_esp_entry_kernel_meta_fs(
+                    &*mounted.backing.fs,
+                    entry,
+                )
+                .await;
+                kernel_meta.insert(qid, meta);
             }
-            Ok((state, extra_sidecars))
+            Ok((state, extra_sidecars, kernel_meta))
         }
         .await;
         drop(mounted);
@@ -1091,7 +1111,7 @@ impl Kernel {
                 "Cloud session changed while inspecting Cloud /boot ESP.",
             )));
         }
-        let (state, extra_sidecars) = inspect_res.map_err(fail)?;
+        let (state, extra_sidecars, kernel_meta) = inspect_res.map_err(fail)?;
         close_res.map_err(|e| fail(Error::from(e)))?;
         Ok(json!({
             "ok": true,
@@ -1104,8 +1124,162 @@ impl Kernel {
             "oneshot_used": false,
             "selected": state.selected,
             "extra_sidecars": extra_sidecars,
+            "kernel_meta": kernel_meta,
         })
         .to_string())
+    }
+
+    /// Stage 0 helper for Dynamic Multi-Kernel Dispatch: read raw kernel descriptor bytes,
+    /// optional detached `.sig`, and (when `wasm_path` / `js_glue_path` reside on the ESP) their
+    /// bounded raw bytes directly from the local or Cloud `/boot` ESP WITHOUT verifying or
+    /// executing them. Browser Stage 0 cryptographically verifies everything BEFORE
+    /// `WebAssembly.compile` / dynamic instantiation.
+    pub async fn stage0_read_esp_kernel_bundle(
+        &self,
+        store: JsValue,
+        linux_path: String,
+        cloud_esp_opts_json: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct CloudEspOpts {
+            tenant: String,
+            volume_id: String,
+            #[serde(default)]
+            expected_public_root: Option<String>,
+        }
+
+        let _guard = self.esp_lock.lock().await;
+        let cloud_opts: Option<CloudEspOpts> = match cloud_esp_opts_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "null")
+        {
+            Some(raw) => Some(serde_json::from_str(raw).map_err(|e| {
+                fail(Error::because(
+                    Errno::EINVAL,
+                    format!("invalid cloud_esp_opts_json: {e}"),
+                ))
+            })?),
+            None => None,
+        };
+
+        let bundle = if let Some(cloud) = cloud_opts {
+            let (mounted, generation) = self
+                .open_cloud_esp_ro(
+                    cloud.tenant.trim(),
+                    cloud.volume_id.trim(),
+                    cloud.expected_public_root.as_deref(),
+                )
+                .await
+                .map_err(fail)?;
+            let read_res =
+                crate::linux_boot::read_esp_kernel_bundle_fs(&*mounted.backing.fs, &linux_path)
+                    .await;
+            drop(mounted);
+            let cowfs_ctx = self.vfs_rt.borrow().cowfs_ctx.clone();
+            let close_res = crate::remote_volume_bridge::close_mounts(&cowfs_ctx, false).await;
+            if self.state.borrow().cloud_session_gen != generation {
+                return Err(fail(Error::because(
+                    Errno::ESTALE,
+                    "Cloud session changed while reading Cloud /boot ESP kernel bundle.",
+                )));
+            }
+            close_res.map_err(|e| fail(Error::from(e)))?;
+            read_res.map_err(|e| fail(Error::from(e)))?
+        } else {
+            let mounted_esp = self.vfs_rt.borrow().esp_cowfs.clone();
+            if let Some(esp) = mounted_esp {
+                crate::linux_boot::read_esp_kernel_bundle_fs(&*esp, &linux_path)
+                    .await
+                    .map_err(|e| fail(Error::from(e)))?
+            } else {
+                let js_store = Rc::new(JsCowfsStore { obj: store });
+                self.vfs_rt.borrow().cowfs_ctx.borrow_mut().store = Some(Rc::clone(&js_store));
+                let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(now_timespec);
+                let esp = CowFs::open(
+                    Rc::clone(&js_store),
+                    Rc::clone(&js_store),
+                    VolumeId(abi::boot::ESP_VOLUME_ID.to_string()),
+                    cowfs::CowFsOpenMode::ReadOnly,
+                    CowFsConfig::local_browser(clock).with_arena(ArenaConfig::fixed_32mib()),
+                )
+                .await
+                .map_err(|e| fail(Error::from(e)))?;
+                let read_res =
+                    crate::linux_boot::read_esp_kernel_bundle_fs(&esp, &linux_path).await;
+                let close_res = esp.close_clean().await;
+                close_res.map_err(crate::vfs_engine::map_errno)?;
+                read_res.map_err(|e| fail(Error::from(e)))?
+            }
+        };
+
+        let obj = js_sys::Object::new();
+        let set_prop = |k: &str, v: JsValue| -> Result<(), JsValue> {
+            js_sys::Reflect::set(&obj, &JsValue::from_str(k), &v).map(|_| ())
+        };
+        set_prop("linuxPath", JsValue::from_str(&bundle.linux_path))?;
+        set_prop(
+            "descriptorBytes",
+            js_sys::Uint8Array::from(bundle.descriptor_bytes.as_slice()).into(),
+        )?;
+        set_prop(
+            "sigBytes",
+            match bundle.sig_bytes {
+                Some(ref b) => js_sys::Uint8Array::from(b.as_slice()).into(),
+                None => JsValue::NULL,
+            },
+        )?;
+        set_prop(
+            "wasmLocationKind",
+            match bundle.wasm_location_kind {
+                Some(ref s) => JsValue::from_str(s),
+                None => JsValue::NULL,
+            },
+        )?;
+        set_prop(
+            "wasmPath",
+            match bundle.wasm_path {
+                Some(ref s) => JsValue::from_str(s),
+                None => JsValue::NULL,
+            },
+        )?;
+        set_prop(
+            "wasmBytes",
+            match bundle.wasm_bytes {
+                Some(ref b) => js_sys::Uint8Array::from(b.as_slice()).into(),
+                None => JsValue::NULL,
+            },
+        )?;
+        set_prop(
+            "wasmError",
+            match bundle.wasm_error {
+                Some(ref s) => JsValue::from_str(s),
+                None => JsValue::NULL,
+            },
+        )?;
+        set_prop(
+            "jsGluePath",
+            match bundle.js_glue_path {
+                Some(ref s) => JsValue::from_str(s),
+                None => JsValue::NULL,
+            },
+        )?;
+        set_prop(
+            "jsGlueBytes",
+            match bundle.js_glue_bytes {
+                Some(ref b) => js_sys::Uint8Array::from(b.as_slice()).into(),
+                None => JsValue::NULL,
+            },
+        )?;
+        set_prop(
+            "jsGlueError",
+            match bundle.js_glue_error {
+                Some(ref s) => JsValue::from_str(s),
+                None => JsValue::NULL,
+            },
+        )?;
+        Ok(obj.into())
     }
 
     /// Stage 0 helper: durably update `default <entry_id>` inside the independent `/boot` ESP.

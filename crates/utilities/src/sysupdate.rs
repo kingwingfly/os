@@ -6255,6 +6255,9 @@ mod tests {
             default_cmdline: Some(cmdline.to_owned()),
             expected_root_sha384: None,
             expected_root_kind: None,
+            release_seq: None,
+            js_glue_path: None,
+            js_glue_sha384: None,
             capabilities: Vec::new(),
         };
         let manifest = CatalogDdiManifestV4 {
@@ -6599,6 +6602,9 @@ mod tests {
             default_cmdline: Some(uki_default_cmdline.to_owned()),
             expected_root_sha384: None,
             expected_root_kind: None,
+            release_seq: None,
+            js_glue_path: None,
+            js_glue_sha384: None,
             capabilities: Vec::new(),
         };
         let manifest = CatalogDdiManifestV4 {

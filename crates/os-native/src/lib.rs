@@ -45,7 +45,7 @@ pub mod wasi_host;
 mod p2_tests;
 
 pub use attach_cli::{SeatClient, send_control_request};
-pub use boot::{ExecOutput, NativeBootConfig, NativeOsHost};
+pub use boot::{BootedKernelInfo, ExecOutput, NativeBootConfig, NativeOsHost};
 pub use gpt_disk::{DiscoveredDpsPartition, NativeGptImage};
 pub use gui_host::{
     GUI_BUNDLE_READ_CHUNK, MAX_GUI_PIN_READ_CHUNK, MAX_GUI_PINNED_FDS, NativeGreeterStatus,

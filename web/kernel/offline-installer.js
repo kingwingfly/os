@@ -54,6 +54,7 @@ import {
   KERNEL_KIND_UKI,
   EXPECTED_ROOT_KIND_ROOT_TEMPLATE,
   EXPECTED_ROOT_KIND_COWFS_ROOT,
+  validateWasmKernelDescriptor,
   OFFICIAL_PUBLISHER,
   SCOPE_OFFICIAL_PUBLIC,
   isV4SigningDomain,
@@ -127,6 +128,7 @@ export {
   KERNEL_KIND_UKI,
   EXPECTED_ROOT_KIND_ROOT_TEMPLATE,
   EXPECTED_ROOT_KIND_COWFS_ROOT,
+  validateWasmKernelDescriptor,
   isV4SigningDomain,
   isV4ArtifactDomain,
   isLegacyV3ArtifactDomain,
@@ -983,71 +985,7 @@ export function validateReleaseV3Manifest(release) {
 }
 
 export function validateKernelDescriptorV4(desc, release = null, expectedRootSha384 = null) {
-  assertPlainObjectWithKeys(
-    desc,
-    ['abi_version', 'kind', 'name', 'version', 'architecture', 'wasm_path', 'sha384'],
-    ['initramfs', 'initramfs_sha384', 'default_cmdline', 'expected_root_sha384', 'expected_root_kind', 'capabilities'],
-    'WasmKernelDescriptor',
-  );
-  if (!isStrictU32Field(desc, 'abi_version') || desc.abi_version !== KERNEL_ABI_VERSION) {
-    throw new Error(`Unsupported kernel boot ABI version ${desc.abi_version} (expected ${KERNEL_ABI_VERSION}).`);
-  }
-  if (desc.kind !== KERNEL_KIND_KERNEL && desc.kind !== KERNEL_KIND_UKI) {
-    throw new Error(`Unsupported kernel descriptor kind '${desc.kind}'.`);
-  }
-  if (typeof desc.name !== 'string' || !desc.name.trim()) {
-    throw new Error('Kernel descriptor missing name.');
-  }
-  if (typeof desc.version !== 'string') {
-    throw new Error('Invalid kernel descriptor version.');
-  }
-  if (desc.architecture !== 'wasm32') {
-    throw new Error(`Unsupported kernel descriptor architecture '${desc.architecture}' (expected 'wasm32').`);
-  }
-  if (typeof desc.wasm_path !== 'string' || !desc.wasm_path.trim()) {
-    throw new Error('Kernel descriptor missing wasm_path.');
-  }
-  if (typeof desc.sha384 !== 'string' || !HEX96.test(desc.sha384)) {
-    throw new Error('Kernel descriptor missing valid 96-hex sha384 digest.');
-  }
-  if (desc.initramfs !== undefined && desc.initramfs !== null && typeof desc.initramfs !== 'string') {
-    throw new Error('Invalid kernel descriptor initramfs path.');
-  }
-  if ((desc.initramfs !== undefined && desc.initramfs !== null) || desc.kind === KERNEL_KIND_UKI) {
-    if (typeof desc.initramfs_sha384 !== 'string' || !HEX96.test(desc.initramfs_sha384)) {
-      throw new Error('Kernel descriptor with initramfs or UKI kind requires valid 96-hex initramfs_sha384.');
-    }
-  } else if (desc.initramfs_sha384 !== undefined && desc.initramfs_sha384 !== null) {
-    if (typeof desc.initramfs_sha384 !== 'string' || !HEX96.test(desc.initramfs_sha384)) {
-      throw new Error('Kernel descriptor has invalid initramfs_sha384.');
-    }
-  }
-  if (desc.default_cmdline !== undefined && desc.default_cmdline !== null) {
-    if (!validBootCmdline(desc.default_cmdline)) {
-      throw new Error('Kernel descriptor default_cmdline contains NUL/control characters or exceeds max length.');
-    }
-  }
-  if (desc.expected_root_sha384 !== undefined && desc.expected_root_sha384 !== null) {
-    if (typeof desc.expected_root_sha384 !== 'string' || !HEX96.test(desc.expected_root_sha384)) {
-      throw new Error('Kernel descriptor expected_root_sha384 must be a 96-character lowercase hex SHA-384 digest.');
-    }
-  }
-  if (desc.expected_root_kind !== undefined && desc.expected_root_kind !== null) {
-    if (
-      desc.expected_root_kind !== EXPECTED_ROOT_KIND_ROOT_TEMPLATE
-      && desc.expected_root_kind !== EXPECTED_ROOT_KIND_COWFS_ROOT
-    ) {
-      throw new Error(`Unsupported kernel descriptor expected_root_kind '${desc.expected_root_kind}'.`);
-    }
-    if (desc.expected_root_sha384 === undefined || desc.expected_root_sha384 === null) {
-      throw new Error('Kernel descriptor expected_root_kind requires expected_root_sha384.');
-    }
-  }
-  if (desc.capabilities !== undefined) {
-    if (!Array.isArray(desc.capabilities) || !desc.capabilities.every(c => typeof c === 'string')) {
-      throw new Error('Invalid kernel descriptor capabilities.');
-    }
-  }
+  validateWasmKernelDescriptor(desc, [KERNEL_KIND_KERNEL, KERNEL_KIND_UKI], 'WasmKernelDescriptor');
   if (release) {
     if (desc.sha384 !== release.loader.client_kernel_sha384) {
       throw new Error('Kernel descriptor sha384 does not match release.loader.client_kernel_sha384.');
@@ -1077,67 +1015,7 @@ export function validateKernelDescriptorV3(desc, release = null, expectedRootSha
 }
 
 export function validateInitramfsDescriptorV4(desc, release = null) {
-  assertPlainObjectWithKeys(
-    desc,
-    ['abi_version', 'kind', 'name', 'version', 'architecture', 'wasm_path', 'sha384'],
-    ['initramfs', 'initramfs_sha384', 'default_cmdline', 'expected_root_sha384', 'expected_root_kind', 'capabilities'],
-    'InitramfsDescriptor',
-  );
-  if (!isStrictU32Field(desc, 'abi_version') || desc.abi_version !== KERNEL_ABI_VERSION) {
-    throw new Error(`Unsupported initramfs boot ABI version ${desc.abi_version} (expected ${KERNEL_ABI_VERSION}).`);
-  }
-  if (desc.kind !== KERNEL_KIND_INITRAMFS) {
-    throw new Error(`Unsupported initramfs descriptor kind '${desc.kind}'.`);
-  }
-  if (typeof desc.name !== 'string' || !desc.name.trim()) {
-    throw new Error('Initramfs descriptor missing name.');
-  }
-  if (typeof desc.version !== 'string') {
-    throw new Error('Invalid initramfs descriptor version.');
-  }
-  if (desc.architecture !== 'wasm32') {
-    throw new Error(`Unsupported initramfs descriptor architecture '${desc.architecture}' (expected 'wasm32').`);
-  }
-  if (typeof desc.wasm_path !== 'string' || !desc.wasm_path.trim()) {
-    throw new Error('Initramfs descriptor missing wasm_path.');
-  }
-  if (typeof desc.sha384 !== 'string' || !HEX96.test(desc.sha384)) {
-    throw new Error('Initramfs descriptor missing valid 96-hex sha384 digest.');
-  }
-  if (desc.initramfs !== undefined && desc.initramfs !== null && typeof desc.initramfs !== 'string') {
-    throw new Error('Invalid initramfs descriptor initramfs path.');
-  }
-  if (desc.initramfs_sha384 !== undefined && desc.initramfs_sha384 !== null) {
-    if (typeof desc.initramfs_sha384 !== 'string' || !HEX96.test(desc.initramfs_sha384)) {
-      throw new Error('Initramfs descriptor has invalid initramfs_sha384.');
-    }
-  }
-  if (desc.default_cmdline !== undefined && desc.default_cmdline !== null) {
-    if (!validBootCmdline(desc.default_cmdline)) {
-      throw new Error('Initramfs descriptor default_cmdline contains NUL/control characters or exceeds max length.');
-    }
-  }
-  if (desc.expected_root_sha384 !== undefined && desc.expected_root_sha384 !== null) {
-    if (typeof desc.expected_root_sha384 !== 'string' || !HEX96.test(desc.expected_root_sha384)) {
-      throw new Error('Initramfs descriptor expected_root_sha384 must be a 96-character lowercase hex SHA-384 digest.');
-    }
-  }
-  if (desc.expected_root_kind !== undefined && desc.expected_root_kind !== null) {
-    if (
-      desc.expected_root_kind !== EXPECTED_ROOT_KIND_ROOT_TEMPLATE
-      && desc.expected_root_kind !== EXPECTED_ROOT_KIND_COWFS_ROOT
-    ) {
-      throw new Error(`Unsupported initramfs descriptor expected_root_kind '${desc.expected_root_kind}'.`);
-    }
-    if (desc.expected_root_sha384 === undefined || desc.expected_root_sha384 === null) {
-      throw new Error('Initramfs descriptor expected_root_kind requires expected_root_sha384.');
-    }
-  }
-  if (desc.capabilities !== undefined) {
-    if (!Array.isArray(desc.capabilities) || !desc.capabilities.every(c => typeof c === 'string')) {
-      throw new Error('Invalid initramfs descriptor capabilities.');
-    }
-  }
+  validateWasmKernelDescriptor(desc, [KERNEL_KIND_INITRAMFS], 'InitramfsDescriptor');
   if (release && desc.sha384 !== release.initramfs) {
     throw new Error('Initramfs descriptor sha384 does not match release.initramfs.');
   }

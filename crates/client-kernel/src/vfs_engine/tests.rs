@@ -2562,6 +2562,7 @@ fn r6_e2e2_boot_vfs_resets_boot_policy_and_double_lock_fails_without_borrow_pani
                 cmdline: "root=cowfs:local".to_string(),
                 oneshot_used: false,
                 fallback_used: false,
+                release_seq: None,
                 kernel: None,
             });
             rt.ext_state.borrow_mut().stage2_confext_merged = true;

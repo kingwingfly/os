@@ -353,7 +353,7 @@ pub fn merge_boot_state_monotonic(dst: &mut BootStateStore, src: &BootStateStore
 }
 
 /// Resolve an optional `release_seq` for a boot candidate in strict precedence order:
-/// 1. Authenticated `os.release_seq=<N>` inside the signed kernel/UKI `default_cmdline`,
+/// 1. Authenticated `release_seq` or `os.release_seq=<N>` inside the signed kernel/UKI descriptor,
 /// 2. Privileged `BOOT_IOC_REGISTER_TRIES` / `boot_state` record for `qualified_id`,
 /// 3. BLS `options` `os.release_seq=<N>`,
 /// 4. `primary_binding_seq` (ONLY supplied for the primary entry `idx == 0`; NEVER inherited onto
@@ -364,11 +364,7 @@ pub fn resolve_candidate_release_seq(
     boot_state: &BootStateStore,
     primary_binding_seq: Option<u64>,
 ) -> Option<u64> {
-    if let Some(uki_cmd) = kdesc.and_then(|k| k.default_cmdline.as_deref())
-        && let Some(raw) = cmdline_param(uki_cmd, "os.release_seq")
-        && let Ok(seq) = raw.trim().parse::<u64>()
-        && seq > 0
-    {
+    if let Some(seq) = kdesc.and_then(|k| k.effective_release_seq()) {
         return Some(seq);
     }
     if let Ok(qid) = entry.effective_qualified_id()
@@ -967,6 +963,7 @@ pub async fn select_boot_attempt_with_fallback<F: Filesystem + ?Sized>(
         trust: effective_trust_owned.as_ref(),
         binding: policy.binding,
         allow_unsigned_kernel: policy.allow_unsigned_kernel,
+        dispatched_kernel_sha384: policy.dispatched_kernel_sha384,
     };
 
     let primary_exhausted_or_bad = boot_ctl
@@ -1076,6 +1073,7 @@ pub async fn select_boot_attempt_with_fallback<F: Filesystem + ?Sized>(
         }
     }
 
+    let boot_state_before_attempt = boot_ctl.boot_state.clone();
     // If there are no alternative verified entries and primary failed crypto verification (not
     // tries exhaustion), surface the exact verification errno (e.g. EACCES) when no fallback
     // candidate exists and primary wasn't exhausted.
@@ -1104,6 +1102,33 @@ pub async fn select_boot_attempt_with_fallback<F: Filesystem + ?Sized>(
         }
     };
 
+    let (chosen_entry, chosen_kernel) = verified_by_qid
+        .remove(&selection.attempt.qualified_id)
+        .ok_or_else(|| {
+            boot_ctl.boot_state = boot_state_before_attempt.clone();
+            Error::because(
+                Errno::EIO,
+                format!(
+                    "selected boot entry '{}' missing verified descriptor",
+                    selection.attempt.qualified_id
+                ),
+            )
+        })?;
+    if let Some(dispatched_sha) = effective_policy.dispatched_kernel_sha384
+        && chosen_kernel.sha384 != dispatched_sha
+    {
+        boot_ctl.boot_state = boot_state_before_attempt;
+        return Err(Error::because(
+            Errno::EXDEV,
+            format!(
+                "selected kernel '{}' sha384 {} does not match Stage 0 dispatched kernel {}",
+                chosen_entry.kernel_path(),
+                chosen_kernel.sha384,
+                dispatched_sha
+            ),
+        ));
+    }
+
     boot_ctl.mark_boot_state_dirty();
     if selection.fallback_used {
         boot_ctl.last_auto_fallback = Some(AutoFallbackNotice {
@@ -1121,17 +1146,6 @@ pub async fn select_boot_attempt_with_fallback<F: Filesystem + ?Sized>(
         boot_ctl.last_auto_fallback = None;
     }
 
-    let (chosen_entry, chosen_kernel) = verified_by_qid
-        .remove(&selection.attempt.qualified_id)
-        .ok_or_else(|| {
-            Error::because(
-                Errno::EIO,
-                format!(
-                    "selected boot entry '{}' missing verified descriptor",
-                    selection.attempt.qualified_id
-                ),
-            )
-        })?;
     Ok((chosen_entry, chosen_kernel, selection))
 }
 
@@ -2405,6 +2419,7 @@ pub(crate) async fn soft_reboot_prepare_with_ctx(
                 cmdline: effective_cmdline,
                 oneshot_used: false,
                 fallback_used: false,
+                release_seq: kdesc.effective_release_seq(),
                 kernel: Some(kdesc.clone()),
             };
 
@@ -2729,6 +2744,7 @@ pub(crate) async fn soft_reboot_prepare_with_ctx(
                 cmdline: locked.effective_cmdline.clone(),
                 oneshot_used: false,
                 fallback_used: false,
+                release_seq: nr_seq,
                 kernel: None,
             };
             let rel_seq = nr_seq.or_else(|| {
@@ -4253,6 +4269,9 @@ mod tests {
             default_cmdline: Some("root=ephemeral init=/usr/bin/init".into()),
             expected_root_sha384: None,
             expected_root_kind: None,
+            release_seq: None,
+            js_glue_path: None,
+            js_glue_sha384: None,
             capabilities: Vec::new(),
         };
         build_locked_boot_policy(&entry, &desc, Vec::new(), "root=ephemeral init=/usr/bin/init")
@@ -5181,6 +5200,9 @@ mod tests {
                 default_cmdline: Some("root=ephemeral init=/usr/bin/init".into()),
                 expected_root_sha384: None,
                 expected_root_kind: None,
+                release_seq: None,
+                js_glue_path: None,
+                js_glue_sha384: None,
                 capabilities: Vec::new(),
             };
             write_vfs_file_ro(
@@ -6265,6 +6287,9 @@ mod tests {
                 default_cmdline: Some("root=ephemeral init=/usr/bin/init".into()),
                 expected_root_sha384: None,
                 expected_root_kind: None,
+                release_seq: None,
+                js_glue_path: None,
+                js_glue_sha384: None,
                 capabilities: Vec::new(),
             };
             write_vfs_file_ro(
@@ -6530,6 +6555,9 @@ mod tests {
                 default_cmdline: Some(cmdline.into()),
                 expected_root_sha384: None,
                 expected_root_kind: None,
+                release_seq: None,
+                js_glue_path: None,
+                js_glue_sha384: None,
                 capabilities: Vec::new(),
             };
             let raw = serde_json::to_vec(&desc).unwrap();
@@ -6555,6 +6583,9 @@ mod tests {
             default_cmdline: None,
             expected_root_sha384: None,
             expected_root_kind: None,
+            release_seq: None,
+            js_glue_path: None,
+            js_glue_sha384: None,
             capabilities: Vec::new(),
         };
         let initrd_raw = serde_json::to_vec(&initrd_desc).unwrap();
@@ -6595,6 +6626,7 @@ mod tests {
             trust: Some(&trust),
             binding: Some(&binding),
             allow_unsigned_kernel: false,
+            dispatched_kernel_sha384: None,
         };
 
         let make_entry = |id: &str, linux: &str, opts: &[&str]| BlsEntry {
