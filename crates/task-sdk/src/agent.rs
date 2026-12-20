@@ -9,10 +9,14 @@ use os_cluster_state::fencing::{
     build_register_node_txn, classify_fenced_publish_result, decode_record, encode_record,
     node_key, node_meta_key, outbox_key, result_key, workload_canceled_key,
 };
+use os_cluster_state::scheduler::{
+    BindingPhase, BindingStatusReport, ScheduledWorkloadSpec, SchedulerController, WorkloadBinding,
+    scheduled_workload_key, workload_binding_key,
+};
 use os_cluster_state::{
     AttemptRecord, CLUSTER_LEASE_MAX_TTL_SECS, CLUSTER_LEASE_MIN_TTL_SECS, ClusterCall,
-    ClusterError, ClusterReply, Compare, CompareOp, CompareTarget, NodeMetaRecord, NodeRecord,
-    OutboxRecord, RangeEnd, ResultRecord, TxnOp, TxnOpReply, WorkloadRecord,
+    ClusterError, ClusterReply, Compare, CompareOp, CompareTarget, NodeCapacity, NodeMetaRecord,
+    NodeRecord, NodeTaint, OutboxRecord, RangeEnd, ResultRecord, TxnOp, TxnOpReply, WorkloadRecord,
 };
 use os_cluster_state::{BoxFuture, ClusterGrant, ClusterStore};
 use serde::{Deserialize, Serialize};
@@ -32,6 +36,14 @@ pub struct KubeletConfig {
     pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub capacity: NodeCapacity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taints: Vec<NodeTaint>,
     pub lease_ttl_secs: u64,
 }
 
@@ -245,6 +257,10 @@ impl<S: ClusterStore> KubeletEngine<S> {
             host_kind: config.host_kind.clone(),
             labels: config.labels.clone(),
             capabilities: config.capabilities.clone(),
+            capacity: config.capacity,
+            region: config.region.clone(),
+            zone: config.zone.clone(),
+            taints: config.taints.clone(),
             enrolled_at: 0,
         };
         meta.validate()?;
@@ -297,6 +313,14 @@ impl<S: ClusterStore> KubeletEngine<S> {
     pub fn update_self_fence_deadline_ms(&mut self, deadline_ms: u64) {
         if let Some(ref mut l) = self.lease {
             l.self_fence_deadline_ms = deadline_ms;
+        }
+    }
+
+    pub fn update_node_mod_revision(&mut self, mod_revision: u64) {
+        if let Some(ref mut l) = self.lease
+            && mod_revision > l.node_mod_revision
+        {
+            l.node_mod_revision = mod_revision;
         }
     }
 
@@ -389,6 +413,10 @@ impl<S: ClusterStore> KubeletEngine<S> {
             host_kind: self.config.host_kind.clone(),
             labels,
             capabilities: self.config.capabilities.clone(),
+            capacity: self.config.capacity,
+            region: self.config.region.clone(),
+            zone: self.config.zone.clone(),
+            taints: self.config.taints.clone(),
             enrolled_at: prev_meta.map_or(now_secs, |m| m.enrolled_at.max(1)),
         };
         let status = if self.draining { "draining" } else { "ready" }.to_string();
@@ -436,7 +464,9 @@ impl<S: ClusterStore> KubeletEngine<S> {
         Ok(state)
     }
 
-    /// Renew the node's `ClusterState` lease using client-monotonic self-fencing.
+    /// Renew the node's `ClusterState` lease using client-monotonic self-fencing, AND refresh
+    /// `/t/<tenant>/nodes/<node_id>` `heartbeat_at` atomically so the scheduler controller sees
+    /// fresh heartbeats and never falsely evicts a live kubelet.
     /// Returns `Ok(true)` if renewed, `Ok(false)` if already self-fenced, or `Err` on failure.
     pub async fn keepalive(
         &mut self,
@@ -450,6 +480,9 @@ impl<S: ClusterStore> KubeletEngine<S> {
             return Ok(false);
         }
         let lease_id = lease.lease_id;
+        let node_generation = lease.node_generation;
+        let node_mod_revision = lease.node_mod_revision;
+        let status = lease.status.clone();
         match self
             .store
             .rpc(
@@ -463,7 +496,64 @@ impl<S: ClusterStore> KubeletEngine<S> {
                 lease.ttl_secs = ttl_secs;
                 lease.self_fence_deadline_ms =
                     compute_self_fence_deadline_ms(send_mono_ms, ttl_secs);
-                Ok(true)
+                // Refresh `heartbeat_at` on the live `NodeRecord` under CAS(ModRevision, Lease).
+                let tenant = self.grant.tenant.clone();
+                let node_k = node_key(&tenant, &self.config.node_id)?;
+                let node = NodeRecord {
+                    node_id: self.config.node_id.clone(),
+                    node_generation,
+                    instance_id: self.config.instance_id.clone(),
+                    lease_id,
+                    status,
+                    heartbeat_at: now_secs,
+                };
+                let hb_call = ClusterCall::Txn {
+                    compare: vec![
+                        Compare {
+                            key: node_k.clone(),
+                            op: CompareOp::Equal,
+                            target: CompareTarget::ModRevision(node_mod_revision),
+                        },
+                        Compare {
+                            key: node_k.clone(),
+                            op: CompareOp::Equal,
+                            target: CompareTarget::Lease(lease_id),
+                        },
+                    ],
+                    success: vec![TxnOp::Put {
+                        key: node_k,
+                        value_b64: encode_record(&node)?,
+                        lease_id,
+                        prev_kv: false,
+                    }],
+                    failure: vec![],
+                };
+                match self.store.rpc(&self.grant, hb_call, now_secs).await {
+                    Ok(ClusterReply::Txn {
+                        revision,
+                        succeeded: true,
+                        ..
+                    }) => {
+                        lease.node_mod_revision = revision;
+                        Ok(true)
+                    }
+                    Ok(ClusterReply::Txn {
+                        succeeded: false, ..
+                    }) => {
+                        lease.self_fence_deadline_ms = 0;
+                        Err(ClusterError::because(
+                            Errno::ESTALE,
+                            "node record superseded during heartbeat renewal",
+                        ))
+                    }
+                    Ok(_) => Err(ClusterError::new(Errno::EIO)),
+                    Err(err) => {
+                        if matches!(err.errno, Errno::ENOENT | Errno::EACCES | Errno::ESTALE) {
+                            lease.self_fence_deadline_ms = 0;
+                        }
+                        Err(err)
+                    }
+                }
             }
             Ok(_) => Err(ClusterError::new(Errno::EIO)),
             Err(err) => {
@@ -541,6 +631,84 @@ impl<S: ClusterStore> KubeletEngine<S> {
         Ok(())
     }
 
+    /// List scheduler-assigned active [`WorkloadBinding`]s targeting this node's exact fenced
+    /// `(node_id, node_generation, lease_id)`. Returns empty when self-fenced or unregistered.
+    pub async fn list_assigned_bindings(
+        &self,
+        now_secs: u64,
+        now_mono_ms: u64,
+    ) -> Result<Vec<WorkloadBinding>, ClusterError>
+    where
+        S: Clone,
+    {
+        if self.is_self_fenced(now_mono_ms) {
+            return Ok(Vec::new());
+        }
+        let Some(ref lease) = self.lease else {
+            return Ok(Vec::new());
+        };
+        let ctrl = SchedulerController::new(self.store.clone(), self.grant.clone());
+        ctrl.list_bound_workloads_for_node(
+            &self.config.node_id,
+            lease.node_generation,
+            lease.lease_id,
+            now_secs,
+        )
+        .await
+    }
+
+    /// Report a fenced pod lifecycle transition (`Running`, `Ready`, `Succeeded`, `Failed`) for a
+    /// scheduler-assigned binding. Fails closed with `ESTALE` when locally self-fenced or when
+    /// superseded by a newer `(schedule_generation, lease_epoch)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn report_assigned_binding_status(
+        &self,
+        namespace: &str,
+        workload_id: &str,
+        schedule_generation: u64,
+        lease_epoch: u64,
+        phase: BindingPhase,
+        ready: bool,
+        pod_ip_v4: Option<String>,
+        pod_ip_v6: Option<String>,
+        now_secs: u64,
+        now_mono_ms: u64,
+    ) -> Result<WorkloadBinding, ClusterError>
+    where
+        S: Clone,
+    {
+        if self.is_self_fenced(now_mono_ms) {
+            return Err(ClusterError::because(
+                Errno::ESTALE,
+                "kubelet node is locally self-fenced",
+            ));
+        }
+        let Some(ref lease) = self.lease else {
+            return Err(ClusterError::because(
+                Errno::ESTALE,
+                "kubelet node has no active lease",
+            ));
+        };
+        let ctrl = SchedulerController::new(self.store.clone(), self.grant.clone());
+        ctrl.report_binding_status(
+            &BindingStatusReport {
+                namespace: namespace.to_string(),
+                workload_id: workload_id.to_string(),
+                node_id: self.config.node_id.clone(),
+                node_generation: lease.node_generation,
+                node_lease_id: lease.lease_id,
+                schedule_generation,
+                lease_epoch,
+                phase,
+                ready,
+                pod_ip_v4,
+                pod_ip_v6,
+            },
+            now_secs,
+        )
+        .await
+    }
+
     /// Claim one eligible pending or orphaned-running workload, run it via `runner`, stage output
     /// via `stager`, and attempt atomic fenced publication (guaranteeing full cleanup on rejection).
     pub async fn poll_and_execute_one<R: SandboxRunner, T: ArtifactStager>(
@@ -582,6 +750,20 @@ impl<S: ClusterStore> KubeletEngine<S> {
         // Best-effort independent outbox sweep: one failing promotion entry backs off per entry
         // and MUST NOT block workload claiming across the tenant.
         let _ = self.retry_pending_promotions(stager, wall_secs()).await;
+        // First check for scheduler-assigned `Bound` task workloads targeting this node's exact
+        // fenced `(node_id, node_generation, lease_id)`.
+        if let Some(report) = self
+            .poll_and_execute_scheduled_one_live(
+                runner,
+                stager,
+                &wall_secs,
+                &mono_ms,
+                &latest_deadline_ms,
+            )
+            .await?
+        {
+            return Ok(Some(report));
+        }
         let Some(claimed) = self.try_claim_next(wall_secs(), pre_mono).await? else {
             return Ok(None);
         };
@@ -596,6 +778,326 @@ impl<S: ClusterStore> KubeletEngine<S> {
             )
             .await?;
         Ok(Some(report))
+    }
+
+    /// Claim and execute one scheduler-assigned `Bound` workload targeting this node's exact
+    /// fenced `(node_id, node_generation, lease_id)`, transitioning `Bound -> Running -> Succeeded|Failed`
+    /// under CAS fencing on `(schedule_generation, lease_epoch)` and live node lease.
+    pub async fn poll_and_execute_scheduled_one_live<R, T, FWall, FMono, FDeadline>(
+        &mut self,
+        runner: &R,
+        stager: &T,
+        wall_secs: &FWall,
+        mono_ms: &FMono,
+        latest_deadline_ms: &FDeadline,
+    ) -> Result<Option<AttemptExecutionReport>, ClusterError>
+    where
+        R: SandboxRunner,
+        T: ArtifactStager,
+        FWall: Fn() -> u64,
+        FMono: Fn() -> u64,
+        FDeadline: Fn() -> Option<u64>,
+    {
+        if let Some(dl) = latest_deadline_ms() {
+            self.update_self_fence_deadline_ms(dl);
+        }
+        if self.draining || self.is_self_fenced(mono_ms()) {
+            return Ok(None);
+        }
+        let Some(lease) = self.lease.clone() else {
+            return Ok(None);
+        };
+        let tenant = self.grant.tenant.clone();
+        let bind_prefix = format!("/t/{tenant}/scheduler/bindings/");
+        let (_, bind_kvs) = os_cluster_state::range::scan_prefix(
+            &self.store,
+            &self.grant,
+            &bind_prefix,
+            256,
+            wall_secs(),
+        )
+        .await?;
+
+        for kv in bind_kvs {
+            let Ok(binding) = decode_record::<WorkloadBinding>(&kv) else {
+                continue;
+            };
+            if binding.tenant != tenant
+                || binding.node_id != self.config.node_id
+                || binding.node_generation != lease.node_generation
+                || binding.node_lease_id != lease.lease_id
+                || binding.phase != BindingPhase::Bound
+            {
+                continue;
+            }
+            let wl_k = scheduled_workload_key(&tenant, &binding.namespace, &binding.workload_id)?;
+            let wl_kv = match self
+                .store
+                .rpc(
+                    &self.grant,
+                    ClusterCall::Range {
+                        key: wl_k,
+                        range_end: RangeEnd::Exact,
+                        revision: 0,
+                        limit: Some(1),
+                        keys_only: false,
+                        count_only: false,
+                    },
+                    wall_secs(),
+                )
+                .await?
+            {
+                ClusterReply::Range { kvs, .. } => kvs.into_iter().next(),
+                _ => None,
+            };
+            let Some(wl_kv) = wl_kv else {
+                continue;
+            };
+            let Ok(spec_rec) = decode_record::<ScheduledWorkloadSpec>(&wl_kv) else {
+                continue;
+            };
+            // Only execute scheduled workloads that declare a runnable task specification.
+            if !spec_rec.labels.contains_key(crate::LABEL_ENTRYPOINT)
+                || !spec_rec.labels.contains_key(crate::LABEL_OUTPUT_REPO)
+            {
+                continue;
+            }
+            let synth_wl = WorkloadRecord {
+                workload_id: spec_rec.workload_id.clone(),
+                image_ref: spec_rec.image_ref.clone(),
+                input_snapshot_ref: spec_rec.labels.get("os.task/input_ref").cloned(),
+                desired_state: "pending".into(),
+                current_attempt: binding.schedule_generation,
+                labels: spec_rec.labels.clone(),
+                created_at: spec_rec.created_at,
+            };
+            let task_spec = match TaskSpec::from_workload_record(&synth_wl) {
+                Ok(ts) => ts,
+                Err(_) => continue,
+            };
+
+            // Atomically transition `Bound -> Running` fenced by node lease & binding mod_revision.
+            let bind_k = workload_binding_key(&tenant, &binding.namespace, &binding.workload_id)?;
+            let node_k = node_key(&tenant, &self.config.node_id)?;
+            let mut running = binding.clone();
+            running.phase = BindingPhase::Running;
+            running.ready = true;
+            running.updated_at = wall_secs();
+
+            let start_reply = self
+                .store
+                .rpc(
+                    &self.grant,
+                    ClusterCall::Txn {
+                        compare: vec![
+                            Compare {
+                                key: node_k.clone(),
+                                op: CompareOp::Equal,
+                                target: CompareTarget::Lease(lease.lease_id),
+                            },
+                            Compare {
+                                key: bind_k.clone(),
+                                op: CompareOp::Equal,
+                                target: CompareTarget::ModRevision(kv.mod_revision),
+                            },
+                        ],
+                        success: vec![TxnOp::Put {
+                            key: bind_k.clone(),
+                            value_b64: encode_record(&running)?,
+                            lease_id: 0,
+                            prev_kv: false,
+                        }],
+                        failure: vec![],
+                    },
+                    wall_secs(),
+                )
+                .await?;
+            let ClusterReply::Txn {
+                revision: running_mod_rev,
+                succeeded: true,
+                ..
+            } = start_reply
+            else {
+                continue;
+            };
+
+            let req = SandboxRunRequest {
+                workload_id: binding.workload_id.clone(),
+                attempt_generation: binding.schedule_generation,
+                node_id: self.config.node_id.clone(),
+                node_generation: lease.node_generation,
+                spec: task_spec,
+            };
+            let outcome = match runner.run_attempt(&req).await {
+                Ok(out) => out,
+                Err(err) => {
+                    runner
+                        .cleanup_attempt(&req.workload_id, req.attempt_generation)
+                        .await;
+                    let mut failed_b = running.clone();
+                    failed_b.phase = BindingPhase::Failed;
+                    failed_b.ready = false;
+                    failed_b.updated_at = wall_secs();
+                    if let Ok(val) = encode_record(&failed_b) {
+                        let _ = self
+                            .store
+                            .rpc(
+                                &self.grant,
+                                ClusterCall::Txn {
+                                    compare: vec![
+                                        Compare {
+                                            key: node_k,
+                                            op: CompareOp::Equal,
+                                            target: CompareTarget::Lease(lease.lease_id),
+                                        },
+                                        Compare {
+                                            key: bind_k.clone(),
+                                            op: CompareOp::Equal,
+                                            target: CompareTarget::ModRevision(running_mod_rev),
+                                        },
+                                    ],
+                                    success: vec![TxnOp::Put {
+                                        key: bind_k,
+                                        value_b64: val,
+                                        lease_id: 0,
+                                        prev_kv: false,
+                                    }],
+                                    failure: vec![],
+                                },
+                                wall_secs(),
+                            )
+                            .await;
+                    }
+                    return Ok(Some(AttemptExecutionReport::AbortedBeforePublish {
+                        workload_id: req.workload_id,
+                        attempt_generation: req.attempt_generation,
+                        errno: err.errno,
+                    }));
+                }
+            };
+
+            let staged = match stager.stage_output(&req, &outcome).await {
+                Ok(st) => st,
+                Err(err) => {
+                    runner
+                        .cleanup_attempt(&req.workload_id, req.attempt_generation)
+                        .await;
+                    return Ok(Some(AttemptExecutionReport::AbortedBeforePublish {
+                        workload_id: req.workload_id,
+                        attempt_generation: req.attempt_generation,
+                        errno: err.errno,
+                    }));
+                }
+            };
+
+            if let Some(dl) = latest_deadline_ms() {
+                self.update_self_fence_deadline_ms(dl);
+            }
+            if self.is_self_fenced(mono_ms()) {
+                if let Some(ref st) = staged {
+                    stager.cleanup_staged(&req, st).await;
+                }
+                runner
+                    .cleanup_attempt(&req.workload_id, req.attempt_generation)
+                    .await;
+                return Ok(Some(AttemptExecutionReport::Rejected {
+                    workload_id: req.workload_id,
+                    attempt_generation: req.attempt_generation,
+                    failure: FencedPublishFailure::NodeFenced,
+                }));
+            }
+
+            let mut terminal = running;
+            terminal.phase = if outcome.exit_code == 0 {
+                BindingPhase::Succeeded
+            } else {
+                BindingPhase::Failed
+            };
+            terminal.ready = false;
+            terminal.updated_at = wall_secs();
+
+            let commit_reply = self
+                .store
+                .rpc(
+                    &self.grant,
+                    ClusterCall::Txn {
+                        compare: vec![
+                            Compare {
+                                key: node_k,
+                                op: CompareOp::Equal,
+                                target: CompareTarget::Lease(lease.lease_id),
+                            },
+                            Compare {
+                                key: bind_k.clone(),
+                                op: CompareOp::Equal,
+                                target: CompareTarget::ModRevision(running_mod_rev),
+                            },
+                        ],
+                        success: vec![TxnOp::Put {
+                            key: bind_k,
+                            value_b64: encode_record(&terminal)?,
+                            lease_id: 0,
+                            prev_kv: false,
+                        }],
+                        failure: vec![],
+                    },
+                    wall_secs(),
+                )
+                .await?;
+
+            match commit_reply {
+                ClusterReply::Txn {
+                    revision,
+                    succeeded: true,
+                    ..
+                } => {
+                    let output_ref = if let Some(ref st) = staged {
+                        match stager.promote_staged(&req, st).await {
+                            Ok(r) => Some(r),
+                            Err(_) => Some(st.output_ref.clone()),
+                        }
+                    } else {
+                        None
+                    };
+                    runner
+                        .cleanup_attempt(&req.workload_id, req.attempt_generation)
+                        .await;
+                    self.completed_attempts = self.completed_attempts.saturating_add(1);
+                    return Ok(Some(AttemptExecutionReport::Published {
+                        workload_id: req.workload_id,
+                        attempt_generation: req.attempt_generation,
+                        revision,
+                        exit_code: outcome.exit_code,
+                        output_ref,
+                    }));
+                }
+                ClusterReply::Txn {
+                    succeeded: false, ..
+                } => {
+                    if let Some(ref st) = staged {
+                        stager.cleanup_staged(&req, st).await;
+                    }
+                    runner
+                        .cleanup_attempt(&req.workload_id, req.attempt_generation)
+                        .await;
+                    return Ok(Some(AttemptExecutionReport::Rejected {
+                        workload_id: req.workload_id,
+                        attempt_generation: req.attempt_generation,
+                        failure: FencedPublishFailure::AttemptStale,
+                    }));
+                }
+                _ => {
+                    if let Some(ref st) = staged {
+                        stager.cleanup_staged(&req, st).await;
+                    }
+                    runner
+                        .cleanup_attempt(&req.workload_id, req.attempt_generation)
+                        .await;
+                    return Err(ClusterError::new(Errno::EIO));
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn finish_promotion<T: ArtifactStager>(

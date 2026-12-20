@@ -8,5 +8,7 @@ publish = false
 [dependencies]
 abi = { package = "os-abi", path = "../abi" }
 base64.workspace = true
+os-net-policy = { path = "../net-policy" }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { workspace = true, default-features = true }

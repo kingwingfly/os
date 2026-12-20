@@ -373,15 +373,56 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     boot_cfg.spawn_console_shell = spawn_console_shell;
     boot_cfg.boot_timeout = Duration::from_secs(boot_timeout_secs);
     let tls_config = parse_cli_tls_config(tls_profile.as_deref(), ca_cert.as_deref())?;
-    boot_cfg.netd = os_native::NativeNetdConfig {
-        policy: net_policy,
-        loopback_test_allowlist: loopback_allowlist,
-        tls_config: tls_config.clone(),
-    };
     let resolved_overlay_token = if overlay_token.is_some() || overlay_token_file.is_some() {
         Some(read_token_arg(overlay_token, overlay_token_file)?)
     } else {
         None
+    };
+    let cluster_dns: Option<Arc<dyn os_native::ClusterDnsResolver>> = match (
+        overlay_url.as_ref(),
+        resolved_overlay_token.as_ref(),
+    ) {
+        (Some(url), Some(tok)) if !overlay_tenant.is_empty() => {
+            let mut client = HttpClusterClient::new(
+                url.clone(),
+                if overlay_cluster.is_empty() {
+                    "default".to_string()
+                } else {
+                    overlay_cluster.clone()
+                },
+                tok.clone(),
+                overlay_instance
+                    .clone()
+                    .unwrap_or_else(|| "os-native".to_string()),
+            );
+            if let Some(ref cfg) = tls_config {
+                client = client.with_tls_config(Arc::clone(cfg));
+            }
+            let grant = os_cluster_state::ClusterGrant {
+                tenant: overlay_tenant.clone(),
+                owner: "os-native-netd".into(),
+                admin: false,
+                scope: abi::auth_v2::RemoteScope::full(),
+            };
+            let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(1_700_000_000)
+            });
+            Some(Arc::new(os_native::ClusterStateDnsResolver::new(
+                Arc::new(client),
+                grant,
+                clock,
+            )))
+        }
+        _ => None,
+    };
+    boot_cfg.netd = os_native::NativeNetdConfig {
+        policy: net_policy,
+        loopback_test_allowlist: loopback_allowlist,
+        tls_config: tls_config.clone(),
+        cluster_dns,
     };
     let cni_attachment = match (&cni_state_dir, &cni_container_id) {
         (Some(dir), Some(cid)) => os_native::NativeCniAttachment::load_nofollow(dir, cid)
@@ -917,6 +958,12 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
             let mut allow_unsigned_dev = false;
             let mut lease_ttl_secs = 15u64;
             let mut labels: BTreeMap<String, String> = BTreeMap::new();
+            let mut cpu_millicores: Option<u64> = None;
+            let mut memory_mib: Option<u64> = None;
+            let mut ephemeral_mib: Option<u64> = None;
+            let mut max_pods: Option<u32> = None;
+            let mut region: Option<String> = None;
+            let mut zone: Option<String> = None;
             let mut ready_file: Option<PathBuf> = None;
             let mut url_override: Option<String> = None;
             let mut tls_profile: Option<String> = None;
@@ -945,6 +992,36 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
                             .ok_or_else(|| format!("invalid --label '{kv}' (expected K=V)"))?;
                         labels.insert(k.to_string(), v.to_string());
                     }
+                    "--cpu-millicores" => {
+                        let v = next_arg(rest, &mut i, "--cpu-millicores")?;
+                        cpu_millicores = Some(
+                            v.parse::<u64>()
+                                .map_err(|_| format!("invalid --cpu-millicores '{v}'"))?,
+                        );
+                    }
+                    "--memory-mib" => {
+                        let v = next_arg(rest, &mut i, "--memory-mib")?;
+                        memory_mib = Some(
+                            v.parse::<u64>()
+                                .map_err(|_| format!("invalid --memory-mib '{v}'"))?,
+                        );
+                    }
+                    "--ephemeral-mib" => {
+                        let v = next_arg(rest, &mut i, "--ephemeral-mib")?;
+                        ephemeral_mib = Some(
+                            v.parse::<u64>()
+                                .map_err(|_| format!("invalid --ephemeral-mib '{v}'"))?,
+                        );
+                    }
+                    "--max-pods" => {
+                        let v = next_arg(rest, &mut i, "--max-pods")?;
+                        max_pods = Some(
+                            v.parse::<u32>()
+                                .map_err(|_| format!("invalid --max-pods '{v}'"))?,
+                        );
+                    }
+                    "--region" => region = Some(next_arg(rest, &mut i, "--region")?),
+                    "--zone" => zone = Some(next_arg(rest, &mut i, "--zone")?),
                     "--ready-file" => {
                         ready_file = Some(PathBuf::from(next_arg(rest, &mut i, "--ready-file")?));
                     }
@@ -969,6 +1046,20 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
             opts.allow_unsigned_dev = allow_unsigned_dev;
             opts.lease_ttl_secs = lease_ttl_secs;
             opts.labels = labels;
+            if let Some(c) = cpu_millicores {
+                opts.capacity.cpu_millicores = c;
+            }
+            if let Some(m) = memory_mib {
+                opts.capacity.memory_bytes = m.saturating_mul(1024 * 1024);
+            }
+            if let Some(e) = ephemeral_mib {
+                opts.capacity.ephemeral_bytes = e.saturating_mul(1024 * 1024);
+            }
+            if let Some(p) = max_pods {
+                opts.capacity.max_pods = p;
+            }
+            opts.region = region;
+            opts.zone = zone;
             opts.ready_file = ready_file;
             opts.tls_config = tls_config;
 

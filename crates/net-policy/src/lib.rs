@@ -4,6 +4,7 @@
 //! Extracted from `crates/abi` (`#118`) so unrelated OS/WASM binaries never carry network firewall
 //! or packet-inspection policy engines.
 
+pub mod cluster_dns;
 pub mod egress;
 pub mod overlay;
 

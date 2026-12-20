@@ -22,6 +22,7 @@ pub mod partition;
 pub mod raw_lba;
 pub mod reencrypt;
 pub mod remote;
+pub mod replication;
 pub use remote::{
     RemoteHeadStore, RemoteHttpReply, RemotePackStore, RemoteVolumeBackend, RemoteVolumeStore,
     RemoteVolumeTransport,
@@ -129,6 +130,18 @@ pub use raw_lba::{
 pub use reencrypt::{
     ReencryptReport, ReencryptedVolumeTree, reencrypt_volume_store, reencrypt_volume_tree,
 };
+pub use replication::{
+    FAILOVER_PROMOTION_VERSION, FailoverPromotionPayload, MAX_REPLICATION_CHUNKS,
+    MemoryRegionReplicaStore, REPLICATION_MANIFEST_VERSION, RegionChunkStore, RegionRole,
+    ReplicaRegionState, ReplicatedSnapshotRef, ReplicationApplyReport, ReplicationChunkEntry,
+    ReplicationChunkKind, ReplicationTrustAnchor, SignedFailoverPromotion,
+    SnapshotReplicationManifest, SnapshotReplicationPayload, WrappedDekMetadata,
+    apply_replicated_snapshot, build_replication_payload_from_cowfs, compute_chunks_merkle_digest,
+    failover_promotion_transcript, plan_incremental_delta, promote_replica_to_primary,
+    replication_manifest_transcript, verify_failover_promotion, verify_replication_manifest,
+};
+#[cfg(any(feature = "signing", test))]
+pub use replication::{sign_failover_promotion, sign_replication_manifest};
 pub use send_recv::{
     FileRefSink, FileRefSource, ReceiveTarget, SliceSource, StreamSink, StreamSource, VecSink,
     receive_snapshot, send_snapshot, send_snapshot_with_crypto,

@@ -602,8 +602,9 @@ impl<S: NetdIo> ClientSession<S> {
                     let _ = self.flush_client_tx();
                     return !self.client_tx.is_empty();
                 }
-                if let Err(fail) =
-                    prevalidate_connect_target(&host, if port == 0 { 80 } else { port })
+                if os_net_policy::cluster_dns::parse_cluster_dns_name(&host).is_none()
+                    && let Err(fail) =
+                        prevalidate_connect_target(&host, if port == 0 { 80 } else { port })
                 {
                     self.enqueue_client_error(fail.errno, fail.kind, fail.message);
                     self.phase = Phase::DrainingClient;

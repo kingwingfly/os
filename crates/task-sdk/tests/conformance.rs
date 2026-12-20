@@ -217,6 +217,10 @@ fn kb01_task_spec_codec_and_guest_confinement() {
         host_kind: "os-native".into(),
         labels: BTreeMap::new(),
         capabilities: vec!["wasix".into()],
+        capacity: os_cluster_state::NodeCapacity::default(),
+        region: None,
+        zone: None,
+        taints: Vec::new(),
         enrolled_at: 1000,
     };
     let meta_browser = NodeMetaRecord {
@@ -270,6 +274,10 @@ fn kb01_kubelet_engine_failover_reclaim_stale_cleanup_and_map_reduce() {
             instance_id: "inst-a".into(),
             labels: BTreeMap::new(),
             capabilities: vec!["wasix".into()],
+            capacity: Default::default(),
+            region: None,
+            zone: None,
+            taints: Vec::new(),
             lease_ttl_secs: 10,
         },
     )
@@ -283,6 +291,10 @@ fn kb01_kubelet_engine_failover_reclaim_stale_cleanup_and_map_reduce() {
             instance_id: "inst-b".into(),
             labels: BTreeMap::new(),
             capabilities: vec!["wasix".into()],
+            capacity: Default::default(),
+            region: None,
+            zone: None,
+            taints: Vec::new(),
             lease_ttl_secs: 60,
         },
     )
@@ -445,6 +457,10 @@ fn kb01_live_post_execution_self_fence_aborts_before_staging() {
             instance_id: "inst-slow".into(),
             labels: BTreeMap::new(),
             capabilities: vec!["wasix".into()],
+            capacity: Default::default(),
+            region: None,
+            zone: None,
+            taints: Vec::new(),
             lease_ttl_secs: 6,
         },
     )
@@ -619,6 +635,10 @@ fn exercise_lost_reply(commit: bool, fail_promotion: bool, referenced: bool) {
         host_kind: "os-native".into(),
         labels: BTreeMap::new(),
         capabilities: vec![],
+        capacity: Default::default(),
+        region: None,
+        zone: None,
+        taints: Vec::new(),
         lease_ttl_secs: 60,
     };
     let spec: TaskSpec = serde_json::from_value(serde_json::json!({
@@ -740,6 +760,10 @@ fn workload_and_node_scans_reach_past_first_page() {
             host_kind: "os-native".into(),
             labels: BTreeMap::new(),
             capabilities: vec![],
+            capacity: Default::default(),
+            region: None,
+            zone: None,
+            taints: Vec::new(),
             lease_ttl_secs: 60,
         },
     )
@@ -825,6 +849,10 @@ fn runner_and_staging_failures_are_reclaimable_under_the_same_live_lease() {
                 instance_id: "inst".into(),
                 labels: BTreeMap::new(),
                 capabilities: vec![],
+                capacity: Default::default(),
+                region: None,
+                zone: None,
+                taints: Vec::new(),
                 lease_ttl_secs: 60,
             },
         )
@@ -974,6 +1002,10 @@ fn failed_promotion_outbox_backs_off_and_does_not_halt_tenant_scheduling() {
             instance_id: "inst".into(),
             labels: BTreeMap::new(),
             capabilities: vec![],
+            capacity: Default::default(),
+            region: None,
+            zone: None,
+            taints: Vec::new(),
             lease_ttl_secs: 60,
         },
     )
@@ -1019,4 +1051,104 @@ fn failed_promotion_outbox_backs_off_and_does_not_halt_tenant_scheduling() {
     let summary = block_on(engine.retry_pending_promotions(&stager, 105)).unwrap();
     assert_eq!(summary.deferred, 1);
     assert_eq!(stager.outbox_calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn kubelet_claims_fenced_scheduler_bindings_and_enforces_local_self_fence() {
+    use os_cluster_state::scheduler::{
+        BindingPhase, ScheduledWorkloadSpec, SchedulerController,
+    };
+    use os_cluster_state::{NodeCapacity, ResourceRequests};
+
+    let store = SharedMemStore(Arc::new(MemoryClusterStore::new("prod")));
+    let mut kubelet = KubeletEngine::new(
+        store.clone(),
+        node_grant("node-1"),
+        KubeletConfig {
+            node_id: "node-1".into(),
+            host_kind: "os-native".into(),
+            instance_id: "inst-1".into(),
+            labels: BTreeMap::from([("tier".into(), "app".into())]),
+            capabilities: vec!["wasix".into()],
+            capacity: NodeCapacity {
+                cpu_millicores: 2000,
+                memory_bytes: 2 * 1024 * 1024 * 1024,
+                ephemeral_bytes: 1024 * 1024 * 1024,
+                max_pods: 4,
+            },
+            region: Some("us-east-1".into()),
+            zone: Some("us-east-1a".into()),
+            taints: Vec::new(),
+            lease_ttl_secs: 20,
+        },
+    )
+    .unwrap();
+    let lease = block_on(kubelet.register(1000, 1000)).unwrap();
+
+    let ctrl = SchedulerController::new(store.clone(), admin_grant());
+    let spec = ScheduledWorkloadSpec {
+        tenant: "u0".into(),
+        namespace: "prod".into(),
+        workload_id: "svc-pod-1".into(),
+        org_id: None,
+        project_id: None,
+        image_ref: "oci:apps/web@sha256:00".into(),
+        labels: BTreeMap::from([("app".into(), "web".into())]),
+        requests: ResourceRequests {
+            cpu_millicores: 500,
+            memory_bytes: 256 * 1024 * 1024,
+            ephemeral_bytes: 0,
+        },
+        node_selector: BTreeMap::from([("tier".into(), "app".into())]),
+        tolerations: Vec::new(),
+        anti_affinity: Vec::new(),
+        topology_spread: Vec::new(),
+        ports: vec![8080],
+        desired_state: "pending".into(),
+        created_at: 1001,
+    };
+    block_on(ctrl.submit_workload(&spec, 1001)).unwrap();
+    let rec = block_on(ctrl.reconcile_once(1001)).unwrap();
+    assert_eq!(rec.bound, vec![("prod/svc-pod-1".into(), "node-1".into(), 1)]);
+
+    // Before self-fence deadline: kubelet discovers assigned binding and reports Running + Ready.
+    let assigned = block_on(kubelet.list_assigned_bindings(1002, 2000)).unwrap();
+    assert_eq!(assigned.len(), 1);
+    let b = &assigned[0];
+    let updated = block_on(kubelet.report_assigned_binding_status(
+        &b.namespace,
+        &b.workload_id,
+        b.schedule_generation,
+        b.lease_epoch,
+        BindingPhase::Running,
+        true,
+        Some("10.64.2.5".into()),
+        None,
+        1002,
+        2000,
+    ))
+    .unwrap();
+    assert!(updated.ready);
+
+    // Past local self-fence deadline: kubelet refuses to list or report status (ESTALE)!
+    let past_fence_ms = lease.self_fence_deadline_ms + 1;
+    assert!(
+        block_on(kubelet.list_assigned_bindings(1015, past_fence_ms))
+            .unwrap()
+            .is_empty()
+    );
+    let err = block_on(kubelet.report_assigned_binding_status(
+        &b.namespace,
+        &b.workload_id,
+        b.schedule_generation,
+        b.lease_epoch,
+        BindingPhase::Succeeded,
+        false,
+        None,
+        None,
+        1015,
+        past_fence_ms,
+    ))
+    .unwrap_err();
+    assert_eq!(err.errno, abi::Errno::ESTALE);
 }

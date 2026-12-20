@@ -4,8 +4,8 @@ use abi::auth_v2::RemoteScope;
 use os_cluster_state::{
     AttemptRecord, CLUSTER_MAX_KEYS_PER_LEASE, CLUSTER_TXN_MAX_COMPARES, CLUSTER_TXN_MAX_OPS,
     CLUSTER_VALUE_MAX_BYTES, ClusterCall, ClusterReply, Compare, CompareOp, CompareTarget,
-    NodeMetaRecord, NodeRecord, OutboxRecord, RangeEnd, ResultRecord, TxnOp, TxnOpReply,
-    WatchEventType, WorkloadRecord, encode_value_b64,
+    NodeCapacity, NodeMetaRecord, NodeRecord, OutboxRecord, RangeEnd, ResultRecord, TxnOp,
+    TxnOpReply, WatchEventType, WorkloadRecord, encode_value_b64,
 };
 use abi::contract::Boundary;
 use os_cluster_state::fencing::{
@@ -545,6 +545,10 @@ fn cs06_fenced_node_attempt_cancel_and_publish_lifecycle() {
         host_kind: "os-native".into(),
         labels: BTreeMap::new(),
         capabilities: vec!["wasix".into()],
+        capacity: NodeCapacity::default(),
+        region: None,
+        zone: None,
+        taints: Vec::new(),
         enrolled_at: 100,
     };
     let node_a1 = NodeRecord {
@@ -576,6 +580,10 @@ fn cs06_fenced_node_attempt_cancel_and_publish_lifecycle() {
         host_kind: "container".into(),
         labels: BTreeMap::new(),
         capabilities: vec!["wasix".into()],
+        capacity: NodeCapacity::default(),
+        region: None,
+        zone: None,
+        taints: Vec::new(),
         enrolled_at: 100,
     };
     let node_b1 = NodeRecord {
@@ -1723,6 +1731,10 @@ fn cs08_reclaim_attempt_refuses_live_node_and_single_winner_after_lease_expiry()
             host_kind: "os-native".into(),
             labels: BTreeMap::new(),
             capabilities: vec!["wasix".into()],
+            capacity: NodeCapacity::default(),
+            region: None,
+            zone: None,
+            taints: Vec::new(),
             enrolled_at: now,
         };
         let node = NodeRecord {

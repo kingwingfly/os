@@ -1011,3 +1011,134 @@ async fn lease_keeper_propagates_non_not_found_delete_interface_error_and_retrie
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn cni_plugin_resolves_tenant_cluster_dns_and_vip_endpoints() {
+    use os_cluster_state::discovery::{
+        DnsRecordType, ServiceDiscovery, ServicePort, ServiceProtocol, ServiceSpec, ServiceType,
+    };
+    use os_cluster_state::scheduler::{
+        BindingPhase, BindingStatusReport, NodeRegistrationSpec, ScheduledWorkloadSpec,
+        SchedulerController,
+    };
+    use os_cluster_state::{NodeCapacity, ResourceRequests};
+    use std::collections::BTreeMap;
+    use std::net::IpAddr;
+
+    let store = Arc::new(MemoryClusterStore::new("default"));
+    let admin = ClusterGrant {
+        tenant: "u1000".into(),
+        owner: "ctrl".into(),
+        admin: true,
+        scope: RemoteScope::full(),
+    };
+    let ctrl = SchedulerController::new(Arc::clone(&store), admin.clone());
+    let disc = ServiceDiscovery::new(Arc::clone(&store), admin.clone());
+
+    let (_, node, _) = ctrl
+        .register_node(
+            &NodeRegistrationSpec {
+                node_id: "node-a".into(),
+                host_kind: "os-native".into(),
+                instance_id: "inst-a".into(),
+                capacity: NodeCapacity {
+                    cpu_millicores: 2000,
+                    memory_bytes: 2 * 1024 * 1024 * 1024,
+                    ephemeral_bytes: 1024 * 1024 * 1024,
+                    max_pods: 8,
+                },
+                labels: BTreeMap::new(),
+                capabilities: vec!["wasix".into()],
+                region: Some("us-east-1".into()),
+                zone: Some("us-east-1a".into()),
+                taints: Vec::new(),
+                lease_ttl_secs: 60,
+            },
+            1000,
+        )
+        .await
+        .unwrap();
+
+    ctrl.submit_workload(
+        &ScheduledWorkloadSpec {
+            tenant: "u1000".into(),
+            namespace: "prod".into(),
+            workload_id: "cache-0".into(),
+            org_id: None,
+            project_id: None,
+            image_ref: "oci:apps/cache@sha256:00".into(),
+            labels: BTreeMap::from([("app".into(), "cache".into())]),
+            requests: ResourceRequests {
+                cpu_millicores: 250,
+                memory_bytes: 64 * 1024 * 1024,
+                ephemeral_bytes: 0,
+            },
+            node_selector: BTreeMap::new(),
+            tolerations: Vec::new(),
+            anti_affinity: Vec::new(),
+            topology_spread: Vec::new(),
+            ports: vec![6379],
+            desired_state: "pending".into(),
+            created_at: 1001,
+        },
+        1001,
+    )
+    .await
+    .unwrap();
+    ctrl.reconcile_once(1001).await.unwrap();
+    let b = &ctrl
+        .list_bound_workloads_for_node("node-a", node.node_generation, node.lease_id, 1002)
+        .await
+        .unwrap()[0];
+    ctrl.report_binding_status(
+        &BindingStatusReport {
+            namespace: "prod".into(),
+            workload_id: "cache-0".into(),
+            node_id: "node-a".into(),
+            node_generation: node.node_generation,
+            node_lease_id: node.lease_id,
+            schedule_generation: b.schedule_generation,
+            lease_epoch: b.lease_epoch,
+            phase: BindingPhase::Running,
+            ready: true,
+            pod_ip_v4: Some("10.65.0.10".into()),
+            pod_ip_v6: None,
+        },
+        1002,
+    )
+    .await
+    .unwrap();
+
+    let svc = disc
+        .create_service(
+            &ServiceSpec {
+                tenant: "u1000".into(),
+                namespace: "prod".into(),
+                name: "cache".into(),
+                service_type: ServiceType::ClusterIp,
+                selector: BTreeMap::from([("app".into(), "cache".into())]),
+                ports: vec![ServicePort {
+                    name: "redis".into(),
+                    protocol: ServiceProtocol::Tcp,
+                    port: 6379,
+                    target_port: 6379,
+                }],
+            },
+            1003,
+        )
+        .await
+        .unwrap();
+    disc.reconcile_all_services(1003).await.unwrap();
+
+    let plugin = OsCniPlugin::new(Arc::clone(&store), admin).with_clock(Arc::new(|| 1004));
+    let dns = plugin
+        .resolve_service_dns("cache.prod.svc.cluster.local", DnsRecordType::A)
+        .await
+        .unwrap();
+    assert_eq!(dns.a, vec![svc.cluster_ip_v4.clone().unwrap()]);
+    let vip: IpAddr = svc.cluster_ip_v4.unwrap().parse().unwrap();
+    let (resolved_svc, eps) = plugin.lookup_service_vip(vip).await.unwrap().unwrap();
+    assert_eq!(resolved_svc.name, "cache");
+    assert_eq!(eps.len(), 1);
+    assert_eq!(eps[0].ip_v4.as_deref(), Some("10.65.0.10"));
+}
