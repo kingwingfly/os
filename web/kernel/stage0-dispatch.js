@@ -874,27 +874,32 @@ export async function dispatchStage0MultiKernel({
     Number(activeSecurityState?.min_release_seq ?? 0),
   );
   const incomingReleaseSeq = release ? extractReleaseSeq(release) : null;
+  // Allow verifying a blocked default bundled entry when dual-PQC trust + release are present
+  // and either `release.release_seq` is strictly newer OR unsequenced (so descriptor-only
+  // `effectiveKernelReleaseSeq` is checked consistently with Rust).
   const eligibleForSignedUpgradeRefresh = primaryBlocked
     && primaryIsDefaultBundled
     && Boolean(activeTrust && release)
-    && canRefreshExhaustedEntryForSignedUpgrade(state, primaryQid, incomingReleaseSeq, preCheckMinSeq);
+    && (
+      incomingReleaseSeq === null
+      || canRefreshExhaustedEntryForSignedUpgrade(state, primaryQid, incomingReleaseSeq, preCheckMinSeq)
+    );
 
   if (!primaryBlocked || eligibleForSignedUpgradeRefresh) {
     let refreshedBeforeInstantiate = false;
+    let verifiedPrimary = null;
     try {
-      let verified;
-      let instance;
+      verifiedPrimary = await tryVerifyCandidate(selectedEntry, primaryIsDefaultBundled);
       if (eligibleForSignedUpgradeRefresh) {
-        verified = await tryVerifyCandidate(selectedEntry, primaryIsDefaultBundled);
         const postVerifyMinSeq = Math.max(
           Number(activeTrust?.min_release_seq ?? 0),
           Number(activeSecurityState?.min_release_seq ?? 0),
         );
-        const verifiedSeq = effectiveKernelReleaseSeq(verified.descriptor) ?? incomingReleaseSeq;
+        const verifiedSeq = effectiveKernelReleaseSeq(verifiedPrimary.descriptor) ?? incomingReleaseSeq;
         if (
           !activeTrust
-          || !verified.signers
-          || verified.location?.kind !== 'bundled'
+          || !verifiedPrimary.signers
+          || verifiedPrimary.location?.kind !== 'bundled'
           || !canRefreshExhaustedEntryForSignedUpgrade(state, primaryQid, verifiedSeq, postVerifyMinSeq)
         ) {
           throw stage0Error('Primary boot entry tries exhausted (marked bad).', {
@@ -914,20 +919,18 @@ export async function dispatchStage0MultiKernel({
         if (refreshed.refreshed && typeof persistBootState === 'function') {
           await persistBootState(state);
         }
-        instance = await instantiateVerifiedKernelModule({
-          verified,
-          currentActive,
-          kernelId,
-          instantiateKernel,
-        });
-      } else {
-        ({ verified, instance } = await tryVerifyAndInstantiate(selectedEntry, primaryIsDefaultBundled));
       }
+      const instance = await instantiateVerifiedKernelModule({
+        verified: verifiedPrimary,
+        currentActive,
+        kernelId,
+        instantiateKernel,
+      });
       return {
         ok: true,
         entry: selectedEntry,
         qualifiedId: primaryQid,
-        verified,
+        verified: verifiedPrimary,
         instance,
         fallbackUsed: false,
         fallbackFrom: null,
@@ -948,7 +951,8 @@ export async function dispatchStage0MultiKernel({
         };
       }
       if (!primaryBlocked || refreshedBeforeInstantiate) {
-        const trackedSeq = resolveCandidateReleaseSeq(selectedEntry, null, state, null);
+        const authenticatedSeq = verifiedPrimary?.signers ? verifiedPrimary.releaseSeq : null;
+        const trackedSeq = authenticatedSeq ?? resolveCandidateReleaseSeq(selectedEntry, null, state, null);
         state = recordUnblessedBootFailure(state, primaryQid, trackedSeq, nowSec);
       } else if (state.entries[primaryQid]) {
         state.entries[primaryQid].status = 'bad';

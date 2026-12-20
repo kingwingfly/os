@@ -1047,10 +1047,6 @@ impl<'a> AuthenticatedEspUpgrade<'a> {
             initramfs_sig,
         })
     }
-
-    pub(crate) fn kernel_raw(&self) -> &'a [u8] {
-        self.kernel_raw
-    }
 }
 
 /// Signed kernel and initramfs artifacts optionally seeded into a freshly created ESP volume

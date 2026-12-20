@@ -77,13 +77,35 @@ thread_local! {
     static TRUST: RefCell<LoadedTrust> = RefCell::new(LoadedTrust::default());
     static BOOT_FILES_CACHE: RefCell<BTreeMap<(String, String), CachedBootFiles>> = const { RefCell::new(BTreeMap::new()) };
     static KERNEL_SIDECAR_CACHE: RefCell<BTreeMap<(String, String), CachedKernelSidecar>> = const { RefCell::new(BTreeMap::new()) };
-    static STAGED_DEFAULT_CACHE: RefCell<BTreeMap<String, String>> = const { RefCell::new(BTreeMap::new()) };
+    static STAGED_DEFAULT_CACHE: RefCell<BTreeSet<(String, String)>> = const { RefCell::new(BTreeSet::new()) };
+    static CURRENT_STAGED_DEFAULT: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
 }
 
 fn clear_verified_meta_caches() {
     BOOT_FILES_CACHE.with(|c| c.borrow_mut().clear());
     KERNEL_SIDECAR_CACHE.with(|c| c.borrow_mut().clear());
     STAGED_DEFAULT_CACHE.with(|c| c.borrow_mut().clear());
+    CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = None);
+}
+
+fn is_verified_staged_boot_pin(id: &str) -> bool {
+    let active_pin = TRUST.with(|t| t.borrow().pin.clone());
+    let Some(pin) = active_pin else {
+        return false;
+    };
+    CURRENT_STAGED_DEFAULT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|(cached_pin, cached_id)| cached_pin == &pin && cached_id == id)
+    })
+}
+
+/// Refresh the isolate's currently verified staged-`ASSETS` boot release pointer for `X-OS-Release`
+/// requests on fresh deployments before any authority release has been activated.
+pub async fn refresh_staged_default(env: &Env) {
+    if resolve_staged_default(env).await.is_err() {
+        CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = None);
+    }
 }
 
 /// Append `chunk` into `out`, failing closed with `Errno::E2BIG` BEFORE allocating past `max_bytes`.
@@ -417,9 +439,22 @@ pub fn select(db: &mut Db, id: Option<&str>) -> Result<()> {
         return Ok(());
     }
     os_image::unhex::<48>(id).map_err(invalid)?;
-    let row = stored(db, id)
-        .filter(|row| row.state == "verified" && row.approved != 0)
-        .ok_or(Errno::ESTALE)?;
+    let existing = stored(db, id);
+    let Some(row) = existing else {
+        // On a fresh deployment with no authority-activated release (`system.active` absent and no
+        // staged/unapproved `system_releases` row for `id`), allow the verified staged `ASSETS`
+        // boot release ID carried in `X-OS-Release` without mounting an unapproved image onto the
+        // authority filesystem. Any unknown, unverified, or authority-managed release still fails
+        // closed with `ESTALE`.
+        if db.meta("system.active").is_none() && is_verified_staged_boot_pin(id) {
+            db.image = None;
+            return Ok(());
+        }
+        return Err(Errno::ESTALE.into());
+    };
+    if row.state != "verified" || row.approved == 0 {
+        return Err(Errno::ESTALE.into());
+    }
     let view = verified(&row)?;
     let mut entries = BTreeMap::new();
     for (index, entry) in view.composition.entries.values().enumerate() {
@@ -549,8 +584,14 @@ async fn metadata(env: &Env, path: &str) -> Result<String> {
         .fetch_request(Request::new(&format!("https://assets{path}"), Method::Get).map_err(io)?)
         .await
         .map_err(io)?;
-    if response.status_code() != 200 {
+    if response.status_code() == 404 {
         return Err(Errno::ENOENT.into());
+    }
+    if response.status_code() != 200 {
+        return Err(Error::because(
+            Errno::EIO,
+            format!("asset {path} returned HTTP {}", response.status_code()),
+        ));
     }
     let bytes = read_response_bounded(&mut response, os_image::MANIFEST_MAX).await?;
     String::from_utf8(bytes).map_err(invalid)
@@ -1251,21 +1292,30 @@ fn apply_staged_default_to_boot_entry(
 async fn resolve_staged_default(env: &Env) -> worker::Result<StagedDefaultResolution> {
     configure(env).await?;
     let Some(pin) = TRUST.with(|t| t.borrow().pin.clone()) else {
+        CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = None);
         return Ok(StagedDefaultResolution::Absent);
     };
-    if let Some(cached_id) = STAGED_DEFAULT_CACHE.with(|c| c.borrow().get(&pin).cloned()) {
-        return Ok(StagedDefaultResolution::Verified(cached_id));
-    }
+    // Always read the mutable `/boot/release.json` pointer before checking the verification cache
+    // so asset restaging or pointer invalidation under the same trust pin is observed immediately.
     let release_text = match metadata(env, "/boot/release.json").await {
         Ok(text) => text,
-        Err(e) if e.errno == Errno::ENOENT => return Ok(StagedDefaultResolution::Absent),
+        Err(e) if e.errno == Errno::ENOENT => {
+            CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = None);
+            return Ok(StagedDefaultResolution::Absent);
+        }
         Err(e) => {
+            CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = None);
             worker::console_error!("staged /boot/release.json fetch failed: {e}");
             return Ok(StagedDefaultResolution::Invalid);
         }
     };
+    let id = os_image::digest(release_text.as_bytes());
+    let cache_key = (pin.clone(), id.clone());
+    if STAGED_DEFAULT_CACHE.with(|c| c.borrow().contains(&cache_key)) {
+        CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = Some(cache_key));
+        return Ok(StagedDefaultResolution::Verified(id));
+    }
     let verified: Result<(String, CachedBootFiles, CachedKernelSidecar)> = async {
-        let id = os_image::digest(release_text.as_bytes());
         let manifest_text = metadata(env, &format!("/boot/releases/{id}/manifest.json")).await?;
         if manifest_text.as_bytes() != release_text.as_bytes() {
             return Err(invalid("staged release manifest mismatch"));
@@ -1296,31 +1346,34 @@ async fn resolve_staged_default(env: &Env) -> worker::Result<StagedDefaultResolu
     }
     .await;
     match verified {
-        Ok((id, boot_files, sidecar)) => {
+        Ok((verified_id, boot_files, sidecar)) => {
+            let key = (pin.clone(), verified_id.clone());
             STAGED_DEFAULT_CACHE.with(|c| {
-                let mut map = c.borrow_mut();
-                if map.len() >= VERIFIED_META_CACHE_MAX {
-                    map.clear();
+                let mut set = c.borrow_mut();
+                if set.len() >= VERIFIED_META_CACHE_MAX {
+                    set.clear();
                 }
-                map.insert(pin.clone(), id.clone());
+                set.insert(key.clone());
             });
+            CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = Some(key));
             BOOT_FILES_CACHE.with(|c| {
                 let mut map = c.borrow_mut();
                 if map.len() >= VERIFIED_META_CACHE_MAX {
                     map.clear();
                 }
-                map.insert((pin.clone(), id.clone()), boot_files);
+                map.insert((pin.clone(), verified_id.clone()), boot_files);
             });
             KERNEL_SIDECAR_CACHE.with(|c| {
                 let mut map = c.borrow_mut();
                 if map.len() >= VERIFIED_META_CACHE_MAX {
                     map.clear();
                 }
-                map.insert((pin, id.clone()), sidecar);
+                map.insert((pin, verified_id.clone()), sidecar);
             });
-            Ok(StagedDefaultResolution::Verified(id))
+            Ok(StagedDefaultResolution::Verified(verified_id))
         }
         Err(e) => {
+            CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = None);
             worker::console_error!("staged /boot/release.json verification failed: {e}");
             Ok(StagedDefaultResolution::Invalid)
         }
@@ -2427,5 +2480,54 @@ mod tests {
 
         // 6. Empty/unpinned default Trust rejects any staged bundle.
         assert!(verify_staged_default_bundle(&valid, &Trust::default(), now).is_err());
+    }
+
+    #[test]
+    fn select_allows_verified_staged_boot_pin_only_when_no_authority_release_exists() {
+        let (_bundle, trust) = test_dual_signer(0x58);
+        let raw_trust = serde_json::to_vec(&trust).unwrap();
+        let pin = os_image::sha384_hex(&raw_trust);
+        let staged_id = os_image::digest(b"verified-staged-boot-release");
+        let other_id = os_image::digest(b"other-unverified-release");
+
+        TRUST.with(|t| {
+            *t.borrow_mut() = LoadedTrust {
+                pin: Some(pin.clone()),
+                raw_bytes: raw_trust,
+                trust,
+            };
+        });
+        CURRENT_STAGED_DEFAULT.with(|c| *c.borrow_mut() = Some((pin.clone(), staged_id.clone())));
+
+        let mut db = Db::test_authority();
+        db.run(
+            "CREATE TABLE IF NOT EXISTS system_releases(id TEXT PRIMARY KEY, ordinal INTEGER UNIQUE NOT NULL, package TEXT NOT NULL, state TEXT NOT NULL, ticket TEXT, expires INTEGER NOT NULL, approved INTEGER NOT NULL DEFAULT 0, pending TEXT)",
+            vec![],
+        );
+        // 1. Fresh authority (`system.active` absent, no `system_releases` row): verified staged
+        //    boot pin succeeds without mounting an unapproved image (`db.image` remains `None`).
+        select(&mut db, Some(&staged_id))
+            .expect("verified staged boot pin must be accepted on fresh authority");
+        assert!(db.image.is_none());
+
+        // 2. Arbitrary / unverified 96-hex ID still fails closed with ESTALE.
+        assert_eq!(select(&mut db, Some(&other_id)).unwrap_err().errno, Errno::ESTALE);
+
+        // 3. Unapproved row in `system_releases` for the SAME ID MUST fail closed with ESTALE
+        //    (never weakening the authority approval requirement).
+        db.run(
+            "INSERT INTO system_releases(id,ordinal,package,state,ticket,expires,approved) VALUES(?,1,'{}','staging',NULL,0,0)",
+            vec![text(&staged_id)],
+        );
+        assert_eq!(select(&mut db, Some(&staged_id)).unwrap_err().errno, Errno::ESTALE);
+        db.run("DELETE FROM system_releases WHERE id=?", vec![text(&staged_id)]);
+
+        // 4. Once `system.active` is explicitly set, staged boot pin MUST NOT bypass ESTALE.
+        db.set_meta("system.active", &other_id);
+        assert_eq!(select(&mut db, Some(&staged_id)).unwrap_err().errno, Errno::ESTALE);
+
+        // Clean up thread-local state so other tests remain isolated.
+        TRUST.with(|t| *t.borrow_mut() = LoadedTrust::default());
+        clear_verified_meta_caches();
     }
 }

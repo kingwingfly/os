@@ -1116,7 +1116,10 @@ pub async fn select_boot_attempt_with_fallback<F: Filesystem + ?Sized>(
                 // `release_seq` (signed UKI `default_cmdline`, `boot_state`, or BLS `options`) and
                 // fail closed when `effective_min_release_seq > 0` and their `release_seq` is
                 // absent or below the floor!
-                let bundled_matches_primary_binding = is_primary
+                let pinned_primary_desc = is_primary
+                    && (effective_policy.dispatched_kernel_sha384.is_none()
+                        || entry.kernel_path() == abi::boot::BOOT_DEFAULT_KERNEL_PATH);
+                let bundled_matches_primary_binding = pinned_primary_desc
                     && abi::boot::is_bundled_kernel_wasm_path(&kdesc.wasm_path)
                     && effective_policy
                         .binding

@@ -1350,4 +1350,91 @@ test('Stage 0 signed default release upgrade refreshes exhausted prior-version t
   assert.equal(persisted.entries['local:os-local.conf'].status, 'unblessed');
   assert.equal(persisted.entries['local:os-local.conf'].tries_left, 3);
   assert.equal(persisted.entries['local:os-local.conf'].release_seq, 2);
+
+  // 7. Codex P1 regression: 3 instantiation traps on an initially untracked signed release MUST
+  //    record its authenticated release_seq and exhaust strictly after 3 attempts (attempt 4 MUST
+  //    NOT treat the same release as an upgrade and grant 3 more tries!).
+  let untrackedState = {
+    version: 1,
+    next_attempt_id: 1,
+    active_attempt: null,
+    entries: {},
+  };
+  let instantiateCalls = 0;
+  for (let i = 1; i <= 4; i += 1) {
+    const attemptRes = await dispatchStage0MultiKernel({
+      selectedEntry: relV2.entry,
+      allEntries: [relV2.entry],
+      explicitSelection: false,
+      bootState: untrackedState,
+      securityState: { version: 1, min_release_seq: 1, revoked_keys: [] },
+      trust,
+      release: relV2.release,
+      pqc,
+      readKernelBundle: async () => relV2.bundle,
+      bundledWasmBytes: wasmV2,
+      bundledJsBytes: glueBytes,
+      bundledWasmPinSha384: wasmV2Sha,
+      instantiateKernel: async () => {
+        instantiateCalls += 1;
+        throw new Error('simulated instantiation trap');
+      },
+      persistBootState: async next => { untrackedState = next; },
+      nowSec: 1_700_000_200 + i,
+    });
+    assert.equal(attemptRes.ok, false);
+    assert.equal(untrackedState.entries['local:os-local.conf'].release_seq, 2);
+  }
+  assert.equal(instantiateCalls, 3, 'exhausted signed release must NEVER get a second set of 3 tries');
+  assert.equal(untrackedState.entries['local:os-local.conf'].status, 'bad');
+  assert.equal(untrackedState.entries['local:os-local.conf'].tries_left, 0);
+
+  // 8. Codex P2 regression: Descriptor-only release_seq (with unsequenced manifest and floor 0)
+  //    MUST refresh exhausted prior-version tries consistently with Rust selection!
+  const { trust: trustFloor0 } = makeTrustV3({
+    epoch: 1,
+    minReleaseSeq: 0,
+    rootMldsa: [ROOT_ML_1],
+    rootSlh: [ROOT_SLH_1],
+    releaseKeys: [REL_KEY_A],
+    releaseSlhKeys: [REL_SLH_A],
+  });
+  const unseqManifestRelease = { ...relV2.release };
+  delete unseqManifestRelease.release_seq;
+  let descOnlyState = {
+    version: 1,
+    next_attempt_id: 5,
+    active_attempt: null,
+    entries: {
+      'local:os-local.conf': {
+        qualified_id: 'local:os-local.conf',
+        tries_left: 0,
+        tries_done: 3,
+        status: 'bad',
+        release_seq: 1,
+        last_attempt_id: 4,
+        updated_at_sec: 1_700_000_000,
+      },
+    },
+  };
+  const descOnlyRes = await dispatchStage0MultiKernel({
+    selectedEntry: relV2.entry,
+    allEntries: [relV2.entry],
+    explicitSelection: false,
+    bootState: descOnlyState,
+    securityState: { version: 1, min_release_seq: 0, revoked_keys: [] },
+    trust: trustFloor0,
+    release: unseqManifestRelease,
+    pqc,
+    readKernelBundle: async () => relV2.bundle,
+    bundledWasmBytes: wasmV2,
+    bundledJsBytes: glueBytes,
+    bundledWasmPinSha384: wasmV2Sha,
+    persistBootState: async next => { descOnlyState = next; },
+    nowSec: 1_700_000_300,
+  });
+  assert.equal(descOnlyRes.ok, true, 'descriptor-only newer release_seq must refresh exhausted tries');
+  assert.equal(descOnlyState.entries['local:os-local.conf'].status, 'unblessed');
+  assert.equal(descOnlyState.entries['local:os-local.conf'].tries_left, 3);
+  assert.equal(descOnlyState.entries['local:os-local.conf'].release_seq, 2);
 });
