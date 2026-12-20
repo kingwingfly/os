@@ -11,9 +11,12 @@
 //! from the pod L3 overlay pools (`10.64.0.0/10` and `fd50:6f73::/32`) and are deterministically
 //! partitioned per tenant with zero cross-tenant sharing.
 
-use crate::fencing::{decode_record, encode_record};
+use crate::fencing::{decode_record, encode_record, node_key};
 use crate::range::scan_prefix;
-use crate::scheduler::{BindingPhase, DEFAULT_HEARTBEAT_TIMEOUT_SECS, WorkloadBinding, check_grant_scope};
+use crate::scheduler::{
+    BindingPhase, DEFAULT_HEARTBEAT_TIMEOUT_SECS, WorkloadBinding, check_grant_scope,
+    workload_binding_key,
+};
 use crate::{
     ClusterCall, ClusterError, ClusterGrant, ClusterReply, ClusterStore, Compare, CompareOp,
     CompareTarget, KeyValue, NodeRecord, RangeEnd, TxnOp, valid_tenant_name,
@@ -50,13 +53,21 @@ fn sha384_labeled(prefix: &[u8], parts: &[&[u8]]) -> [u8; 48] {
     let mut h = Sha384::new();
     h.update(prefix);
     for p in parts {
-        h.update((*p).len().to_be_bytes());
+        h.update(((*p).len() as u32).to_be_bytes());
         h.update(p);
     }
     let digest = h.finalize();
     let mut out = [0u8; 48];
     out.copy_from_slice(&digest);
     out
+}
+
+/// Derive canonical `org:<slug>` scope identifier when `tenant` is an org tenant (`org-<slug>`).
+fn derive_org_id_for_tenant(tenant: &str) -> Option<String> {
+    tenant
+        .strip_prefix("org-")
+        .filter(|slug| !slug.is_empty())
+        .map(|slug| format!("org:{slug}"))
 }
 
 /// Deterministically derive a tenant's `/24` IPv4 ClusterIP VIP pool inside `10.128.0.0/10`.
@@ -417,6 +428,70 @@ impl<S: ClusterStore> ServiceDiscovery<S> {
         }
     }
 
+    async fn filter_live_ready_endpoints(
+        &self,
+        tenant: &str,
+        namespace: &str,
+        candidates: Vec<ServiceEndpoint>,
+        now_secs: u64,
+    ) -> Result<Vec<ServiceEndpoint>, ClusterError> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut node_cache: BTreeMap<String, Option<(u64, u64)>> = BTreeMap::new();
+        let mut live = Vec::with_capacity(candidates.len());
+        for ep in candidates {
+            if !ep.ready {
+                continue;
+            }
+            let node_info = if let Some(cached) = node_cache.get(&ep.node_id) {
+                *cached
+            } else {
+                let nk = node_key(tenant, &ep.node_id)?;
+                let resolved = match self.get_exact(&nk, now_secs).await? {
+                    Some(kv) => decode_record::<NodeRecord>(&kv).ok().and_then(|rec| {
+                        if rec.lease_id == kv.lease_id
+                            && rec.status == "ready"
+                            && now_secs.saturating_sub(rec.heartbeat_at)
+                                <= self.heartbeat_timeout_secs
+                        {
+                            Some((rec.node_generation, rec.lease_id))
+                        } else {
+                            None
+                        }
+                    }),
+                    None => None,
+                };
+                node_cache.insert(ep.node_id.clone(), resolved);
+                resolved
+            };
+            let Some((live_gen, live_lease)) = node_info else {
+                continue;
+            };
+            let bk = workload_binding_key(tenant, namespace, &ep.workload_id)?;
+            let Some(b_kv) = self.get_exact(&bk, now_secs).await? else {
+                continue;
+            };
+            let Ok(b) = decode_record::<WorkloadBinding>(&b_kv) else {
+                continue;
+            };
+            if b.tenant != tenant
+                || b.namespace != namespace
+                || b.phase != BindingPhase::Running
+                || !b.ready
+                || b.node_id != ep.node_id
+                || b.node_generation != live_gen
+                || b.node_lease_id != live_lease
+                || b.schedule_generation != ep.schedule_generation
+                || b.lease_epoch != ep.lease_epoch
+            {
+                continue;
+            }
+            live.push(ep);
+        }
+        Ok(live)
+    }
+
     /// Create a tenant-scoped Service, atomically allocating a collision-free deterministic
     /// IPv4 + IPv6 ULA ClusterIP VIP (for `ServiceType::ClusterIp`) and initializing its empty
     /// `EndpointSliceRecord`.
@@ -426,7 +501,8 @@ impl<S: ClusterStore> ServiceDiscovery<S> {
         now_secs: u64,
     ) -> Result<ServiceRecord, ClusterError> {
         spec.validate()?;
-        check_grant_scope(&self.grant, &spec.tenant, &spec.namespace, None)?;
+        let org_id = derive_org_id_for_tenant(&spec.tenant);
+        check_grant_scope(&self.grant, &spec.tenant, &spec.namespace, org_id.as_deref())?;
 
         let svc_k = service_key(&spec.tenant, &spec.namespace, &spec.name)?;
         let slice_k = endpoint_slice_key(&spec.tenant, &spec.namespace, &spec.name)?;
@@ -612,7 +688,8 @@ impl<S: ClusterStore> ServiceDiscovery<S> {
         now_secs: u64,
     ) -> Result<(), ClusterError> {
         let tenant = &self.grant.tenant;
-        check_grant_scope(&self.grant, tenant, namespace, None)?;
+        let org_id = derive_org_id_for_tenant(tenant);
+        check_grant_scope(&self.grant, tenant, namespace, org_id.as_deref())?;
         let svc_k = service_key(tenant, namespace, service_name)?;
         let slice_k = endpoint_slice_key(tenant, namespace, service_name)?;
 
@@ -691,7 +768,8 @@ impl<S: ClusterStore> ServiceDiscovery<S> {
         now_secs: u64,
     ) -> Result<EndpointSliceRecord, ClusterError> {
         let tenant = &self.grant.tenant;
-        check_grant_scope(&self.grant, tenant, namespace, None)?;
+        let org_id = derive_org_id_for_tenant(tenant);
+        check_grant_scope(&self.grant, tenant, namespace, org_id.as_deref())?;
         let svc_k = service_key(tenant, namespace, service_name)?;
         let slice_k = endpoint_slice_key(tenant, namespace, service_name)?;
 
@@ -873,20 +951,21 @@ impl<S: ClusterStore> ServiceDiscovery<S> {
         if vip_rec.tenant != *tenant {
             return Ok(None);
         }
+        let org_id = derive_org_id_for_tenant(tenant);
+        check_grant_scope(&self.grant, tenant, &vip_rec.namespace, org_id.as_deref())?;
         let svc_k = service_key(tenant, &vip_rec.namespace, &vip_rec.service_name)?;
         let Some(svc_kv) = self.get_exact(&svc_k, now_secs).await? else {
             return Ok(None);
         };
         let svc: ServiceRecord = decode_record(&svc_kv)?;
         let slice_k = endpoint_slice_key(tenant, &vip_rec.namespace, &vip_rec.service_name)?;
-        let endpoints = match self.get_exact(&slice_k, now_secs).await? {
-            Some(kv) => decode_record::<EndpointSliceRecord>(&kv)?
-                .endpoints
-                .into_iter()
-                .filter(|ep| ep.ready)
-                .collect(),
+        let candidates = match self.get_exact(&slice_k, now_secs).await? {
+            Some(kv) => decode_record::<EndpointSliceRecord>(&kv)?.endpoints,
             None => Vec::new(),
         };
+        let endpoints = self
+            .filter_live_ready_endpoints(tenant, &vip_rec.namespace, candidates, now_secs)
+            .await?;
         Ok(Some((svc, endpoints)))
     }
 
@@ -915,7 +994,8 @@ impl<S: ClusterStore> ServiceDiscovery<S> {
             } => (namespace.as_str(), service.as_str()),
         };
 
-        check_grant_scope(&self.grant, tenant, namespace, None)?;
+        let org_id = derive_org_id_for_tenant(tenant);
+        check_grant_scope(&self.grant, tenant, namespace, org_id.as_deref())?;
         let svc_k = service_key(tenant, namespace, service_name)?;
         let Some(svc_kv) = self.get_exact(&svc_k, now_secs).await? else {
             return Err(ClusterError::because(Errno::ENOENT, "service not found"));
@@ -926,15 +1006,13 @@ impl<S: ClusterStore> ServiceDiscovery<S> {
         }
 
         let slice_k = endpoint_slice_key(tenant, namespace, service_name)?;
-        let ready_endpoints: Vec<ServiceEndpoint> = match self.get_exact(&slice_k, now_secs).await?
-        {
-            Some(kv) => decode_record::<EndpointSliceRecord>(&kv)?
-                .endpoints
-                .into_iter()
-                .filter(|ep| ep.ready)
-                .collect(),
+        let candidates = match self.get_exact(&slice_k, now_secs).await? {
+            Some(kv) => decode_record::<EndpointSliceRecord>(&kv)?.endpoints,
             None => Vec::new(),
         };
+        let ready_endpoints = self
+            .filter_live_ready_endpoints(tenant, namespace, candidates, now_secs)
+            .await?;
 
         let mut answer = ClusterDnsAnswer {
             qname: qname.strip_suffix('.').unwrap_or(qname).to_ascii_lowercase(),

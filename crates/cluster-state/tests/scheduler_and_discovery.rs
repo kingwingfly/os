@@ -704,3 +704,264 @@ fn scheduler_and_discovery_records_strictly_deny_unknown_fields_and_cross_tenant
         Errno::EINVAL
     );
 }
+
+#[test]
+fn codex_regression_multi_eviction_monotonic_gen_org_discovery_live_expiry_and_node_authz() {
+    let store = Arc::new(MemoryClusterStore::new("prod"));
+    let ctrl = SchedulerController::new(Arc::clone(&store), tenant_admin_grant("org-alpha"))
+        .with_heartbeat_timeout_secs(20);
+
+    // 1. Multi-binding same-node eviction in a SINGLE reconcile_once sweep.
+    let (_meta_a, node_a, _rev_a) = block_on(ctrl.register_node(
+        &NodeRegistrationSpec {
+            node_id: "node-a".into(),
+            host_kind: "os-native".into(),
+            instance_id: "inst-a".into(),
+            labels: BTreeMap::new(),
+            capabilities: vec!["wasix".into()],
+            capacity: NodeCapacity {
+                cpu_millicores: 4000,
+                memory_bytes: 4 * 1024 * 1024 * 1024,
+                ephemeral_bytes: 8 * 1024 * 1024 * 1024,
+                max_pods: 8,
+            },
+            region: Some("us-east-1".into()),
+            zone: Some("us-east-1a".into()),
+            taints: Vec::new(),
+            lease_ttl_secs: 30,
+        },
+        1000,
+    ))
+    .unwrap();
+    assert_eq!(node_a.node_generation, 1);
+
+    for i in 0..3 {
+        let mut wl = make_workload("org-alpha", "prod", &format!("web-{i}"), 500, 128 * 1024 * 1024);
+        wl.labels.insert("app".into(), "web".into());
+        block_on(ctrl.submit_workload(&wl, 1001)).unwrap();
+    }
+    let r1 = block_on(ctrl.reconcile_once(1002)).unwrap();
+    assert_eq!(r1.bound.len(), 3);
+    assert_eq!(r1.evicted.len(), 0);
+
+    // Register healthy node-b at t=1025 while node-a's heartbeat (1000) is now expired (> 20s).
+    let (_meta_b, node_b, _rev_b) = block_on(ctrl.register_node(
+        &NodeRegistrationSpec {
+            node_id: "node-b".into(),
+            host_kind: "os-native".into(),
+            instance_id: "inst-b".into(),
+            labels: BTreeMap::new(),
+            capabilities: vec!["wasix".into()],
+            capacity: NodeCapacity {
+                cpu_millicores: 4000,
+                memory_bytes: 4 * 1024 * 1024 * 1024,
+                ephemeral_bytes: 8 * 1024 * 1024 * 1024,
+                max_pods: 8,
+            },
+            region: Some("us-east-1".into()),
+            zone: Some("us-east-1b".into()),
+            taints: Vec::new(),
+            lease_ttl_secs: 60,
+        },
+        1025,
+    ))
+    .unwrap();
+
+    // ONE reconcile_once MUST evict all 3 bindings from node-a and reschedule all 3 onto node-b!
+    let r2 = block_on(ctrl.reconcile_once(1025)).unwrap();
+    assert_eq!(r2.evicted.len(), 3, "all 3 bindings on expired node-a must evict in 1 sweep");
+    assert_eq!(r2.bound.len(), 3, "all 3 evicted bindings must reschedule onto node-b");
+    let b_on_b = block_on(ctrl.list_bound_workloads_for_node(
+        "node-b",
+        node_b.node_generation,
+        node_b.lease_id,
+        1025,
+    ))
+    .unwrap();
+    assert_eq!(b_on_b.len(), 3);
+
+    // 2. Monotonic node_generation across full lease expiry (`node-a` TTL=30 expires at t=1035).
+    let (_meta_a2, node_a2, _rev_a2) = block_on(ctrl.register_node(
+        &NodeRegistrationSpec {
+            node_id: "node-a".into(),
+            host_kind: "os-native".into(),
+            instance_id: "inst-a-restarted".into(),
+            labels: BTreeMap::new(),
+            capabilities: vec!["wasix".into()],
+            capacity: NodeCapacity {
+                cpu_millicores: 4000,
+                memory_bytes: 4 * 1024 * 1024 * 1024,
+                ephemeral_bytes: 8 * 1024 * 1024 * 1024,
+                max_pods: 8,
+            },
+            region: Some("us-east-1".into()),
+            zone: Some("us-east-1a".into()),
+            taints: Vec::new(),
+            lease_ttl_secs: 60,
+        },
+        1035,
+    ))
+    .unwrap();
+    assert_eq!(
+        node_a2.node_generation, 2,
+        "node_generation must be strictly monotonic even after prior lease expired"
+    );
+
+    // 3. Node-bound credential authz: node-a CANNOT mutate services, workloads, or node-b's bindings!
+    let mut node_a_scope = RemoteScope::node_ceiling("node-a");
+    node_a_scope.org_id = Some("org:alpha".into());
+    let node_a_grant = ClusterGrant {
+        tenant: "org-alpha".into(),
+        owner: "node:node-a".into(),
+        admin: false,
+        scope: node_a_scope,
+    };
+    let node_a_disc = ServiceDiscovery::new(Arc::clone(&store), node_a_grant.clone());
+    assert_eq!(
+        block_on(node_a_disc.create_service(
+            &ServiceSpec {
+                tenant: "org-alpha".into(),
+                namespace: "prod".into(),
+                name: "hijack".into(),
+                service_type: ServiceType::ClusterIp,
+                selector: BTreeMap::from([("app".into(), "web".into())]),
+                ports: vec![ServicePort {
+                    name: "http".into(),
+                    protocol: ServiceProtocol::Tcp,
+                    port: 80,
+                    target_port: 8080,
+                }],
+            },
+            1036,
+        ))
+        .unwrap_err()
+        .errno,
+        Errno::EACCES
+    );
+    // node-a cannot overwrite node-b's binding either!
+    let node_a_ctrl = SchedulerController::new(Arc::clone(&store), node_a_grant);
+    assert_eq!(
+        block_on(node_a_ctrl.report_binding_status(
+            &BindingStatusReport {
+                namespace: "prod".into(),
+                workload_id: "web-0".into(),
+                node_id: "node-b".into(),
+                node_generation: node_b.node_generation,
+                node_lease_id: node_b.lease_id,
+                schedule_generation: b_on_b[0].schedule_generation,
+                lease_epoch: b_on_b[0].lease_epoch,
+                phase: BindingPhase::Running,
+                ready: true,
+                pod_ip_v4: Some("10.64.9.1".into()),
+                pod_ip_v6: None,
+            },
+            1036,
+        ))
+        .unwrap_err()
+        .errno,
+        Errno::EACCES
+    );
+
+    // 4. Org-pinned service discovery grant works for `org:alpha` and fails closed for `org:beta`.
+    let mut org_alpha_scope = RemoteScope::full();
+    org_alpha_scope.org_id = Some("org:alpha".into());
+    let org_alpha_disc = ServiceDiscovery::new(
+        Arc::clone(&store),
+        ClusterGrant {
+            tenant: "org-alpha".into(),
+            owner: "svc-admin".into(),
+            admin: true,
+            scope: org_alpha_scope,
+        },
+    )
+    .with_heartbeat_timeout_secs(20);
+    let mut org_wrong_scope = RemoteScope::full();
+    org_wrong_scope.org_id = Some("org:beta".into());
+    let org_wrong_disc = ServiceDiscovery::new(
+        Arc::clone(&store),
+        ClusterGrant {
+            tenant: "org-alpha".into(),
+            owner: "svc-admin".into(),
+            admin: true,
+            scope: org_wrong_scope,
+        },
+    );
+
+    let svc = block_on(org_alpha_disc.create_service(
+        &ServiceSpec {
+            tenant: "org-alpha".into(),
+            namespace: "prod".into(),
+            name: "web-hl".into(),
+            service_type: ServiceType::Headless,
+            selector: BTreeMap::from([("app".into(), "web".into())]),
+            ports: vec![ServicePort {
+                name: "http".into(),
+                protocol: ServiceProtocol::Tcp,
+                port: 80,
+                target_port: 8080,
+            }],
+        },
+        1036,
+    ))
+    .unwrap();
+    assert_eq!(svc.name, "web-hl");
+    assert_eq!(
+        block_on(org_wrong_disc.resolve_dns(
+            "web-hl.prod.svc.cluster.local",
+            DnsRecordType::A,
+            1036,
+        ))
+        .unwrap_err()
+        .errno,
+        Errno::EACCES
+    );
+
+    // Mark web-0 Running+Ready on node-b (whose heartbeat is at 1025).
+    block_on(ctrl.report_binding_status(
+        &BindingStatusReport {
+            namespace: "prod".into(),
+            workload_id: "web-0".into(),
+            node_id: "node-b".into(),
+            node_generation: node_b.node_generation,
+            node_lease_id: node_b.lease_id,
+            schedule_generation: b_on_b
+                .iter()
+                .find(|b| b.workload_id == "web-0")
+                .unwrap()
+                .schedule_generation,
+            lease_epoch: b_on_b
+                .iter()
+                .find(|b| b.workload_id == "web-0")
+                .unwrap()
+                .lease_epoch,
+            phase: BindingPhase::Running,
+            ready: true,
+            pod_ip_v4: Some("10.64.8.10".into()),
+            pod_ip_v6: None,
+        },
+        1036,
+    ))
+    .unwrap();
+    let sl = block_on(org_alpha_disc.reconcile_service_endpoints("prod", "web-hl", 1036)).unwrap();
+    assert_eq!(sl.endpoints.len(), 1);
+    let live_ans = block_on(org_alpha_disc.resolve_dns(
+        "web-hl.prod.svc.cluster.local",
+        DnsRecordType::A,
+        1036,
+    ))
+    .unwrap();
+    assert_eq!(live_ans.a, vec!["10.64.8.10"]);
+
+    // 5. Immediate stale endpoint filtering at lookup time WITHOUT manual reconcile!
+    // At t=1060, node-b's heartbeat (1025) is expired (> 20s timeout).
+    let expired_ans = block_on(org_alpha_disc.resolve_dns(
+        "web-hl.prod.svc.cluster.local",
+        DnsRecordType::A,
+        1060,
+    ))
+    .unwrap();
+    assert!(
+        expired_ans.a.is_empty(),
+        "stale endpoint on expired node must be filtered out immediately without manual reconcile"
+    );
+}

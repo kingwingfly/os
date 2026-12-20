@@ -13,7 +13,7 @@
 use abi::Errno;
 use abi::fs::Timespec;
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
 use cowtree::{
     HeadStore, KEY_EPOCH_INITIAL, LineageKeyring, PACK_FLAG_ENC_AES256GCM, PackEncryptionCtx,
@@ -113,32 +113,71 @@ fn test_dual_keys() -> (
     (mldsa_seed, slh_sk, trust, ml_id, slh_id)
 }
 
-fn make_wrapped_dek_meta(
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn make_dek_wrap_v2_json(
     lineage_id: cowtree::LineageId,
+    key_epoch: u32,
+    recipient_kid: &str,
+    granter_kid: &str,
+) -> String {
+    serde_json::json!({
+        "version": 2,
+        "origin_lineage_id_hex": hex_lower(lineage_id.as_slice()),
+        "key_epoch": key_epoch,
+        "recipient_kid_hex": recipient_kid,
+        "granter_kid_hex": granter_kid,
+        "kem_ct_b64": URL_SAFE_NO_PAD.encode([0x11u8; 1568]),
+        "nonce_b64": URL_SAFE_NO_PAD.encode([0x22u8; 12]),
+        "dek_commit_b64": URL_SAFE_NO_PAD.encode([0x33u8; 48]),
+        "wrapped_dek_b64": URL_SAFE_NO_PAD.encode([0x44u8; 48]),
+        "granter_sig_b64": URL_SAFE_NO_PAD.encode([0x55u8; 4627]),
+    })
+    .to_string()
+}
+
+fn make_wrapped_dek_meta_at_epoch(
+    lineage_id: cowtree::LineageId,
+    key_epoch: u32,
     dek: &VolumeDek,
 ) -> WrappedDekMetadata {
     let recipient_kid = "a".repeat(96);
     let granter_kid = "b".repeat(96);
     // Sealed COWK v2 keyring ciphertext (encrypted under DEK, never raw plaintext DEK).
     let mut kr = LineageKeyring::new();
-    kr.insert(lineage_id, KEY_EPOCH_INITIAL, dek.clone()).unwrap();
-    let sealed_kr = kr.seal_keyring(lineage_id, KEY_EPOCH_INITIAL, dek).unwrap();
+    kr.insert(lineage_id, key_epoch, dek.clone()).unwrap();
+    let sealed_kr = kr.seal_keyring(lineage_id, key_epoch, dek).unwrap();
 
     WrappedDekMetadata {
         encryption_mode: VolumeEncryptionMode::Encrypted,
         origin_lineage_id: lineage_id,
-        key_epoch: KEY_EPOCH_INITIAL,
+        key_epoch,
         min_write_epoch: KEY_EPOCH_INITIAL,
         ancestor_lineages: Vec::new(),
         dek_wraps: vec![StoredDekWrap {
             origin_lineage_id: lineage_id,
-            key_epoch: KEY_EPOCH_INITIAL,
-            recipient_kid_hex: recipient_kid,
-            granter_kid_hex: granter_kid,
-            wrap_json: r#"{"v":2,"alg":"ML-KEM-1024+AES-256-GCM","kem_ct_b64":"opaque","ct_b64":"opaque","sig_b64":"opaque"}"#.into(),
+            key_epoch,
+            recipient_kid_hex: recipient_kid.clone(),
+            granter_kid_hex: granter_kid.clone(),
+            wrap_json: make_dek_wrap_v2_json(lineage_id, key_epoch, &recipient_kid, &granter_kid),
         }],
         sealed_keyring_b64: Some(STANDARD.encode(&sealed_kr)),
     }
+}
+
+fn make_wrapped_dek_meta(
+    lineage_id: cowtree::LineageId,
+    dek: &VolumeDek,
+) -> WrappedDekMetadata {
+    make_wrapped_dek_meta_at_epoch(lineage_id, KEY_EPOCH_INITIAL, dek)
 }
 
 fn write_file(fs: &CowFs<MemoryHeadStore, MemoryPackStore>, name: &str, data: &[u8]) {
@@ -496,5 +535,203 @@ fn encrypted_multi_region_incremental_replication_tamper_rollback_and_failover()
     assert!(
         serde_json::from_str::<SnapshotReplicationPayload>(r#"{"version":1,"rogue":true}"#)
             .is_err()
+    );
+
+    // 11. Codex regression assertions:
+    // (a) Mismatched wrap lineage/epoch rejected; malformed COWK keyring trailing bytes rejected.
+    let mut bad_wrap_epoch = wrapped_meta.clone();
+    bad_wrap_epoch.dek_wraps[0].key_epoch = 99;
+    assert_eq!(bad_wrap_epoch.validate().unwrap_err(), Errno::EINVAL);
+
+    let mut bad_kr_meta = wrapped_meta.clone();
+    let mut kr_bytes = STANDARD
+        .decode(bad_kr_meta.sealed_keyring_b64.as_ref().unwrap())
+        .unwrap();
+    kr_bytes.push(0xFF); // Trailing garbage breaks exact header+enc_len framing!
+    bad_kr_meta.sealed_keyring_b64 = Some(STANDARD.encode(&kr_bytes));
+    assert_eq!(bad_kr_meta.validate().unwrap_err(), Errno::EINVAL);
+
+    // (b) Even at a higher failover_epoch, ordinary `apply_replicated_snapshot` MUST NEVER demote
+    // an already-promoted `Primary` region (`eu-west-1` is currently Primary at epoch 2).
+    let mut demote_attempt = manifest_g2.payload.clone();
+    demote_attempt.snapshot_name = "snap-3-demote".into();
+    demote_attempt.generation = 3;
+    demote_attempt.failover_epoch = 3;
+    demote_attempt.parent_generation = Some(2);
+    let demote_manifest = sign_manifest(demote_attempt, &mldsa_seed, &slh_sk);
+    assert_eq!(
+        apply_replicated_snapshot(
+            &demote_manifest,
+            &trust,
+            &region_primary,
+            &region_replica,
+            "u1",
+            1026,
+        )
+        .unwrap_err(),
+        Errno::ESTALE
+    );
+
+    // (c) Rogue second primary at the same failover_epoch and mismatched previous_primary_region
+    // in failover promotion both fail closed with ESTALE.
+    let region_replica2 = MemoryRegionReplicaStore::new("ap-northeast-1");
+    let mut g1_to_ap = manifest_g1.payload.clone();
+    g1_to_ap.target_region = "ap-northeast-1".into();
+    let g1_to_ap_manifest = sign_manifest(g1_to_ap, &mldsa_seed, &slh_sk);
+    apply_replicated_snapshot(
+        &g1_to_ap_manifest,
+        &trust,
+        &region_primary,
+        &region_replica2,
+        "u1",
+        1030,
+    )
+    .unwrap();
+
+    // Rogue region `ap-south-1` claims failover_epoch=1, generation=2 -> ESTALE (authoritative is us-east-1).
+    let rogue_src = MemoryRegionReplicaStore::new("ap-south-1");
+    let mut rogue_p = manifest_g2.payload.clone();
+    rogue_p.source_region = "ap-south-1".into();
+    rogue_p.target_region = "ap-northeast-1".into();
+    let rogue_m = sign_manifest(rogue_p, &mldsa_seed, &slh_sk);
+    assert_eq!(
+        apply_replicated_snapshot(
+            &rogue_m,
+            &trust,
+            &rogue_src,
+            &region_replica2,
+            "u1",
+            1031,
+        )
+        .unwrap_err(),
+        Errno::ESTALE
+    );
+
+    // Promotion naming wrong previous_primary_region fails closed with ESTALE.
+    let wrong_prev_promo = sign_promo(
+        FailoverPromotionPayload {
+            version: FAILOVER_PROMOTION_VERSION,
+            tenant: "u1".into(),
+            volume_id: volume_id.clone(),
+            promoted_region: "ap-northeast-1".into(),
+            previous_primary_region: "ap-south-1".into(),
+            new_failover_epoch: 2,
+            verified_generation: 1,
+            verified_root_digest: head_gen1.root,
+            promoted_at: 1032,
+        },
+        &mldsa_seed,
+        &slh_sk,
+    );
+    assert_eq!(
+        promote_replica_to_primary(&wrong_prev_promo, &trust, &region_replica2, "u1").unwrap_err(),
+        Errno::ESTALE
+    );
+}
+
+#[test]
+fn rotated_epoch_volume_preserves_actual_per_pack_block_epoch_and_rejects_root_lineage_mismatch() {
+    let (mldsa_seed, slh_sk, trust, _, _) = test_dual_keys();
+    let head_store = Rc::new(MemoryHeadStore::new());
+    let pack_store = Rc::new(MemoryPackStore::new());
+    let volume_id = VolumeId("vol-rot-1".into());
+    let lineage_id = generate_lineage_id().unwrap();
+    let dek1 = VolumeDek::generate().unwrap();
+    let dek2 = VolumeDek::generate().unwrap();
+
+    let mut kr1 = LineageKeyring::new();
+    kr1.insert(lineage_id, 1, dek1.clone()).unwrap();
+    let crypto1 = VolumeCryptoContext::encrypted_rw(lineage_id, 1, Arc::new(kr1)).unwrap();
+    let clock: CowFsClock = Rc::new(|| Timespec { sec: 2000, nsec: 0 });
+    block_on(CowFs::format_volume_with_crypto(
+        &*head_store,
+        &*pack_store,
+        volume_id.clone(),
+        0,
+        0,
+        0o755,
+        Timespec { sec: 2000, nsec: 0 },
+        None,
+        Some(&crypto1),
+    ))
+    .unwrap();
+    let cfg1 = CowFsConfig::local_native(Rc::clone(&clock)).with_crypto(crypto1);
+    let fs1 = block_on(CowFs::open(
+        Rc::clone(&head_store),
+        Rc::clone(&pack_store),
+        volume_id.clone(),
+        CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+        cfg1,
+    ))
+    .unwrap();
+    write_file(&fs1, "epoch1.bin", &vec![0x11u8; 8192]);
+    drop(fs1);
+
+    // Rotate volume to key_epoch = 2 (keeping epoch-1 pack intact, writing a new file under epoch 2).
+    let mut kr2 = LineageKeyring::new();
+    kr2.insert(lineage_id, 1, dek1.clone()).unwrap();
+    kr2.insert(lineage_id, 2, dek2.clone()).unwrap();
+    let crypto2 = VolumeCryptoContext::encrypted_rw(lineage_id, 2, Arc::new(kr2)).unwrap();
+    let cfg2 = CowFsConfig::local_native(clock).with_crypto(crypto2);
+    let fs2 = block_on(CowFs::open(
+        Rc::clone(&head_store),
+        Rc::clone(&pack_store),
+        volume_id.clone(),
+        CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+        cfg2,
+    ))
+    .unwrap();
+    write_file(&fs2, "epoch2.bin", &vec![0x22u8; 8192]);
+    let head2 = block_on(head_store.read_head(&volume_id)).unwrap();
+    drop(fs2);
+
+    let src = MemoryRegionReplicaStore::new("us-east-1");
+    let dst = MemoryRegionReplicaStore::new("eu-west-1");
+    let meta_ep2 = make_wrapped_dek_meta_at_epoch(lineage_id, 2, &dek2);
+    let payload = block_on(build_replication_payload_from_cowfs(
+        head_store.as_ref(),
+        pack_store.as_ref(),
+        &src,
+        "u1",
+        &volume_id,
+        head2.root,
+        "eu-west-1",
+        "snap-rot",
+        1,
+        1,
+        None,
+        None,
+        meta_ep2,
+        2005,
+    ))
+    .unwrap();
+
+    // Verify exported block entries carry BOTH epoch-1 and epoch-2 from their actual pack trailers!
+    let block_epochs: std::collections::BTreeSet<u32> = payload
+        .chunks
+        .iter()
+        .filter(|c| c.kind == os_cowfs::ReplicationChunkKind::Block)
+        .filter_map(|c| c.key_epoch)
+        .collect();
+    assert!(
+        block_epochs.contains(&1) && block_epochs.contains(&2),
+        "expected both epoch 1 and epoch 2 blocks preserved from actual pack trailers, got {block_epochs:?}"
+    );
+
+    let manifest = sign_manifest(payload.clone(), &mldsa_seed, &slh_sk);
+    let report =
+        apply_replicated_snapshot(&manifest, &trust, &src, &dst, "u1", 2006).unwrap();
+    assert!(report.encrypted_e2ee);
+
+    // Mismatched encryption metadata lineage vs root envelope MUST be rejected fail-closed.
+    let other_lineage = generate_lineage_id().unwrap();
+    let mut bad_lineage_payload = payload;
+    bad_lineage_payload.encryption = make_wrapped_dek_meta_at_epoch(other_lineage, 2, &dek2);
+    let bad_lineage_manifest = sign_manifest(bad_lineage_payload, &mldsa_seed, &slh_sk);
+    let dst2 = MemoryRegionReplicaStore::new("eu-west-1");
+    assert_eq!(
+        apply_replicated_snapshot(&bad_lineage_manifest, &trust, &src, &dst2, "u1", 2007)
+            .unwrap_err(),
+        Errno::EIO
     );
 }

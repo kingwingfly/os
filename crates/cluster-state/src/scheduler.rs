@@ -11,9 +11,8 @@
 
 use crate::fencing::{
     build_register_node_txn, decode_record, encode_record, node_key, node_meta_key,
-    workload_canceled_key,
 };
-use crate::range::scan_prefix;
+use crate::range::{scan_prefix, scan_prefix_at};
 use crate::{
     ClusterCall, ClusterError, ClusterGrant, ClusterReply, ClusterStore, Compare, CompareOp,
     CompareTarget, KeyValue, NodeCapacity, NodeMetaRecord, NodeRecord, NodeTaint, PodAntiAffinity,
@@ -30,6 +29,8 @@ pub const TOPOLOGY_KEY_REGION: &str = "topology.os.dev/region";
 pub const TOPOLOGY_KEY_ZONE: &str = "topology.os.dev/zone";
 pub const TOPOLOGY_KEY_HOSTNAME: &str = "kubernetes.io/hostname";
 pub const LABEL_NODE_HOST_KIND: &str = "os.node/host_kind";
+/// Durable label in `NodeMetaRecord.labels` preserving monotonic `node_generation` across lease expiry.
+pub const NODE_META_LAST_GEN_LABEL: &str = "os.node/last_generation";
 
 /// Default heartbeat expiry window used by [`SchedulerController`].
 pub const DEFAULT_HEARTBEAT_TIMEOUT_SECS: u64 = 30;
@@ -66,6 +67,24 @@ pub fn scheduled_workload_key(
     Ok(format!(
         "/t/{tenant}/scheduler/workloads/{namespace}/{workload_id}"
     ))
+}
+
+pub fn scheduled_workload_canceled_key(
+    tenant: &str,
+    namespace: &str,
+    workload_id: &str,
+) -> Result<String, ClusterError> {
+    check_tenant_ns_id(tenant, namespace, workload_id)?;
+    Ok(format!(
+        "/t/{tenant}/scheduler/workloads/{namespace}/{workload_id}/canceled"
+    ))
+}
+
+pub fn scheduler_epoch_key(tenant: &str) -> Result<String, ClusterError> {
+    if !valid_tenant_name(tenant) {
+        return Err(ClusterError::because(Errno::EINVAL, "invalid tenant"));
+    }
+    Ok(format!("/t/{tenant}/scheduler/epoch"))
 }
 
 pub fn workload_binding_key(
@@ -164,6 +183,12 @@ pub struct ScheduledWorkloadSpec {
 impl ScheduledWorkloadSpec {
     pub fn validate(&self) -> Result<(), ClusterError> {
         check_tenant_ns_id(&self.tenant, &self.namespace, &self.workload_id)?;
+        if !valid_dns_label(&self.workload_id) {
+            return Err(ClusterError::because(
+                Errno::EINVAL,
+                "scheduled workload_id must be a valid lowercase RFC 1123 DNS label (<= 63 chars)",
+            ));
+        }
         if let Some(ref org) = self.org_id
             && (org.is_empty() || org == "org:default" || !valid_cluster_record_id(org))
         {
@@ -391,6 +416,7 @@ impl NodeAllocationRecord {
 pub struct NodeSchedulableView {
     pub tenant: String,
     pub meta: NodeMetaRecord,
+    pub meta_mod_revision: u64,
     pub record: NodeRecord,
     pub node_mod_revision: u64,
     pub allocation: NodeAllocationRecord,
@@ -814,7 +840,9 @@ impl<S: ClusterStore> SchedulerController<S> {
         }
     }
 
-    /// Register a new node (granting a fresh lease) with capacity, labels, region/zone, and taints.
+    /// Register a new node (granting a fresh lease) with capacity, labels, region/zone, and taints,
+    /// preserving strictly monotonic `node_generation` across lease expirations via durable
+    /// `os.node/last_generation` in `node-meta/<id>`.
     pub async fn register_node(
         &self,
         spec: &NodeRegistrationSpec,
@@ -822,12 +850,22 @@ impl<S: ClusterStore> SchedulerController<S> {
     ) -> Result<(NodeMetaRecord, NodeRecord, u64), ClusterError> {
         let tenant = &self.grant.tenant;
         let node_k = node_key(tenant, &spec.node_id)?;
+        let meta_k = node_meta_key(tenant, &spec.node_id)?;
         let prev_node_kv = self.get_exact(&node_k, now_secs).await?;
-        let prev_gen = prev_node_kv
+        let prev_meta_kv = self.get_exact(&meta_k, now_secs).await?;
+        let prev_live_gen = prev_node_kv
             .as_ref()
             .and_then(|kv| decode_record::<NodeRecord>(kv).ok())
             .map_or(0, |r| r.node_generation);
-        let next_gen = prev_gen.saturating_add(1);
+        let prev_meta_rec = prev_meta_kv
+            .as_ref()
+            .and_then(|kv| decode_record::<NodeMetaRecord>(kv).ok());
+        let prev_meta_gen = prev_meta_rec
+            .as_ref()
+            .and_then(|m| m.labels.get(NODE_META_LAST_GEN_LABEL))
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let next_gen = prev_live_gen.max(prev_meta_gen).saturating_add(1);
 
         let lease_id = match self
             .store
@@ -845,16 +883,18 @@ impl<S: ClusterStore> SchedulerController<S> {
             _ => return Err(ClusterError::new(Errno::EIO)),
         };
 
+        let mut labels = spec.labels.clone();
+        labels.insert(NODE_META_LAST_GEN_LABEL.into(), next_gen.to_string());
         let meta = NodeMetaRecord {
             node_id: spec.node_id.clone(),
             host_kind: spec.host_kind.clone(),
-            labels: spec.labels.clone(),
+            labels,
             capabilities: spec.capabilities.clone(),
             capacity: spec.capacity,
             region: spec.region.clone(),
             zone: spec.zone.clone(),
             taints: spec.taints.clone(),
-            enrolled_at: now_secs,
+            enrolled_at: prev_meta_rec.map_or(now_secs, |m| m.enrolled_at.max(1)),
         };
         let node = NodeRecord {
             node_id: spec.node_id.clone(),
@@ -864,12 +904,27 @@ impl<S: ClusterStore> SchedulerController<S> {
             status: "ready".into(),
             heartbeat_at: now_secs,
         };
-        let txn = build_register_node_txn(
+        let mut txn = build_register_node_txn(
             tenant,
             &meta,
             &node,
             prev_node_kv.as_ref().map(|kv| kv.mod_revision),
         )?;
+        // Also CAS-guard durable node-meta so concurrent re-registration cannot reuse a generation.
+        if let ClusterCall::Txn { ref mut compare, .. } = txn {
+            compare.push(match prev_meta_kv.as_ref() {
+                Some(kv) => Compare {
+                    key: meta_k,
+                    op: CompareOp::Equal,
+                    target: CompareTarget::ModRevision(kv.mod_revision),
+                },
+                None => Compare {
+                    key: meta_k,
+                    op: CompareOp::Equal,
+                    target: CompareTarget::Version(0),
+                },
+            });
+        }
         match self.store.rpc(&self.grant, txn, now_secs).await? {
             ClusterReply::Txn {
                 revision,
@@ -1044,59 +1099,94 @@ impl<S: ClusterStore> SchedulerController<S> {
         }
     }
 
-    /// Load a consistent snapshot of all live nodes, allocations, workloads, and bindings
-    /// strictly inside `self.grant.tenant`.
-    pub async fn snapshot_cluster_state(
+    /// Load a single-revision MVCC-pinned snapshot of all live nodes, metadata, allocations,
+    /// workloads, bindings, and placement epoch strictly inside `self.grant.tenant`.
+    pub async fn snapshot_cluster_state_pinned(
         &self,
         now_secs: u64,
     ) -> Result<
         (
             Vec<NodeSchedulableView>,
-            BTreeMap<String, NodeMetaRecord>,
+            BTreeMap<String, (NodeMetaRecord, u64)>,
             BTreeMap<String, (NodeAllocationRecord, u64)>,
             Vec<(ScheduledWorkloadSpec, u64)>,
             BTreeMap<String, (WorkloadBinding, u64)>,
+            Option<(u64, u64)>,
         ),
         ClusterError,
     > {
         let tenant = &self.grant.tenant;
-        let (_, meta_kvs) =
+        // First scan pins the consistent MVCC revision for every subsequent prefix read.
+        let (pinned_rev, meta_kvs) =
             scan_prefix(&self.store, &self.grant, &format!("/t/{tenant}/node-meta/"), 256, now_secs)
                 .await?;
-        let (_, node_kvs) =
-            scan_prefix(&self.store, &self.grant, &format!("/t/{tenant}/nodes/"), 256, now_secs)
-                .await?;
-        let (_, alloc_kvs) = scan_prefix(
+        let (_, node_kvs) = scan_prefix_at(
+            &self.store,
+            &self.grant,
+            &format!("/t/{tenant}/nodes/"),
+            256,
+            pinned_rev,
+            now_secs,
+        )
+        .await?;
+        let (_, alloc_kvs) = scan_prefix_at(
             &self.store,
             &self.grant,
             &format!("/t/{tenant}/scheduler/nodes/"),
             256,
+            pinned_rev,
             now_secs,
         )
         .await?;
-        let (_, wl_kvs) = scan_prefix(
+        let (_, wl_kvs) = scan_prefix_at(
             &self.store,
             &self.grant,
             &format!("/t/{tenant}/scheduler/workloads/"),
             256,
+            pinned_rev,
             now_secs,
         )
         .await?;
-        let (_, bind_kvs) = scan_prefix(
+        let (_, bind_kvs) = scan_prefix_at(
             &self.store,
             &self.grant,
             &format!("/t/{tenant}/scheduler/bindings/"),
             256,
+            pinned_rev,
             now_secs,
         )
         .await?;
+        let epoch_k = scheduler_epoch_key(tenant)?;
+        let epoch_state = match self
+            .store
+            .rpc(
+                &self.grant,
+                ClusterCall::Range {
+                    key: epoch_k,
+                    range_end: RangeEnd::Exact,
+                    revision: pinned_rev,
+                    limit: Some(1),
+                    keys_only: false,
+                    count_only: false,
+                },
+                now_secs,
+            )
+            .await?
+        {
+            ClusterReply::Range { kvs, .. } => kvs.into_iter().next().and_then(|kv| {
+                decode_record::<u64>(&kv)
+                    .ok()
+                    .map(|ep| (ep, kv.mod_revision))
+            }),
+            _ => None,
+        };
 
-        let mut metas: BTreeMap<String, NodeMetaRecord> = BTreeMap::new();
+        let mut metas: BTreeMap<String, (NodeMetaRecord, u64)> = BTreeMap::new();
         for kv in meta_kvs {
             if let Ok(m) = decode_record::<NodeMetaRecord>(&kv)
                 && m.validate().is_ok()
             {
-                metas.insert(m.node_id.clone(), m);
+                metas.insert(m.node_id.clone(), (m, kv.mod_revision));
             }
         }
 
@@ -1115,7 +1205,7 @@ impl<S: ClusterStore> SchedulerController<S> {
             if let Ok(rec) = decode_record::<NodeRecord>(&kv)
                 && rec.validate().is_ok()
                 && rec.lease_id == kv.lease_id
-                && let Some(meta) = metas.get(&rec.node_id)
+                && let Some((meta, meta_rev)) = metas.get(&rec.node_id)
             {
                 let (allocation, alloc_rev) = match allocs.get(&rec.node_id) {
                     Some((a, rev)) => (a.clone(), Some(*rev)),
@@ -1124,6 +1214,7 @@ impl<S: ClusterStore> SchedulerController<S> {
                 live_nodes.push(NodeSchedulableView {
                     tenant: tenant.clone(),
                     meta: meta.clone(),
+                    meta_mod_revision: *meta_rev,
                     record: rec,
                     node_mod_revision: kv.mod_revision,
                     allocation,
@@ -1135,6 +1226,9 @@ impl<S: ClusterStore> SchedulerController<S> {
 
         let mut workloads = Vec::new();
         for kv in wl_kvs {
+            if kv.key.ends_with("/canceled") {
+                continue;
+            }
             if let Ok(spec) = decode_record::<ScheduledWorkloadSpec>(&kv)
                 && spec.tenant == *tenant
                 && spec.validate().is_ok()
@@ -1152,14 +1246,42 @@ impl<S: ClusterStore> SchedulerController<S> {
                 && b.tenant == *tenant
                 && b.validate().is_ok()
             {
-                bindings.insert(binding_map_key(&b.namespace, &b.workload_id), (b, kv.mod_revision));
+                bindings.insert(
+                    binding_map_key(&b.namespace, &b.workload_id),
+                    (b, kv.mod_revision),
+                );
             }
         }
 
+        Ok((live_nodes, metas, allocs, workloads, bindings, epoch_state))
+    }
+
+    /// Load a consistent snapshot of all live nodes, allocations, workloads, and bindings
+    /// strictly inside `self.grant.tenant`.
+    pub async fn snapshot_cluster_state(
+        &self,
+        now_secs: u64,
+    ) -> Result<
+        (
+            Vec<NodeSchedulableView>,
+            BTreeMap<String, NodeMetaRecord>,
+            BTreeMap<String, (NodeAllocationRecord, u64)>,
+            Vec<(ScheduledWorkloadSpec, u64)>,
+            BTreeMap<String, (WorkloadBinding, u64)>,
+        ),
+        ClusterError,
+    > {
+        let (live_nodes, metas_rev, allocs, workloads, bindings, _) =
+            self.snapshot_cluster_state_pinned(now_secs).await?;
+        let metas = metas_rev
+            .into_iter()
+            .map(|(k, (m, _))| (k, m))
+            .collect();
         Ok((live_nodes, metas, allocs, workloads, bindings))
     }
 
     /// Atomically evict an active binding and release its committed node capacity in one CAS `Txn`.
+    /// Returns `Ok(Some((updated_alloc, new_revision)))` on commit, or `Ok(None)` on CAS conflict.
     pub async fn evict_binding_cas(
         &self,
         binding: &WorkloadBinding,
@@ -1167,7 +1289,7 @@ impl<S: ClusterStore> SchedulerController<S> {
         node_alloc: Option<&(NodeAllocationRecord, u64)>,
         reason: &str,
         now_secs: u64,
-    ) -> Result<bool, ClusterError> {
+    ) -> Result<Option<(Option<NodeAllocationRecord>, u64)>, ClusterError> {
         check_grant_scope(
             &self.grant,
             &binding.tenant,
@@ -1196,6 +1318,7 @@ impl<S: ClusterStore> SchedulerController<S> {
             prev_kv: false,
         }];
 
+        let mut updated_alloc = None;
         if let Some((alloc, alloc_rev)) = node_alloc {
             let mut next_alloc = alloc.clone();
             next_alloc.active_bindings.remove(&bkey);
@@ -1213,6 +1336,7 @@ impl<S: ClusterStore> SchedulerController<S> {
                 lease_id: 0,
                 prev_kv: false,
             });
+            updated_alloc = Some(next_alloc);
         }
 
         match self
@@ -1228,14 +1352,21 @@ impl<S: ClusterStore> SchedulerController<S> {
             )
             .await?
         {
-            ClusterReply::Txn { succeeded, .. } => Ok(succeeded),
+            ClusterReply::Txn {
+                revision,
+                succeeded: true,
+                ..
+            } => Ok(Some((updated_alloc, revision))),
+            ClusterReply::Txn {
+                succeeded: false, ..
+            } => Ok(None),
             _ => Err(ClusterError::new(Errno::EIO)),
         }
     }
 
     /// Attempt one CAS-fenced placement of `spec` onto the deterministically chosen node.
-    /// Returns [`BindOutcome::Conflict`] if a concurrent scheduler mutated the node's capacity
-    /// or the workload's binding first (preventing any overcommit race condition).
+    /// Returns [`BindOutcome::Conflict`] if a concurrent scheduler mutated the node's capacity,
+    /// metadata, placement epoch (for cross-node anti-affinity/spread), or binding first.
     #[allow(clippy::too_many_arguments)]
     pub async fn try_bind_workload_cas(
         &self,
@@ -1246,6 +1377,37 @@ impl<S: ClusterStore> SchedulerController<S> {
         all_bindings: &[WorkloadBinding],
         now_secs: u64,
     ) -> Result<BindOutcome, ClusterError> {
+        let epoch_k = scheduler_epoch_key(&spec.tenant)?;
+        let epoch_state = self.get_exact(&epoch_k, now_secs).await?.and_then(|kv| {
+            decode_record::<u64>(&kv)
+                .ok()
+                .map(|ep| (ep, kv.mod_revision))
+        });
+        let (outcome, _, _, _) = self
+            .try_bind_workload_cas_with_epoch(
+                spec,
+                wl_mod_rev,
+                prev_binding,
+                nodes,
+                all_bindings,
+                epoch_state,
+                now_secs,
+            )
+            .await?;
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_bind_workload_cas_with_epoch(
+        &self,
+        spec: &ScheduledWorkloadSpec,
+        wl_mod_rev: u64,
+        prev_binding: Option<&(WorkloadBinding, u64)>,
+        nodes: &[NodeSchedulableView],
+        all_bindings: &[WorkloadBinding],
+        placement_epoch: Option<(u64, u64)>,
+        now_secs: u64,
+    ) -> Result<(BindOutcome, Option<NodeAllocationRecord>, Option<u64>, Option<(u64, u64)>), ClusterError> {
         spec.validate()?;
         check_grant_scope(
             &self.grant,
@@ -1263,12 +1425,12 @@ impl<S: ClusterStore> SchedulerController<S> {
         ) {
             PlacementDecision::Selected { node_id, .. } => node_id,
             PlacementDecision::Unschedulable { reasons } => {
-                return Ok(BindOutcome::Unschedulable(reasons));
+                return Ok((BindOutcome::Unschedulable(reasons), None, None, placement_epoch));
             }
         };
 
         let Some(node) = nodes.iter().find(|n| n.meta.node_id == chosen_id) else {
-            return Ok(BindOutcome::Conflict);
+            return Ok((BindOutcome::Conflict, None, None, placement_epoch));
         };
 
         let next_gen = prev_binding
@@ -1319,20 +1481,23 @@ impl<S: ClusterStore> SchedulerController<S> {
         next_alloc.allocation_epoch = next_alloc.allocation_epoch.saturating_add(1);
         next_alloc.updated_at = now_secs;
         next_alloc.recompute_totals()?;
-        // Double-check capacity after recomputation (defense-in-depth).
         if next_alloc.committed_pods > node.meta.capacity.max_pods
             || next_alloc.committed_cpu_millicores > node.meta.capacity.cpu_millicores
             || next_alloc.committed_memory_bytes > node.meta.capacity.memory_bytes
             || next_alloc.committed_ephemeral_bytes > node.meta.capacity.ephemeral_bytes
         {
-            return Ok(BindOutcome::Conflict);
+            return Ok((BindOutcome::Conflict, None, None, placement_epoch));
         }
 
         let wl_k = scheduled_workload_key(&spec.tenant, &spec.namespace, &spec.workload_id)?;
         let bind_k = workload_binding_key(&spec.tenant, &spec.namespace, &spec.workload_id)?;
         let node_k = node_key(&spec.tenant, &node.meta.node_id)?;
+        let meta_k = node_meta_key(&spec.tenant, &node.meta.node_id)?;
         let alloc_k = node_allocation_key(&spec.tenant, &node.meta.node_id)?;
-        let cancel_k = workload_canceled_key(&spec.tenant, &spec.workload_id)?;
+        let cancel_k =
+            scheduled_workload_canceled_key(&spec.tenant, &spec.namespace, &spec.workload_id)?;
+        let epoch_k = scheduler_epoch_key(&spec.tenant)?;
+        let next_placement_epoch = placement_epoch.map_or(1, |(ep, _)| ep.saturating_add(1));
 
         let mut compares = vec![
             Compare {
@@ -1344,6 +1509,11 @@ impl<S: ClusterStore> SchedulerController<S> {
                 key: wl_k,
                 op: CompareOp::Equal,
                 target: CompareTarget::ModRevision(wl_mod_rev),
+            },
+            Compare {
+                key: meta_k,
+                op: CompareOp::Equal,
+                target: CompareTarget::ModRevision(node.meta_mod_revision),
             },
             Compare {
                 key: node_k.clone(),
@@ -1380,6 +1550,19 @@ impl<S: ClusterStore> SchedulerController<S> {
                 target: CompareTarget::Version(0),
             }),
         }
+        // Serialize cross-node anti-affinity and topology spread decisions on tenant placement epoch.
+        match placement_epoch {
+            Some((_, rev)) => compares.push(Compare {
+                key: epoch_k.clone(),
+                op: CompareOp::Equal,
+                target: CompareTarget::ModRevision(rev),
+            }),
+            None => compares.push(Compare {
+                key: epoch_k.clone(),
+                op: CompareOp::Equal,
+                target: CompareTarget::Version(0),
+            }),
+        }
 
         let reply = self
             .store
@@ -1400,6 +1583,12 @@ impl<S: ClusterStore> SchedulerController<S> {
                             lease_id: 0,
                             prev_kv: false,
                         },
+                        TxnOp::Put {
+                            key: epoch_k,
+                            value_b64: encode_record(&next_placement_epoch)?,
+                            lease_id: 0,
+                            prev_kv: false,
+                        },
                     ],
                     failure: vec![],
                 },
@@ -1409,112 +1598,223 @@ impl<S: ClusterStore> SchedulerController<S> {
 
         match reply {
             ClusterReply::Txn {
-                succeeded: true, ..
-            } => Ok(BindOutcome::Bound(binding)),
+                revision,
+                succeeded: true,
+                ..
+            } => Ok((
+                BindOutcome::Bound(binding),
+                Some(next_alloc),
+                Some(revision),
+                Some((next_placement_epoch, revision)),
+            )),
             ClusterReply::Txn {
                 succeeded: false, ..
-            } => Ok(BindOutcome::Conflict),
+            } => Ok((BindOutcome::Conflict, None, None, placement_epoch)),
             _ => Err(ClusterError::new(Errno::EIO)),
         }
     }
 
     /// Execute one full controller reconcile pass:
     /// 1. Detect dead/expired/not-ready nodes or untolerated `NoExecute` taints -> atomically evict
-    ///    stale bindings and release committed node capacity.
-    /// 2. Deterministically schedule all pending or evicted workloads onto healthy capacity-bearing
-    ///    nodes with monotonic `(schedule_generation, lease_epoch)` and CAS overcommit fencing.
+    ///    all affected stale bindings (refreshing per-node allocation revisions between same-node
+    ///    evictions so every stale binding is evicted in the same sweep).
+    /// 2. Deterministically schedule all pending or evicted workloads using an incrementally
+    ///    updated working view (rescanning only on actual CAS conflict).
     pub async fn reconcile_once(&self, now_secs: u64) -> Result<ReconcileReport, ClusterError> {
         let mut report = ReconcileReport::default();
 
         // Phase 1: Evict bindings on dead/expired/not_ready nodes or nodes with untolerated NoExecute taints.
-        let (live_nodes, _metas, allocs, workloads, bindings) =
-            self.snapshot_cluster_state(now_secs).await?;
-        let live_by_id: BTreeMap<&str, &NodeSchedulableView> = live_nodes
+        let (mut live_nodes, _metas, mut allocs, mut workloads, mut bindings, mut placement_epoch) =
+            self.snapshot_cluster_state_pinned(now_secs).await?;
+        let live_by_id: BTreeMap<String, NodeSchedulableView> = live_nodes
             .iter()
-            .map(|n| (n.meta.node_id.as_str(), n))
+            .map(|n| (n.meta.node_id.clone(), n.clone()))
             .collect();
-        let wl_by_key: BTreeMap<String, &ScheduledWorkloadSpec> = workloads
+        let wl_by_key: BTreeMap<String, ScheduledWorkloadSpec> = workloads
             .iter()
-            .map(|(w, _)| (binding_map_key(&w.namespace, &w.workload_id), w))
+            .map(|(w, _)| (binding_map_key(&w.namespace, &w.workload_id), w.clone()))
             .collect();
 
-        for (bkey, (binding, bind_rev)) in &bindings {
-            if !binding.phase.is_active() {
-                continue;
-            }
-            let eviction_reason: Option<String> = match live_by_id.get(binding.node_id.as_str()) {
-                None => Some("node lease expired or missing".into()),
-                Some(node) => {
-                    if node.record.lease_id != binding.node_lease_id
-                        || node.record.node_generation != binding.node_generation
-                    {
-                        Some("node generation or lease rotated".into())
-                    } else if !node.is_heartbeat_fresh(now_secs, self.heartbeat_timeout_secs) {
-                        Some(format!(
-                            "node heartbeat expired or unhealthy (status={})",
-                            node.record.status
-                        ))
-                    } else if let Some(wl) = wl_by_key.get(bkey) {
-                        has_untolerated_taint(
-                            &node.meta.taints,
-                            &wl.tolerations,
-                            TaintEffect::NoExecute,
-                        )
-                        .map(|k| format!("untolerated NoExecute taint: {k}"))
-                    } else {
-                        None
-                    }
+        let active_to_evict: Vec<(String, WorkloadBinding, u64, String)> = bindings
+            .iter()
+            .filter_map(|(bkey, (binding, bind_rev))| {
+                if !binding.phase.is_active() {
+                    return None;
                 }
-            };
-            if let Some(reason) = eviction_reason {
-                let alloc_entry = allocs.get(&binding.node_id);
-                if self
-                    .evict_binding_cas(binding, *bind_rev, alloc_entry, &reason, now_secs)
+                let reason = match live_by_id.get(&binding.node_id) {
+                    None => Some("node lease expired or missing".into()),
+                    Some(node) => {
+                        if node.record.lease_id != binding.node_lease_id
+                            || node.record.node_generation != binding.node_generation
+                        {
+                            Some("node generation or lease rotated".into())
+                        } else if !node.is_heartbeat_fresh(now_secs, self.heartbeat_timeout_secs) {
+                            Some(format!(
+                                "node heartbeat expired or unhealthy (status={})",
+                                node.record.status
+                            ))
+                        } else if let Some(wl) = wl_by_key.get(bkey) {
+                            has_untolerated_taint(
+                                &node.meta.taints,
+                                &wl.tolerations,
+                                TaintEffect::NoExecute,
+                            )
+                            .map(|k| format!("untolerated NoExecute taint: {k}"))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                reason.map(|r| (bkey.clone(), binding.clone(), *bind_rev, r))
+            })
+            .collect();
+
+        let mut evicted_any = false;
+        for (bkey, binding, bind_rev, reason) in active_to_evict {
+            let mut cur_bind = binding;
+            let mut cur_bind_rev = bind_rev;
+            for _retry in 0..3 {
+                let alloc_entry = allocs.get(&cur_bind.node_id).cloned();
+                match self
+                    .evict_binding_cas(
+                        &cur_bind,
+                        cur_bind_rev,
+                        alloc_entry.as_ref(),
+                        &reason,
+                        now_secs,
+                    )
                     .await?
                 {
-                    report.evicted.push(bkey.clone());
+                    Some((maybe_new_alloc, new_rev)) => {
+                        if let Some(new_alloc) = maybe_new_alloc {
+                            allocs.insert(cur_bind.node_id.clone(), (new_alloc.clone(), new_rev));
+                            if let Some(n) = live_nodes
+                                .iter_mut()
+                                .find(|n| n.meta.node_id == cur_bind.node_id)
+                            {
+                                n.allocation = new_alloc;
+                                n.allocation_mod_revision = Some(new_rev);
+                            }
+                        }
+                        let mut evicted_b = cur_bind.clone();
+                        evicted_b.phase = BindingPhase::Evicted;
+                        evicted_b.ready = false;
+                        evicted_b.updated_at = now_secs;
+                        evicted_b.eviction_reason = Some(reason.clone());
+                        bindings.insert(bkey.clone(), (evicted_b, new_rev));
+                        report.evicted.push(bkey.clone());
+                        evicted_any = true;
+                        break;
+                    }
+                    None => {
+                        // Refresh both binding and node allocation before retrying CAS conflict.
+                        let bind_k = workload_binding_key(
+                            &cur_bind.tenant,
+                            &cur_bind.namespace,
+                            &cur_bind.workload_id,
+                        )?;
+                        let Some(b_kv) = self.get_exact(&bind_k, now_secs).await? else {
+                            break;
+                        };
+                        let fresh_b: WorkloadBinding = decode_record(&b_kv)?;
+                        if !fresh_b.phase.is_active() {
+                            bindings.insert(bkey.clone(), (fresh_b, b_kv.mod_revision));
+                            break;
+                        }
+                        cur_bind = fresh_b;
+                        cur_bind_rev = b_kv.mod_revision;
+                        let alloc_k = node_allocation_key(&cur_bind.tenant, &cur_bind.node_id)?;
+                        if let Some(a_kv) = self.get_exact(&alloc_k, now_secs).await?
+                            && let Ok(fresh_a) = decode_record::<NodeAllocationRecord>(&a_kv)
+                        {
+                            allocs.insert(cur_bind.node_id.clone(), (fresh_a, a_kv.mod_revision));
+                        }
+                    }
                 }
             }
         }
 
-        // Phase 2: Schedule pending or evicted workloads with fresh snapshots & CAS retries.
-        let workload_keys: Vec<String> = workloads
+        // If evictions mutated state, refresh once cleanly; otherwise reuse the pinned snapshot directly.
+        if evicted_any {
+            let refreshed = self.snapshot_cluster_state_pinned(now_secs).await?;
+            live_nodes = refreshed.0;
+            workloads = refreshed.3;
+            bindings = refreshed.4;
+            placement_epoch = refreshed.5;
+        }
+
+        // Phase 2: Filter upfront to ONLY workloads needing placement; update working view on success
+        // and rescan from ClusterState strictly on CAS conflict.
+        let pending_keys: Vec<String> = workloads
             .iter()
-            .filter(|(w, _)| matches!(w.desired_state.as_str(), "pending" | "running"))
+            .filter(|(w, _)| {
+                if !matches!(w.desired_state.as_str(), "pending" | "running") {
+                    return false;
+                }
+                let bkey = binding_map_key(&w.namespace, &w.workload_id);
+                !bindings
+                    .get(&bkey)
+                    .is_some_and(|(b, _)| b.phase.is_active() || b.phase.is_terminal())
+            })
             .map(|(w, _)| binding_map_key(&w.namespace, &w.workload_id))
             .collect();
 
-        for bkey in workload_keys {
+        for bkey in pending_keys {
             for _attempt in 0..MAX_BIND_CAS_RETRIES {
-                let (cur_nodes, _metas, _allocs, cur_wls, cur_bindings) =
-                    self.snapshot_cluster_state(now_secs).await?;
-                let Some((spec, wl_rev)) = cur_wls
+                let Some((spec, wl_rev)) = workloads
                     .iter()
                     .find(|(w, _)| binding_map_key(&w.namespace, &w.workload_id) == bkey)
+                    .cloned()
                 else {
                     break;
                 };
-                let prev = cur_bindings.get(&bkey);
-                if let Some((b, _)) = prev
+                let prev = bindings.get(&bkey).cloned();
+                if let Some((ref b, _)) = prev
                     && (b.phase.is_active() || b.phase.is_terminal())
                 {
                     break;
                 }
                 let all_b: Vec<WorkloadBinding> =
-                    cur_bindings.values().map(|(b, _)| b.clone()).collect();
-                match self
-                    .try_bind_workload_cas(spec, *wl_rev, prev, &cur_nodes, &all_b, now_secs)
-                    .await?
-                {
+                    bindings.values().map(|(b, _)| b.clone()).collect();
+                let (outcome, new_alloc, new_rev, next_epoch) = self
+                    .try_bind_workload_cas_with_epoch(
+                        &spec,
+                        wl_rev,
+                        prev.as_ref(),
+                        &live_nodes,
+                        &all_b,
+                        placement_epoch,
+                        now_secs,
+                    )
+                    .await?;
+                match outcome {
                     BindOutcome::Bound(binding) => {
+                        let rev = new_rev.unwrap_or(0);
+                        if let Some(alloc) = new_alloc
+                            && let Some(n) = live_nodes
+                                .iter_mut()
+                                .find(|n| n.meta.node_id == binding.node_id)
+                        {
+                            n.allocation = alloc;
+                            n.allocation_mod_revision = Some(rev);
+                        }
+                        placement_epoch = next_epoch;
                         report.bound.push((
                             bkey.clone(),
-                            binding.node_id,
+                            binding.node_id.clone(),
                             binding.schedule_generation,
                         ));
+                        bindings.insert(bkey.clone(), (binding, rev));
                         break;
                     }
-                    BindOutcome::Conflict => continue,
+                    BindOutcome::Conflict => {
+                        let refreshed = self.snapshot_cluster_state_pinned(now_secs).await?;
+                        live_nodes = refreshed.0;
+                        workloads = refreshed.3;
+                        bindings = refreshed.4;
+                        placement_epoch = refreshed.5;
+                        continue;
+                    }
                     BindOutcome::Unschedulable(reasons) => {
                         report.unschedulable.insert(bkey.clone(), reasons);
                         break;

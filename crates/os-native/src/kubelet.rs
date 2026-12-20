@@ -167,6 +167,9 @@ impl PendingRevocations {
 struct LeaseEpochState {
     lease_generation: u64,
     lease_id: u64,
+    node_generation: u64,
+    node_mod_revision: u64,
+    draining: bool,
     fence_deadline_ms: u64,
     fenced: bool,
 }
@@ -182,11 +185,40 @@ impl LeaseWatchdogState {
             inner: Mutex::new(LeaseEpochState {
                 lease_generation: 1,
                 lease_id,
+                node_generation: 0,
+                node_mod_revision: 0,
+                draining: false,
                 fence_deadline_ms,
                 fenced: false,
             }),
             changed: Notify::new(),
         }
+    }
+
+    fn set_node_record_meta(&self, node_generation: u64, node_mod_revision: u64, draining: bool) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.node_generation = node_generation;
+        guard.node_mod_revision = node_mod_revision;
+        guard.draining = draining;
+    }
+
+    fn update_node_mod_revision(
+        &self,
+        expected_gen: u64,
+        expected_lease_id: u64,
+        mod_revision: u64,
+    ) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.fenced
+            || guard.lease_generation != expected_gen
+            || guard.lease_id != expected_lease_id
+        {
+            return false;
+        }
+        if mod_revision > guard.node_mod_revision {
+            guard.node_mod_revision = mod_revision;
+        }
+        true
     }
 
     fn snapshot(&self) -> LeaseEpochState {
@@ -328,7 +360,12 @@ impl NativeKubeletRunOptions {
             lease_ttl_secs: 15,
             labels: BTreeMap::new(),
             capabilities: vec!["wasix".into(), "cowfs".into(), "oci".into()],
-            capacity: os_cluster_state::NodeCapacity::default(),
+            capacity: os_cluster_state::NodeCapacity {
+                cpu_millicores: 2_000,
+                memory_bytes: 2 * 1024 * 1024 * 1024,
+                ephemeral_bytes: 4 * 1024 * 1024 * 1024,
+                max_pods: 16,
+            },
             region: None,
             zone: None,
             taints: Vec::new(),
@@ -940,6 +977,11 @@ pub async fn run_native_kubelet_loop(
         lease_state.lease_id,
         lease_state.self_fence_deadline_ms,
     ));
+    lease_watchdog.set_node_record_meta(
+        lease_state.node_generation,
+        lease_state.node_mod_revision,
+        lease_state.status == "draining",
+    );
 
     // Task 1a: Independent monotonic self-fencing watchdog (ZERO network I/O!).
     // Never waits behind stalled 20s cluster HTTP or 30s auth-renewal calls (`BOOT-R2-P1-17`).
@@ -952,10 +994,12 @@ pub async fn run_native_kubelet_loop(
         stop_rx.clone(),
     );
 
-    // Task 1b: Independent ClusterState LeaseKeepAlive loop (strictly generation-checked!).
+    // Task 1b: Independent ClusterState LeaseKeepAlive + heartbeat_at renewal loop (strictly generation-checked!).
     let keepalive_task = {
         let cc = cluster_client.clone();
         let gr = grant.clone();
+        let node_id = enroll.node_id.clone();
+        let instance_id = enroll.instance_id.clone();
         let act = Arc::clone(&active);
         let fenced = Arc::clone(&fenced_flag);
         let auth_revoked = Arc::clone(&auth_revoked_flag);
@@ -990,13 +1034,14 @@ pub async fn run_native_kubelet_loop(
                         let budget = Duration::from_millis(
                             snap.fence_deadline_ms.saturating_sub(send_m).max(1),
                         );
+                        let now_s = now_unix_secs();
                         use os_cluster_state::ClusterStore;
                         let rpc_fut = cc.rpc(
                             &gr,
                             os_cluster_state::ClusterCall::LeaseKeepAlive {
                                 lease_id: snap.lease_id,
                             },
-                            now_unix_secs(),
+                            now_s,
                         );
                         match tokio::time::timeout(budget, rpc_fut).await {
                             Ok(Ok(os_cluster_state::ClusterReply::LeaseKeptAlive {
@@ -1006,13 +1051,88 @@ pub async fn run_native_kubelet_loop(
                                 let new_dl = os_task_sdk::agent::compute_self_fence_deadline_ms(
                                     send_m, ttl_secs,
                                 );
-                                // Only advances deadline if this exact `(generation, lease_id)`
-                                // is still active and unfenced.
-                                lw.advance_deadline_for_generation(
-                                    snap.lease_generation,
-                                    snap.lease_id,
-                                    new_dl,
-                                );
+                                // Refresh `heartbeat_at` on the live `NodeRecord` under CAS
+                                // `(ModRevision, Lease)` so scheduler eviction checks see fresh
+                                // heartbeats on long-running kubelets.
+                                let mut hb_ok = true;
+                                if snap.node_mod_revision > 0
+                                    && let Ok(nk) = os_cluster_state::fencing::node_key(&gr.tenant, &node_id)
+                                {
+                                    let rec = os_cluster_state::NodeRecord {
+                                        node_id: node_id.clone(),
+                                        node_generation: snap.node_generation,
+                                        instance_id: instance_id.clone(),
+                                        lease_id: snap.lease_id,
+                                        status: if snap.draining { "draining" } else { "ready" }.into(),
+                                        heartbeat_at: now_s,
+                                    };
+                                    if let Ok(val) = os_cluster_state::fencing::encode_record(&rec) {
+                                        let hb_call = os_cluster_state::ClusterCall::Txn {
+                                            compare: vec![
+                                                os_cluster_state::Compare {
+                                                    key: nk.clone(),
+                                                    op: os_cluster_state::CompareOp::Equal,
+                                                    target: os_cluster_state::CompareTarget::ModRevision(
+                                                        snap.node_mod_revision,
+                                                    ),
+                                                },
+                                                os_cluster_state::Compare {
+                                                    key: nk.clone(),
+                                                    op: os_cluster_state::CompareOp::Equal,
+                                                    target: os_cluster_state::CompareTarget::Lease(
+                                                        snap.lease_id,
+                                                    ),
+                                                },
+                                            ],
+                                            success: vec![os_cluster_state::TxnOp::Put {
+                                                key: nk,
+                                                value_b64: val,
+                                                lease_id: snap.lease_id,
+                                                prev_kv: false,
+                                            }],
+                                            failure: vec![],
+                                        };
+                                        let hb_budget = Duration::from_millis(
+                                            new_dl
+                                                .saturating_sub(mono_origin.elapsed().as_millis() as u64)
+                                                .clamp(500, 5_000),
+                                        );
+                                        match tokio::time::timeout(hb_budget, cc.rpc(&gr, hb_call, now_s)).await {
+                                            Ok(Ok(os_cluster_state::ClusterReply::Txn {
+                                                revision,
+                                                succeeded: true,
+                                                ..
+                                            })) => {
+                                                lw.update_node_mod_revision(
+                                                    snap.lease_generation,
+                                                    snap.lease_id,
+                                                    revision,
+                                                );
+                                            }
+                                            Ok(Ok(os_cluster_state::ClusterReply::Txn {
+                                                succeeded: false,
+                                                ..
+                                            })) => {
+                                                hb_ok = false;
+                                                if lw.trigger_fence(Some(snap.lease_generation)) {
+                                                    fenced.store(true, Ordering::SeqCst);
+                                                    cancel_all_active_attempts(&act);
+                                                    wake_main.notify_one();
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                if hb_ok {
+                                    // Only advances deadline if this exact `(generation, lease_id)`
+                                    // is still active and unfenced.
+                                    lw.advance_deadline_for_generation(
+                                        snap.lease_generation,
+                                        snap.lease_id,
+                                        new_dl,
+                                    );
+                                }
                             }
                             Ok(Err(e))
                                 if matches!(e.errno, Errno::ENOENT | Errno::EACCES | Errno::ESTALE) =>
@@ -1131,6 +1251,7 @@ pub async fn run_native_kubelet_loop(
         tokio::spawn(async move {
             let wl_prefix = format!("/t/{tenant}/workloads/");
             let nodes_prefix = format!("/t/{tenant}/nodes/");
+            let bindings_prefix = format!("/t/{tenant}/scheduler/bindings/");
             let mut next_rev = 0u64;
             loop {
                 if *stop.borrow() {
@@ -1139,6 +1260,7 @@ pub async fn run_native_kubelet_loop(
                 let subs = vec![
                     (1u64, wl_prefix.clone(), next_rev),
                     (2u64, nodes_prefix.clone(), next_rev),
+                    (3u64, bindings_prefix.clone(), next_rev),
                 ];
                 if let Ok(mut ws) = cc.connect_watch(&subs).await {
                     loop {
@@ -1228,15 +1350,19 @@ pub async fn run_native_kubelet_loop(
         {
             drained_notified = true;
             let _ = engine.drain(now_unix_secs()).await;
+            if let Some(ls) = engine.lease_state() {
+                lease_watchdog.set_node_record_meta(ls.node_generation, ls.node_mod_revision, true);
+            }
         }
 
-        // Sync latest keepalive deadline into engine's lease view.
+        // Sync latest keepalive deadline and heartbeat mod_revision into engine's lease view.
         let lease_snap = lease_watchdog.snapshot();
         engine.update_self_fence_deadline_ms(if lease_snap.fenced {
             0
         } else {
             lease_snap.fence_deadline_ms
         });
+        engine.update_node_mod_revision(lease_snap.node_mod_revision);
 
         // If self-fenced (e.g. after SIGSTOP/SIGCONT or network blip), re-register cleanly with
         // a strictly higher monotonic `node_generation`!
@@ -1250,6 +1376,11 @@ pub async fn run_native_kubelet_loop(
                     lease_watchdog.install_lease(
                         new_lease.lease_id,
                         new_lease.self_fence_deadline_ms,
+                    );
+                    lease_watchdog.set_node_record_meta(
+                        new_lease.node_generation,
+                        new_lease.node_mod_revision,
+                        new_lease.status == "draining",
                     );
                     fenced_flag.store(false, Ordering::SeqCst);
                     eprintln!(

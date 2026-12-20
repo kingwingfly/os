@@ -386,7 +386,24 @@ impl NetdHostServer {
         &self,
         procs: &Rc<RefCell<LocalProcessTable>>,
         client_peer: PeerCred,
+        host: &str,
     ) -> Result<(), (Errno, NetErrorKind, String)> {
+        let Some(parsed) = os_net_policy::cluster_dns::parse_cluster_dns_name(host) else {
+            return Err((
+                Errno::EINVAL,
+                NetErrorKind::InvalidArgument,
+                "invalid cluster.local DNS query".into(),
+            ));
+        };
+        let (service, namespace) = match &parsed {
+            os_net_policy::cluster_dns::ParsedClusterDnsName::Service { service, namespace }
+            | os_net_policy::cluster_dns::ParsedClusterDnsName::PodEndpoint {
+                service, namespace, ..
+            }
+            | os_net_policy::cluster_dns::ParsedClusterDnsName::Srv {
+                service, namespace, ..
+            } => (service.as_str(), namespace.as_str()),
+        };
         let tbl = procs.borrow();
         let Some(proc) = tbl
             .proc(client_peer.pid)
@@ -405,16 +422,36 @@ impl NetdHostServer {
                 "client socket peer UID does not match live process identity".into(),
             ));
         }
-        if let Some(ref cap) = proc.cred.allowed_remote_scope
-            && cap.overlay.is_none()
-            && !cap.cluster_read
-            && cap.net.is_none()
-        {
-            return Err((
-                Errno::EACCES,
-                NetErrorKind::PolicyDenied,
-                "process capability grant prohibits cluster DNS resolution".into(),
-            ));
+        if let Some(ref cap) = proc.cred.allowed_remote_scope {
+            if cap.overlay.is_none() && !cap.cluster_read && cap.net.is_none() {
+                return Err((
+                    Errno::EACCES,
+                    NetErrorKind::PolicyDenied,
+                    "process capability grant prohibits cluster DNS resolution".into(),
+                ));
+            }
+            if let Some(ref pinned_ns) = cap.namespace_id {
+                let matches_ns = pinned_ns == namespace
+                    || pinned_ns
+                        .rsplit_once(':')
+                        .is_some_and(|(_, suffix)| suffix == namespace);
+                if !matches_ns {
+                    return Err((
+                        Errno::EACCES,
+                        NetErrorKind::PolicyDenied,
+                        "cluster DNS query outside process namespace_id".into(),
+                    ));
+                }
+            }
+            if !cap.cluster_prefixes.is_empty()
+                && !cap.allows_cluster_prefix(&format!("services/{namespace}/{service}"))
+            {
+                return Err((
+                    Errno::EACCES,
+                    NetErrorKind::PolicyDenied,
+                    "cluster DNS query outside process cluster_prefixes".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -985,7 +1022,7 @@ impl NetdHostServer {
                     && let Some(ref resolver) = self.config.cluster_dns
                 {
                     if let Err((errno, error, message)) =
-                        self.check_cluster_dns_peer(procs, client_peer)
+                        self.check_cluster_dns_peer(procs, client_peer, &host)
                     {
                         self.send_ctrl_reply_and_close(
                             sid,
@@ -1106,52 +1143,6 @@ impl NetdHostServer {
                         },
                         socks,
                         root_cred,
-                    );
-                    return;
-                }
-                // Cluster DNS (`*.svc.cluster.local`) routes strictly through the tenant-scoped
-                // ClusterState resolver when attached, never leaking to external host DNS.
-                if is_cluster_service_dns_name(&host)
-                    && let Some(ref resolver) = self.config.cluster_dns
-                {
-                    if let Err((errno, error, message)) =
-                        self.check_cluster_dns_peer(procs, client_peer)
-                    {
-                        self.send_ctrl_reply_and_close(
-                            sid,
-                            HostNetResp::Error {
-                                errno,
-                                error,
-                                message,
-                            },
-                            socks,
-                            root_cred,
-                        );
-                        return;
-                    }
-                    let resolver = Arc::clone(resolver);
-                    let notify = Arc::clone(&self.notify);
-                    let (evt_tx, evt_rx) = tokio::sync::oneshot::channel();
-                    let task = tokio::task::spawn_local(async move {
-                        let resp = match resolver.resolve_cluster_host(&host, port).await {
-                            Ok(addrs) => HostNetResp::Resolved { addrs },
-                            Err((errno, error, message)) => HostNetResp::Error {
-                                errno,
-                                error,
-                                message,
-                            },
-                        };
-                        let _ = evt_tx.send(resp);
-                        notify.notify_one();
-                    });
-                    self.pending_resolves.insert(
-                        sid,
-                        PendingResolve {
-                            netd_pid,
-                            client_pid: client_peer.pid,
-                            evt_rx,
-                            task,
-                        },
                     );
                     return;
                 }

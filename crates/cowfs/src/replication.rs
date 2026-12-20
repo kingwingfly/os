@@ -20,11 +20,12 @@ use abi::cluster_state::valid_tenant_name;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use cowtree::{
-    CasDigest, Digest, ENVELOPE_MAX_BYTES, EXTENT_MAX_BYTES, EnvelopeKind, HeadStore,
-    KEY_EPOCH_INITIAL, KEY_EPOCH_UNENCRYPTED, KEYRING_FIXED_HEADER_BYTES, KEYRING_MAGIC,
-    KEYRING_VERSION, KeyEpoch, LineageId, MAX_ANCESTOR_LINEAGES, MAX_DEK_WRAPS_PER_UPDATE,
-    MAX_SEALED_KEYRING_BYTES, Node, PACK_ENC_FRAMING_BYTES, PackStore, RootObject, StoredDekWrap,
-    VolumeEncryptionMode, VolumeId, inspect_outer_envelope_verified, is_encrypted_envelope, sha384,
+    CasDigest, Digest, ENVELOPE_MAX_BYTES, ENVELOPE_TAG_BYTES, EXTENT_MAX_BYTES, EnvelopeKind,
+    HeadStore, KEY_EPOCH_INITIAL, KEY_EPOCH_UNENCRYPTED, KEYRING_FIXED_HEADER_BYTES,
+    KEYRING_MAGIC, KEYRING_VERSION, KeyEpoch, LineageId, MAX_ANCESTOR_LINEAGES,
+    MAX_DEK_WRAPS_PER_UPDATE, MAX_SEALED_KEYRING_BYTES, Node, PACK_ENC_FRAMING_BYTES,
+    PACK_FLAG_ENC_AES256GCM, PackId, PackStore, RootObject, StoredDekWrap, VolumeEncryptionMode,
+    VolumeId, inspect_outer_envelope_verified, is_encrypted_envelope, sha384,
 };
 use os_image::{
     ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, DualSignatureV4, ML_DSA_87_PUBLIC_KEY_LEN,
@@ -142,6 +143,74 @@ pub struct WrappedDekMetadata {
     pub sealed_keyring_b64: Option<String>,
 }
 
+const DEK_WRAP_V2_VERSION: u8 = 2;
+const DEK_WRAP_KEM_CT_LEN: usize = 1568;
+const DEK_WRAP_NONCE_LEN: usize = 12;
+const DEK_WRAP_COMMIT_LEN: usize = 48;
+const DEK_WRAP_WRAPPED_DEK_LEN: usize = 48;
+const DEK_WRAP_SIG_LEN: usize = 4627;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DekWrapV2Envelope {
+    version: u8,
+    origin_lineage_id_hex: String,
+    key_epoch: u32,
+    recipient_kid_hex: String,
+    granter_kid_hex: String,
+    kem_ct_b64: String,
+    nonce_b64: String,
+    dek_commit_b64: String,
+    wrapped_dek_b64: String,
+    granter_sig_b64: String,
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn validate_stored_dek_wrap_json(w: &StoredDekWrap) -> Result<()> {
+    let parsed: DekWrapV2Envelope = serde_json::from_str(&w.wrap_json).map_err(|_| Errno::EINVAL)?;
+    if parsed.version != DEK_WRAP_V2_VERSION
+        || parsed.origin_lineage_id_hex != hex_lower(w.origin_lineage_id.as_slice())
+        || parsed.key_epoch != w.key_epoch
+        || parsed.recipient_kid_hex != w.recipient_kid_hex
+        || parsed.granter_kid_hex != w.granter_kid_hex
+    {
+        return Err(Errno::EINVAL);
+    }
+    let kem = URL_SAFE_NO_PAD
+        .decode(&parsed.kem_ct_b64)
+        .map_err(|_| Errno::EINVAL)?;
+    let nonce = URL_SAFE_NO_PAD
+        .decode(&parsed.nonce_b64)
+        .map_err(|_| Errno::EINVAL)?;
+    let commit = URL_SAFE_NO_PAD
+        .decode(&parsed.dek_commit_b64)
+        .map_err(|_| Errno::EINVAL)?;
+    let wrapped = URL_SAFE_NO_PAD
+        .decode(&parsed.wrapped_dek_b64)
+        .map_err(|_| Errno::EINVAL)?;
+    let sig = URL_SAFE_NO_PAD
+        .decode(&parsed.granter_sig_b64)
+        .map_err(|_| Errno::EINVAL)?;
+    if kem.len() != DEK_WRAP_KEM_CT_LEN
+        || nonce.len() != DEK_WRAP_NONCE_LEN
+        || commit.len() != DEK_WRAP_COMMIT_LEN
+        || wrapped.len() != DEK_WRAP_WRAPPED_DEK_LEN
+        || sig.len() != DEK_WRAP_SIG_LEN
+    {
+        return Err(Errno::EINVAL);
+    }
+    Ok(())
+}
+
 impl WrappedDekMetadata {
     pub fn validate(&self) -> Result<()> {
         if self.ancestor_lineages.len() > MAX_ANCESTOR_LINEAGES
@@ -162,6 +231,11 @@ impl WrappedDekMetadata {
                 let mut recipients = BTreeSet::new();
                 for w in &self.dek_wraps {
                     w.validate()?;
+                    if w.origin_lineage_id != self.origin_lineage_id
+                        || w.key_epoch != self.key_epoch
+                    {
+                        return Err(Errno::EINVAL);
+                    }
                     if !recipients.insert(w.recipient_kid_hex.as_str()) {
                         return Err(Errno::EINVAL);
                     }
@@ -169,13 +243,21 @@ impl WrappedDekMetadata {
                     if w.wrap_json.contains("\"raw_dek\"") || w.wrap_json.contains("\"dek_b64\"") {
                         return Err(Errno::EACCES);
                     }
+                    validate_stored_dek_wrap_json(w)?;
                 }
                 if let Some(ref kr_b64) = self.sealed_keyring_b64 {
                     let raw = STANDARD.decode(kr_b64).map_err(|_| Errno::EINVAL)?;
-                    if raw.len() < KEYRING_FIXED_HEADER_BYTES
+                    if raw.len() < KEYRING_FIXED_HEADER_BYTES + 4 + ENVELOPE_TAG_BYTES
                         || raw.len() > MAX_SEALED_KEYRING_BYTES
                         || raw[..4] != KEYRING_MAGIC
                         || raw[4] != KEYRING_VERSION
+                    {
+                        return Err(Errno::EINVAL);
+                    }
+                    let enc_len =
+                        u32::from_be_bytes([raw[17], raw[18], raw[19], raw[20]]) as usize;
+                    if enc_len < 4 + ENVELOPE_TAG_BYTES
+                        || KEYRING_FIXED_HEADER_BYTES.checked_add(enc_len) != Some(raw.len())
                     {
                         return Err(Errno::EINVAL);
                     }
@@ -216,6 +298,8 @@ impl WrappedDekMetadata {
         h.update((sorted_wraps.len() as u32).to_be_bytes());
         for w in &sorted_wraps {
             let mut f = Vec::new();
+            f.extend_from_slice(w.origin_lineage_id.as_slice());
+            f.extend_from_slice(&w.key_epoch.to_be_bytes());
             push_lp(&mut f, w.recipient_kid_hex.as_bytes());
             push_lp(&mut f, w.granter_kid_hex.as_bytes());
             push_lp(&mut f, w.wrap_json.as_bytes());
@@ -590,6 +674,8 @@ pub struct ReplicaRegionState {
     pub volume_id: VolumeId,
     pub region: String,
     pub role: RegionRole,
+    /// Authoritative primary region for `failover_epoch` (equals `region` when `role == Primary`).
+    pub authoritative_primary_region: String,
     pub failover_epoch: u64,
     pub last_applied_generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -752,60 +838,136 @@ pub fn plan_incremental_delta<T: RegionChunkStore>(
         .collect()
 }
 
-/// Verify chunk content digest, framing, and full Merkle graph closure from `root_digest`
-/// without decrypting any E2EE ciphertext payload.
-fn verify_merkle_graph_and_e2ee(
-    payload: &SnapshotReplicationPayload,
-    chunk_bytes: &BTreeMap<CasDigest, Vec<u8>>,
-) -> Result<()> {
-    let is_enc = payload.encryption.encryption_mode.is_encrypted();
-    let entry_map: BTreeMap<CasDigest, &ReplicationChunkEntry> =
-        payload.chunks.iter().map(|c| (c.digest, c)).collect();
+/// Lightweight verified graph edges extracted while streaming chunk verification.
+struct VerifiedNodeEdges {
+    child_nodes: Vec<CasDigest>,
+    blocks: Vec<CasDigest>,
+}
 
-    // 1. Verify every declared chunk's exact SHA-384 digest, byte_len, and E2EE framing.
-    for entry in &payload.chunks {
-        let bytes = chunk_bytes.get(&entry.digest).ok_or(Errno::ENOENT)?;
-        if bytes.len() != entry.byte_len as usize {
-            return Err(Errno::EIO);
-        }
-        if sha384(bytes) != entry.digest {
-            return Err(Errno::EIO);
-        }
-        match entry.kind {
-            ReplicationChunkKind::Node => {
-                if is_enc {
-                    if !is_encrypted_envelope(bytes) {
-                        return Err(Errno::EACCES);
-                    }
-                    let meta = inspect_outer_envelope_verified(&entry.digest, bytes)?;
-                    if let Some(lid) = entry.origin_lineage_id
-                        && meta.origin_lineage_id != lid
+/// Stream-verify a single chunk's digest, framing, and lineage/epoch bounds without decrypting
+/// E2EE ciphertext payloads, returning lightweight graph edges for `Node` chunks so reused chunk
+/// buffers can be dropped immediately.
+fn verify_chunk_streaming(
+    payload: &SnapshotReplicationPayload,
+    entry: &ReplicationChunkEntry,
+    bytes: &[u8],
+    allowed_lineages: &BTreeSet<LineageId>,
+) -> Result<Option<VerifiedNodeEdges>> {
+    let is_enc = payload.encryption.encryption_mode.is_encrypted();
+    if bytes.len() != entry.byte_len as usize {
+        return Err(Errno::EIO);
+    }
+    if sha384(bytes) != entry.digest {
+        return Err(Errno::EIO);
+    }
+    let is_root = entry.digest == payload.root_digest;
+    match entry.kind {
+        ReplicationChunkKind::Node => {
+            if is_enc {
+                if !is_encrypted_envelope(bytes) {
+                    return Err(Errno::EACCES);
+                }
+                let meta = inspect_outer_envelope_verified(&entry.digest, bytes)?;
+                if is_root {
+                    if meta.kind != EnvelopeKind::RootObject
+                        || meta.origin_lineage_id != payload.encryption.origin_lineage_id
+                        || meta.key_epoch != payload.encryption.key_epoch
                     {
                         return Err(Errno::EIO);
                     }
-                    if let Some(ep) = entry.key_epoch
-                        && meta.key_epoch != ep
-                    {
-                        return Err(Errno::EIO);
-                    }
-                } else if is_encrypted_envelope(bytes) {
+                } else if meta.kind != EnvelopeKind::Node
+                    || !allowed_lineages.contains(&meta.origin_lineage_id)
+                    || meta.key_epoch < KEY_EPOCH_INITIAL
+                    || meta.key_epoch > payload.encryption.key_epoch
+                {
+                    return Err(Errno::EIO);
+                }
+                if let Some(lid) = entry.origin_lineage_id
+                    && meta.origin_lineage_id != lid
+                {
+                    return Err(Errno::EIO);
+                }
+                if let Some(ep) = entry.key_epoch
+                    && meta.key_epoch != ep
+                {
+                    return Err(Errno::EIO);
+                }
+                let child_nodes = meta.outer_edges.iter().map(|(d, _)| *d).collect();
+                let blocks = meta.outer_blocks.clone();
+                Ok(Some(VerifiedNodeEdges {
+                    child_nodes,
+                    blocks,
+                }))
+            } else {
+                if is_encrypted_envelope(bytes) {
                     return Err(Errno::EINVAL);
                 }
+                let mut child_nodes = Vec::new();
+                let mut blocks = Vec::new();
+                if is_root {
+                    let root = RootObject::decode_verified(&entry.digest, bytes)?;
+                    child_nodes.extend(root.subvols.values().copied());
+                } else {
+                    let node = Node::decode_verified(&entry.digest, bytes)?;
+                    match node {
+                        Node::Internal { entries, .. } => {
+                            child_nodes.extend(entries.into_iter().map(|e| e.child));
+                        }
+                        Node::Leaf { entries } => {
+                            for e in entries {
+                                if e.key.kind == cowtree::KIND_EXTENT_DATA
+                                    && let crate::inode::ExtentDataValue::Extent {
+                                        digest: bdig,
+                                        ..
+                                    } = crate::inode::ExtentDataValue::decode(&e.value)?
+                                {
+                                    blocks.push(bdig);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Some(VerifiedNodeEdges {
+                    child_nodes,
+                    blocks,
+                }))
             }
-            ReplicationChunkKind::Block => {
-                if is_enc && bytes.len() <= PACK_ENC_FRAMING_BYTES as usize {
+        }
+        ReplicationChunkKind::Block => {
+            if is_enc {
+                if bytes.len() <= PACK_ENC_FRAMING_BYTES as usize {
+                    return Err(Errno::EIO);
+                }
+                if let Some(lid) = entry.origin_lineage_id
+                    && !allowed_lineages.contains(&lid)
+                {
+                    return Err(Errno::EIO);
+                }
+                if let Some(ep) = entry.key_epoch
+                    && (ep < KEY_EPOCH_INITIAL || ep > payload.encryption.key_epoch)
+                {
                     return Err(Errno::EIO);
                 }
             }
+            Ok(None)
         }
     }
+}
 
-    // 2. Traverse complete Merkle reachability starting from `payload.root_digest`.
+/// Verify complete Merkle graph closure from `payload.root_digest` over lightweight verified node
+/// edges, rejecting any dangling references or unreferenced/smuggled chunks.
+fn verify_merkle_reachability(
+    payload: &SnapshotReplicationPayload,
+    node_graph: &BTreeMap<CasDigest, VerifiedNodeEdges>,
+) -> Result<()> {
+    let entry_map: BTreeMap<CasDigest, &ReplicationChunkEntry> =
+        payload.chunks.iter().map(|c| (c.digest, c)).collect();
+
     let mut visited_nodes: BTreeSet<CasDigest> = BTreeSet::new();
     let mut visited_blocks: BTreeSet<CasDigest> = BTreeSet::new();
-    let mut stack: Vec<(CasDigest, bool)> = vec![(payload.root_digest, true)];
+    let mut stack: Vec<CasDigest> = vec![payload.root_digest];
 
-    while let Some((digest, is_root)) = stack.pop() {
+    while let Some(digest) = stack.pop() {
         if !visited_nodes.insert(digest) {
             continue;
         }
@@ -813,68 +975,27 @@ fn verify_merkle_graph_and_e2ee(
         if entry.kind != ReplicationChunkKind::Node {
             return Err(Errno::EIO);
         }
-        let bytes = chunk_bytes.get(&digest).ok_or(Errno::ENOENT)?;
-        if is_enc {
-            // Zero-knowledge outer graph verification: NEVER decrypts inner plaintext!
-            let meta = inspect_outer_envelope_verified(&digest, bytes)?;
-            if is_root && meta.kind != EnvelopeKind::RootObject {
+        let edges = node_graph.get(&digest).ok_or(Errno::EIO)?;
+        for child_digest in &edges.child_nodes {
+            if !entry_map
+                .get(child_digest)
+                .is_some_and(|e| e.kind == ReplicationChunkKind::Node)
+            {
                 return Err(Errno::EIO);
             }
-            if !is_root && meta.kind != EnvelopeKind::Node {
+            stack.push(*child_digest);
+        }
+        for blk_digest in &edges.blocks {
+            if !entry_map
+                .get(blk_digest)
+                .is_some_and(|e| e.kind == ReplicationChunkKind::Block)
+            {
                 return Err(Errno::EIO);
             }
-            for (child_digest, _) in &meta.outer_edges {
-                if !entry_map
-                    .get(child_digest)
-                    .is_some_and(|e| e.kind == ReplicationChunkKind::Node)
-                {
-                    return Err(Errno::EIO);
-                }
-                stack.push((*child_digest, false));
-            }
-            for blk_digest in &meta.outer_blocks {
-                if !entry_map
-                    .get(blk_digest)
-                    .is_some_and(|e| e.kind == ReplicationChunkKind::Block)
-                {
-                    return Err(Errno::EIO);
-                }
-                visited_blocks.insert(*blk_digest);
-            }
-        } else if is_root {
-            let root = RootObject::decode_verified(&digest, bytes)?;
-            for child in root.subvols.values() {
-                stack.push((*child, false));
-            }
-        } else {
-            let node = Node::decode_verified(&digest, bytes)?;
-            match node {
-                Node::Internal { entries, .. } => {
-                    for e in entries {
-                        stack.push((e.child, false));
-                    }
-                }
-                Node::Leaf { entries } => {
-                    for e in entries {
-                        if e.key.kind == cowtree::KIND_EXTENT_DATA
-                            && let crate::inode::ExtentDataValue::Extent { digest: bdig, .. } =
-                                crate::inode::ExtentDataValue::decode(&e.value)?
-                        {
-                            if !entry_map
-                                .get(&bdig)
-                                .is_some_and(|en| en.kind == ReplicationChunkKind::Block)
-                            {
-                                return Err(Errno::EIO);
-                            }
-                            visited_blocks.insert(bdig);
-                        }
-                    }
-                }
-            }
+            visited_blocks.insert(*blk_digest);
         }
     }
 
-    // Reject unreferenced / smuggled chunks not reachable from root_digest.
     if visited_nodes.len() + visited_blocks.len() != payload.chunks.len() {
         return Err(Errno::EIO);
     }
@@ -883,8 +1004,9 @@ fn verify_merkle_graph_and_e2ee(
 }
 
 /// Pull missing ciphertext chunks incrementally from `source`, verify dual PQC signatures,
-/// anti-rollback generation, failover epoch fencing, SHA-384 chunk integrity, and full E2EE
-/// Merkle graph reachability BEFORE atomically advancing `target`'s replica head.
+/// anti-rollback generation, failover epoch fencing, authoritative primary identity, SHA-384 chunk
+/// integrity, and full E2EE Merkle graph reachability BEFORE atomically advancing `target`'s
+/// replica head.
 pub fn apply_replicated_snapshot<Src: RegionChunkStore, Dst: RegionChunkStore>(
     manifest: &SnapshotReplicationManifest,
     trust: &ReplicationTrustAnchor,
@@ -903,17 +1025,24 @@ pub fn apply_replicated_snapshot<Src: RegionChunkStore, Dst: RegionChunkStore>(
     // 1. Mandatory dual-PQC signature & manifest integrity check.
     verify_replication_manifest(manifest, trust)?;
 
-    // 2. Anti-rollback and failover-epoch fencing against current replica state.
+    // 2. Anti-rollback, authoritative primary identity, and failover-epoch fencing.
     let current = target.load_state(&p.tenant, &p.volume_id)?;
     let (expected_epoch, expected_gen, mut snapshots) = match current {
         Some(ref st) => {
             if st.tenant != p.tenant || st.region != target.region_name() {
                 return Err(Errno::EACCES);
             }
+            // Ordinary replication must never overwrite or demote an active Primary region.
+            if st.role == RegionRole::Primary {
+                return Err(Errno::ESTALE);
+            }
             if p.failover_epoch < st.failover_epoch {
                 return Err(Errno::ESTALE);
             }
-            if st.role == RegionRole::Primary && p.failover_epoch <= st.failover_epoch {
+            // Within the same failover epoch, reject manifests from any non-authoritative primary.
+            if p.failover_epoch == st.failover_epoch
+                && p.source_region != st.authoritative_primary_region
+            {
                 return Err(Errno::ESTALE);
             }
             if p.generation <= st.last_applied_generation {
@@ -935,34 +1064,47 @@ pub fn apply_replicated_snapshot<Src: RegionChunkStore, Dst: RegionChunkStore>(
         None => (0, 0, BTreeMap::new()),
     };
 
-    // 3. Plan incremental delta and pull ONLY missing chunks from `source`.
+    // 3. Plan incremental delta and stream-verify chunks one-by-one (dropping reused chunk buffers
+    // immediately so already-replicated blocks consume zero extra heap memory).
     let missing: BTreeSet<CasDigest> = plan_incremental_delta(manifest, target).into_iter().collect();
-    let mut all_chunk_bytes: BTreeMap<CasDigest, Vec<u8>> = BTreeMap::new();
+    let mut allowed_lineages: BTreeSet<LineageId> = BTreeSet::new();
+    if p.encryption.encryption_mode.is_encrypted() {
+        allowed_lineages.insert(p.encryption.origin_lineage_id);
+        for anc in &p.encryption.ancestor_lineages {
+            allowed_lineages.insert(*anc);
+        }
+    }
+
+    let mut staged_missing: Vec<(CasDigest, ReplicationChunkKind, Vec<u8>)> = Vec::new();
+    let mut node_graph: BTreeMap<CasDigest, VerifiedNodeEdges> = BTreeMap::new();
     let mut transferred_chunks = 0usize;
     let mut reused_chunks = 0usize;
 
     for entry in &p.chunks {
-        let bytes = if missing.contains(&entry.digest) {
+        let is_missing = missing.contains(&entry.digest);
+        let bytes = if is_missing {
             transferred_chunks += 1;
             source.get_chunk(&entry.digest)?
         } else {
             reused_chunks += 1;
             target.get_chunk(&entry.digest)?
         };
-        all_chunk_bytes.insert(entry.digest, bytes);
+        if let Some(edges) = verify_chunk_streaming(p, entry, &bytes, &allowed_lineages)? {
+            node_graph.insert(entry.digest, edges);
+        }
+        if is_missing {
+            staged_missing.push((entry.digest, entry.kind, bytes));
+        }
+        // Reused chunk `bytes` are dropped here after digest/framing/edge verification.
     }
 
-    // 4. Verify every chunk's SHA-384 digest, E2EE outer framing, and complete Merkle reachability
-    // BEFORE persisting any new chunks or advancing the replica head!
-    verify_merkle_graph_and_e2ee(p, &all_chunk_bytes)?;
+    // 4. Verify complete Merkle graph reachability from `root_digest` BEFORE persisting any new
+    // chunks or advancing the replica head!
+    verify_merkle_reachability(p, &node_graph)?;
 
     // 5. Persist newly verified chunks into `target`.
-    for entry in &p.chunks {
-        if missing.contains(&entry.digest)
-            && let Some(bytes) = all_chunk_bytes.remove(&entry.digest)
-        {
-            target.put_chunk(entry.digest, entry.kind, bytes)?;
-        }
+    for (digest, kind, bytes) in staged_missing {
+        target.put_chunk(digest, kind, bytes)?;
     }
 
     // 6. Atomically advance replica state (CAS on expected_epoch + expected_gen).
@@ -982,6 +1124,7 @@ pub fn apply_replicated_snapshot<Src: RegionChunkStore, Dst: RegionChunkStore>(
         volume_id: p.volume_id.clone(),
         region: target.region_name().to_string(),
         role: RegionRole::Replica,
+        authoritative_primary_region: p.source_region.clone(),
         failover_epoch: p.failover_epoch,
         last_applied_generation: p.generation,
         active_root: Some(p.root_digest),
@@ -1024,6 +1167,12 @@ pub fn promote_replica_to_primary<Dst: RegionChunkStore>(
     if cur.tenant != p.tenant || cur.region != p.promoted_region {
         return Err(Errno::EACCES);
     }
+    if cur.role != RegionRole::Replica {
+        return Err(Errno::ESTALE);
+    }
+    if cur.authoritative_primary_region != p.previous_primary_region {
+        return Err(Errno::ESTALE);
+    }
     if p.new_failover_epoch <= cur.failover_epoch {
         return Err(Errno::ESTALE);
     }
@@ -1038,6 +1187,7 @@ pub fn promote_replica_to_primary<Dst: RegionChunkStore>(
         volume_id: cur.volume_id,
         region: cur.region,
         role: RegionRole::Primary,
+        authoritative_primary_region: p.promoted_region.clone(),
         failover_epoch: p.new_failover_epoch,
         last_applied_generation: cur.last_applied_generation,
         active_root: cur.active_root,
@@ -1078,6 +1228,7 @@ pub async fn build_replication_payload_from_cowfs<H: HeadStore, P: PackStore, Ds
     let mut chunks = Vec::new();
     let mut visited_nodes: BTreeSet<Digest> = BTreeSet::new();
     let mut visited_blocks: BTreeSet<Digest> = BTreeSet::new();
+    let mut pack_meta_cache: BTreeMap<PackId, (LineageId, KeyEpoch)> = BTreeMap::new();
     let mut stack: Vec<(Digest, bool)> = vec![(root_digest, true)];
 
     while let Some((digest, is_root)) = stack.pop() {
@@ -1100,6 +1251,23 @@ pub async fn build_replication_payload_from_cowfs<H: HeadStore, P: PackStore, Ds
             for bdig in &meta.outer_blocks {
                 if visited_blocks.insert(*bdig) {
                     let loc = head_store.lookup_block(bdig).await?.ok_or(Errno::ENOENT)?;
+                    if loc.flags & PACK_FLAG_ENC_AES256GCM == 0 {
+                        return Err(Errno::EACCES);
+                    }
+                    let (blk_lineage, blk_epoch) =
+                        if let Some(&cached) = pack_meta_cache.get(&loc.pack_id) {
+                            cached
+                        } else {
+                            let trailer = pack_store.read_pack_trailer(&loc.pack_id).await?;
+                            if trailer.origin_lineage_id.is_zero()
+                                || trailer.key_epoch < KEY_EPOCH_INITIAL
+                            {
+                                return Err(Errno::EIO);
+                            }
+                            let pair = (trailer.origin_lineage_id, trailer.key_epoch);
+                            pack_meta_cache.insert(loc.pack_id.clone(), pair);
+                            pair
+                        };
                     let blk_bytes = pack_store
                         .read_pack_range(&loc.pack_id, loc.offset, loc.len)
                         .await?;
@@ -1113,8 +1281,8 @@ pub async fn build_replication_payload_from_cowfs<H: HeadStore, P: PackStore, Ds
                         kind: ReplicationChunkKind::Block,
                         byte_len: blk_bytes.len() as u32,
                         encrypted: true,
-                        origin_lineage_id: Some(meta.origin_lineage_id),
-                        key_epoch: Some(meta.key_epoch),
+                        origin_lineage_id: Some(blk_lineage),
+                        key_epoch: Some(blk_epoch),
                     });
                 }
             }
@@ -1145,6 +1313,9 @@ pub async fn build_replication_payload_from_cowfs<H: HeadStore, P: PackStore, Ds
                             {
                                 let loc =
                                     head_store.lookup_block(&bdig).await?.ok_or(Errno::ENOENT)?;
+                                if loc.flags & PACK_FLAG_ENC_AES256GCM != 0 {
+                                    return Err(Errno::EINVAL);
+                                }
                                 let blk_bytes = pack_store
                                     .read_pack_range(&loc.pack_id, loc.offset, loc.len)
                                     .await?;

@@ -1804,16 +1804,15 @@ impl ClusterState {
                     .and_then(|a| serde_json::to_value(a).map_err(|_| ClusterError::new(Errno::EIO)))
             }
         };
+        // Always flush committed lease-alarm / watch-notification side effects even if a later step errored.
+        if store.touch_alarm.get() {
+            let _ = self.reschedule_alarm().await;
+        }
+        if store.notify.get() {
+            self.notify_watchers().await;
+        }
         match reply_json {
-            Ok(val) => {
-                if store.touch_alarm.get() {
-                    let _ = self.reschedule_alarm().await;
-                }
-                if store.notify.get() {
-                    self.notify_watchers().await;
-                }
-                Response::from_json(&val)
-            }
+            Ok(val) => Response::from_json(&val),
             Err(err) => cluster_gateway::error_response(&err, false),
         }
     }

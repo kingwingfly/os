@@ -241,13 +241,55 @@ fn intervals_overlap(a_start: &str, a_end: &str, b_start: &str, b_end: &str) -> 
     a_start < b_end && b_start < a_end
 }
 
-fn check_node_write_key(grant: &ClusterGrant, key: &str) -> Result<(), ClusterError> {
+fn check_node_write_key(
+    grant: &ClusterGrant,
+    key: &str,
+    decoded_value: &[u8],
+) -> Result<(), ClusterError> {
     let Some(bound_node) = grant.scope.cluster_node_id.as_deref() else {
         return Ok(());
     };
     let Some((_, rel)) = split_tenant_key(key) else {
         return Err(ClusterError::because(Errno::EINVAL, "invalid key"));
     };
+    // Service discovery records, scheduler workload specs, and the placement epoch are strictly
+    // read-only for enrolled worker nodes (controller/admin only).
+    for ro_prefix in [
+        "services/",
+        "endpointslices/",
+        "service-vips/",
+        "scheduler/workloads/",
+        "scheduler/epoch",
+    ] {
+        if rel == ro_prefix || rel.starts_with(ro_prefix) {
+            return Err(ClusterError::because(
+                Errno::EACCES,
+                "credential cluster_node_id has read-only access to discovery and scheduler specs",
+            ));
+        }
+    }
+    // Enrolled nodes may only update scheduler bindings assigned to themselves, never forge
+    // another node's assignment or self-evict.
+    if rel.starts_with("scheduler/bindings/") {
+        let binding: crate::scheduler::WorkloadBinding = serde_json::from_slice(decoded_value)
+            .map_err(|_| {
+                ClusterError::because(
+                    Errno::EINVAL,
+                    "node binding mutation must encode a valid WorkloadBinding",
+                )
+            })?;
+        binding.validate()?;
+        if binding.tenant != grant.tenant
+            || binding.node_id != bound_node
+            || binding.phase == crate::scheduler::BindingPhase::Evicted
+        {
+            return Err(ClusterError::because(
+                Errno::EACCES,
+                "credential cluster_node_id can only report non-evicted transitions for its own binding",
+            ));
+        }
+        return Ok(());
+    }
     for protected in [
         "nodes/",
         "node-meta/",
@@ -312,6 +354,27 @@ fn check_node_delete_range(
     let Some(bound_node) = grant.scope.cluster_node_id.as_deref() else {
         return Ok(());
     };
+    for ro_dir in [
+        "services/",
+        "endpointslices/",
+        "service-vips/",
+        "scheduler/workloads/",
+        "scheduler/bindings/",
+        "scheduler/epoch",
+    ] {
+        let dir_start = format!("/t/{}/{ro_dir}", grant.tenant);
+        let dir_end = if ro_dir.ends_with('/') {
+            prefix_range_end(&dir_start).unwrap_or_default()
+        } else {
+            exact_key_end(&dir_start)
+        };
+        if intervals_overlap(&resolved.start, &resolved.end, &dir_start, &dir_end) {
+            return Err(ClusterError::because(
+                Errno::EACCES,
+                "credential cluster_node_id cannot delete discovery or scheduler records",
+            ));
+        }
+    }
     for dir in [
         "nodes",
         "node-meta",
@@ -424,8 +487,8 @@ fn authorize_txn_branch(grant: &ClusterGrant, ops: &[TxnOp]) -> Result<(), Clust
                     ));
                 }
                 check_key_prefix(grant, key)?;
-                check_node_write_key(grant, key)?;
                 let decoded = decode_value_b64(value_b64)?;
+                check_node_write_key(grant, key, &decoded)?;
                 total_write_bytes = total_write_bytes.saturating_add(decoded.len());
                 if total_write_bytes > CLUSTER_TXN_MAX_WRITE_BYTES {
                     return Err(ClusterError::because(
@@ -615,7 +678,7 @@ pub fn authorize_lease_access(
     }
     if is_revoke {
         for key in attached_keys {
-            check_node_write_key(grant, key)?;
+            check_node_write_key(grant, key, &[])?;
         }
     }
     Ok(())
