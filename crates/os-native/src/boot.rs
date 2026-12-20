@@ -162,15 +162,21 @@ impl NativeOsHost {
     /// 4. Optionally launch the console shell on PTY 0 (`/dev/pts/0`).
     pub fn boot(cfg: NativeBootConfig) -> Result<Self, String> {
         let allow_stage1_fallback = !cfg.recovery && cfg.boot_entry.is_none();
-        match Self::boot_once(cfg.clone()) {
+        let pre_next_attempt_id = crate::boot_ctl::load_host_boot_state(&cfg.state_dir)
+            .map(|s| s.next_attempt_id)
+            .unwrap_or(1);
+        match Self::boot_once(cfg.clone(), None) {
             Ok(host) => Ok(host),
             Err(first_err) if allow_stage1_fallback => {
-                if let Ok(Some(blessed_qid)) =
-                    crate::boot_ctl::select_blessed_fallback_after_stage1_failure(&cfg.state_dir)
-                {
-                    let mut fb_cfg = cfg;
-                    fb_cfg.boot_entry = Some(blessed_qid);
-                    Self::boot_once(fb_cfg)
+                if let Ok(Some(failed_qid)) = crate::boot_ctl::detect_stage1_failure_for_attempt(
+                    &cfg.state_dir,
+                    pre_next_attempt_id,
+                ) {
+                    let fb_ctx = crate::boot_ctl::NativeStage1FallbackCtx {
+                        failed_qualified_id: failed_qid,
+                        reason: first_err.clone(),
+                    };
+                    Self::boot_once(cfg, Some(fb_ctx))
                 } else {
                     Err(first_err)
                 }
@@ -179,7 +185,10 @@ impl NativeOsHost {
         }
     }
 
-    fn boot_once(cfg: NativeBootConfig) -> Result<Self, String> {
+    fn boot_once(
+        cfg: NativeBootConfig,
+        stage1_fallback: Option<crate::boot_ctl::NativeStage1FallbackCtx>,
+    ) -> Result<Self, String> {
         let host_security = crate::boot_ctl::load_host_security_state(&cfg.state_dir)?;
         let persisted_anchor = crate::boot_ctl::load_host_trust_anchor(&cfg.state_dir)?;
         let trust_with_raw = cfg
@@ -288,6 +297,7 @@ impl NativeOsHost {
                         actor_disk_image,
                         actor_luks_passphrases,
                         actor_boot_entry,
+                        stage1_fallback,
                         actor_gui_event_tx,
                     )
                     .await

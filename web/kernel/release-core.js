@@ -1451,6 +1451,8 @@ function validBootAbsPath(path) {
   return segs.every(seg => seg.length > 0 && seg !== '.' && seg !== '..');
 }
 
+export const EMPTY_SHA384 = '38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b';
+
 export function isBundledKernelWasmPath(wasmPath) {
   if (typeof wasmPath !== 'string') return false;
   const trimmed = wasmPath.trim();

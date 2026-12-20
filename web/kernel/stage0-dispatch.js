@@ -22,6 +22,7 @@
 
 import {
   DIGITS_RE,
+  EMPTY_SHA384,
   EXPECTED_ROOT_KIND_COWFS_ROOT,
   HEX96,
   KERNEL_KIND_KERNEL,
@@ -33,6 +34,7 @@ import {
   cmdlineParam,
   effectiveKernelReleaseSeq,
   extractReleaseSeq,
+  isBundledKernelWasmPath,
   isNodeRuntime,
   parseStrictJsonBytes,
   rejectRawWasmDescriptor,
@@ -45,7 +47,7 @@ import {
 
 export const BOOT_DEFAULT_KERNEL_PATH = '/boot/vmlinuz-os-wasm';
 export const DEFAULT_BOOT_TRIES = 3;
-export const MAX_BOOT_ENTRIES_TRACKED = 64;
+export const MAX_BOOT_ENTRIES_TRACKED = 256;
 
 const REQUIRED_STANDARD_WASM_EXPORTS = [
   { name: 'memory', kind: 'memory' },
@@ -176,6 +178,12 @@ export function recordUnblessedBootFailure(bootState, qualifiedId, releaseSeq = 
 export function resolveCandidateReleaseSeq(entry, descriptor = null, bootState = null, primaryReleaseSeq = null) {
   const signedSeq = effectiveKernelReleaseSeq(descriptor);
   if (signedSeq !== null) return signedSeq;
+  // Alternative non-bundled kernels (ESP-resident or staged) MUST carry authenticated sequence
+  // evidence bound directly to their signed descriptor; never inherit an unrelated slot's
+  // previous boot-state record, unsigned BLS options, or the active release bundle sequence.
+  if (descriptor && !isBundledKernelWasmPath(descriptor.wasm_path)) {
+    return null;
+  }
   const qid = entryQualifiedId(entry);
   const trackedSeq = bootState?.entries?.[qid]?.release_seq;
   if (typeof trackedSeq === 'number' && Number.isSafeInteger(trackedSeq) && trackedSeq > 0) {
@@ -366,8 +374,26 @@ export async function verifyKernelCandidateBeforeCompile({
     });
   }
 
-  // 5. Monotonic anti-rollback check against out-of-/var `security-state` & `trust.min_release_seq`.
-  const primaryRelSeq = isDefaultBundledPrimary && release ? extractReleaseSeq(release) : null;
+  // 5. Resolve location & enforce monotonic anti-rollback against out-of-/var `security-state` & `trust.min_release_seq`.
+  const location = resolveKernelWasmLocation(desc.wasm_path);
+  let bundledMatchesRelease = false;
+  if (location.kind === 'bundled' && isDefaultBundledPrimary && release) {
+    const descSha = await sha384Hex(descriptorBytes, cryptoApi);
+    if (release.kernel_descriptor_sha384 && descSha !== release.kernel_descriptor_sha384) {
+      throw stage0Error('Primary bundled kernel descriptor SHA-384 does not match release.kernel_descriptor_sha384.', {
+        errno: 'EACCES',
+        kind: 'kernel_verify_failed',
+      });
+    }
+    if (release.loader?.client_kernel_sha384 && desc.sha384 !== release.loader.client_kernel_sha384) {
+      throw stage0Error('Bundled kernel descriptor sha384 does not match release.loader.client_kernel_sha384.', {
+        errno: 'EACCES',
+        kind: 'kernel_verify_failed',
+      });
+    }
+    bundledMatchesRelease = true;
+  }
+  const primaryRelSeq = bundledMatchesRelease && release ? extractReleaseSeq(release) : null;
   const candidateReleaseSeq = resolveCandidateReleaseSeq(entry, desc, bootState, primaryRelSeq);
   if (effectiveMinReleaseSeq > 0) {
     if (candidateReleaseSeq === null || candidateReleaseSeq < effectiveMinReleaseSeq) {
@@ -379,24 +405,8 @@ export async function verifyKernelCandidateBeforeCompile({
   }
 
   // 6. Resolve & copy `wasm_path` binary bytes BEFORE SHA-384 verification & WebAssembly.compile.
-  const location = resolveKernelWasmLocation(desc.wasm_path);
   let wasmBytes = null;
   if (location.kind === 'bundled') {
-    if (isDefaultBundledPrimary && release) {
-      const descSha = await sha384Hex(descriptorBytes, cryptoApi);
-      if (release.kernel_descriptor_sha384 && descSha !== release.kernel_descriptor_sha384) {
-        throw stage0Error('Primary bundled kernel descriptor SHA-384 does not match release.kernel_descriptor_sha384.', {
-          errno: 'EACCES',
-          kind: 'kernel_verify_failed',
-        });
-      }
-      if (release.loader?.client_kernel_sha384 && desc.sha384 !== release.loader.client_kernel_sha384) {
-        throw stage0Error('Bundled kernel descriptor sha384 does not match release.loader.client_kernel_sha384.', {
-          errno: 'EACCES',
-          kind: 'kernel_verify_failed',
-        });
-      }
-    }
     if (!bundledWasmBytes) {
       throw stage0Error('Bundled client_kernel_bg.wasm bytes unavailable for Stage 0 verification.', {
         errno: 'ENOENT',
@@ -442,9 +452,19 @@ export async function verifyKernelCandidateBeforeCompile({
 
   // 7. Enforce WebAssembly v1 binary header, 25 MiB ceiling, and exact SHA-384 digest match
   //    STRICTLY BEFORE `WebAssembly.compile`.
+  //    On an explicitly permitted unanchored loopback dev boot (`allowUnsignedDev`, no trust,
+  //    no release), `open_or_create_esp_with_seed` seeds the default bundled descriptor with
+  //    `EMPTY_SHA384`; allow only that exact bundled loopback placeholder while keeping strict
+  //    digest pinning for all authenticated releases, non-placeholder digests, and ESP/staged slots.
   validateWasmBinaryHeader(wasmBytes);
   const actualWasmSha = await sha384Hex(wasmBytes, cryptoApi);
-  if (actualWasmSha !== desc.sha384) {
+  const isUnsignedLoopbackPlaceholder = allowUnsignedDev
+    && !effectiveTrust
+    && !release
+    && location.kind === 'bundled'
+    && isDefaultBundledPrimary
+    && desc.sha384 === EMPTY_SHA384;
+  if (!isUnsignedLoopbackPlaceholder && actualWasmSha !== desc.sha384) {
     throw stage0Error(
       `Kernel WASM binary '${desc.wasm_path}' SHA-384 mismatch before WebAssembly.compile (expected ${desc.sha384}, got ${actualWasmSha}).`,
       { errno: 'EACCES', kind: 'kernel_verify_failed' },
@@ -465,24 +485,38 @@ export async function verifyKernelCandidateBeforeCompile({
     }
   }
 
-  // 8. Enforce release initramfs & root template bindings when present.
+  // 8. Enforce Stage 1 release initramfs & root-template bindings strictly BEFORE compilation
+  //    (matching Rust `WasmKernelDescriptor::validate_multi_kernel_payload` required-field parity).
   if (release) {
-    if (desc.initramfs_sha384 && desc.initramfs_sha384 !== release.initramfs) {
-      throw stage0Error('Kernel descriptor initramfs_sha384 does not match active release.initramfs.', {
-        errno: 'EACCES',
-        kind: 'kernel_verify_failed',
-      });
+    if (release.initramfs && desc.initramfs_sha384 !== release.initramfs) {
+      throw stage0Error(
+        desc.initramfs_sha384
+          ? 'Kernel descriptor initramfs_sha384 does not match active release.initramfs.'
+          : 'Kernel descriptor missing required initramfs_sha384 binding for active release.',
+        { errno: 'EACCES', kind: 'kernel_verify_failed' },
+      );
     }
-    if (
-      desc.expected_root_sha384
-      && desc.expected_root_kind !== EXPECTED_ROOT_KIND_COWFS_ROOT
-      && release.root_template
-      && desc.expected_root_sha384 !== release.root_template
-    ) {
-      throw stage0Error('Kernel descriptor expected_root_sha384 does not match active release.root_template.', {
-        errno: 'EACCES',
-        kind: 'kernel_verify_failed',
-      });
+    if (release.root_template) {
+      if (desc.expected_root_kind === EXPECTED_ROOT_KIND_COWFS_ROOT) {
+        if (!desc.expected_root_sha384) {
+          throw stage0Error(
+            'Kernel descriptor expected_root_kind=os.cowfs.root.sha384 missing expected_root_sha384.',
+            { errno: 'EACCES', kind: 'kernel_verify_failed' },
+          );
+        }
+      } else if (desc.expected_root_sha384) {
+        if (desc.expected_root_sha384 !== release.root_template) {
+          throw stage0Error('Kernel descriptor expected_root_sha384 does not match active release.root_template.', {
+            errno: 'EACCES',
+            kind: 'kernel_verify_failed',
+          });
+        }
+      } else if (desc.kind === KERNEL_KIND_UKI) {
+        throw stage0Error('UKI descriptor missing required expected_root_sha384 binding for active release.', {
+          errno: 'EACCES',
+          kind: 'kernel_verify_failed',
+        });
+      }
     }
   }
 
@@ -565,6 +599,7 @@ export async function verifyKernelCandidateBeforeCompile({
     location,
     wasmBytes,
     wasmSha384: actualWasmSha,
+    unsignedLoopbackPlaceholder: isUnsignedLoopbackPlaceholder,
     jsGlueBytes,
     jsGlueSha384,
     releaseSeq: candidateReleaseSeq,
@@ -710,6 +745,7 @@ export async function dispatchStage0MultiKernel({
   kernelId = '',
   instantiateKernel = null,
   persistBootState = null,
+  recheckTrustBeforeActivate = null,
   nowSec = Math.floor(Date.now() / 1000),
   cryptoApi = globalThis.crypto,
 }) {
@@ -720,17 +756,19 @@ export async function dispatchStage0MultiKernel({
     });
   }
   let state = normalizeBootStateStore(bootState);
+  let activeTrust = trust;
+  let activeSecurityState = securityState;
   const primaryQid = entryQualifiedId(selectedEntry);
   const primaryBlocked = isBootStateEntryBlocked(state, primaryQid);
 
   const tryVerifyAndInstantiate = async (entry, isDefaultBundledPrimary) => {
     const linuxPath = normalizeBootArtifactPath(entry.linux);
     const bundle = await readKernelBundle(entry, linuxPath);
-    const verified = await verifyKernelCandidateBeforeCompile({
+    let verified = await verifyKernelCandidateBeforeCompile({
       entry,
       bundle,
-      trust,
-      securityState,
+      trust: activeTrust,
+      securityState: activeSecurityState,
       release,
       pqc,
       bootState: state,
@@ -745,6 +783,36 @@ export async function dispatchStage0MultiKernel({
       nowSec,
       cryptoApi,
     });
+    if (typeof recheckTrustBeforeActivate === 'function') {
+      const fresh = await recheckTrustBeforeActivate({
+        trust: activeTrust,
+        securityState: activeSecurityState,
+        verified,
+      });
+      if (fresh && fresh.changed) {
+        activeTrust = fresh.trust ?? null;
+        activeSecurityState = fresh.securityState ?? activeSecurityState;
+        verified = await verifyKernelCandidateBeforeCompile({
+          entry,
+          bundle,
+          trust: activeTrust,
+          securityState: activeSecurityState,
+          release,
+          pqc: fresh.pqc ?? pqc,
+          bootState: state,
+          bundledWasmBytes,
+          bundledJsBytes,
+          bundledWasmPinSha384,
+          bundledJsPinSha384,
+          isDefaultBundledPrimary,
+          allowUnsignedDev: fresh.allowUnsignedDev ?? (allowUnsignedDev && !activeTrust),
+          readStagedAsset,
+          requireStandardKernelExports,
+          nowSec,
+          cryptoApi,
+        });
+      }
+    }
     const instance = await instantiateVerifiedKernelModule({
       verified,
       currentActive,
@@ -859,10 +927,13 @@ export async function fallbackAfterStage1BootFailure({
   kernelId = '',
   instantiateKernel = null,
   persistBootState = null,
+  recheckTrustBeforeActivate = null,
   nowSec = Math.floor(Date.now() / 1000),
   cryptoApi = globalThis.crypto,
 }) {
   const failedQid = entryQualifiedId(failedEntry);
+  let activeTrust = trust;
+  let activeSecurityState = securityState;
   let state = recordUnblessedBootFailure(
     bootState,
     failedQid,
@@ -878,11 +949,11 @@ export async function fallbackAfterStage1BootFailure({
     try {
       const linuxPath = normalizeBootArtifactPath(cand.linux);
       const bundle = await readKernelBundle(cand, linuxPath);
-      const verified = await verifyKernelCandidateBeforeCompile({
+      let verified = await verifyKernelCandidateBeforeCompile({
         entry: cand,
         bundle,
-        trust,
-        securityState,
+        trust: activeTrust,
+        securityState: activeSecurityState,
         release,
         pqc,
         bootState: state,
@@ -897,6 +968,36 @@ export async function fallbackAfterStage1BootFailure({
         nowSec,
         cryptoApi,
       });
+      if (typeof recheckTrustBeforeActivate === 'function') {
+        const fresh = await recheckTrustBeforeActivate({
+          trust: activeTrust,
+          securityState: activeSecurityState,
+          verified,
+        });
+        if (fresh && fresh.changed) {
+          activeTrust = fresh.trust ?? null;
+          activeSecurityState = fresh.securityState ?? activeSecurityState;
+          verified = await verifyKernelCandidateBeforeCompile({
+            entry: cand,
+            bundle,
+            trust: activeTrust,
+            securityState: activeSecurityState,
+            release,
+            pqc: fresh.pqc ?? pqc,
+            bootState: state,
+            bundledWasmBytes,
+            bundledJsBytes,
+            bundledWasmPinSha384,
+            bundledJsPinSha384,
+            isDefaultBundledPrimary: false,
+            allowUnsignedDev: fresh.allowUnsignedDev ?? (allowUnsignedDev && !activeTrust),
+            readStagedAsset,
+            requireStandardKernelExports,
+            nowSec,
+            cryptoApi,
+          });
+        }
+      }
       const instance = await instantiateVerifiedKernelModule({
         verified,
         currentActive,

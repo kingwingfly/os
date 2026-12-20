@@ -333,7 +333,14 @@ async function remountRootForReboot() {
   const prof = kernelCtx.bootProfileStore ? await kernelCtx.bootProfileStore.load() : null;
   let rbBootRes = { stage: 'stage2' };
   if (kernelCtx.cowfsStore) {
-    const rbOptsJson = kernelCtx.bootOptsCached ? JSON.stringify(kernelCtx.bootOptsCached) : undefined;
+    let rbOpts = { ...(kernelCtx.bootOptsCached ?? {}) };
+    if (typeof kernelCtx.dispatchKernelForReboot === 'function') {
+      const dispatched = await kernelCtx.dispatchKernelForReboot(prof);
+      if (dispatched?.attemptOpts) rbOpts = dispatched.attemptOpts;
+    } else if (typeof kernelCtx.activeKernelWasmSha384 === 'string' && kernelCtx.activeKernelWasmSha384) {
+      rbOpts.dispatchedKernelSha384 = kernelCtx.activeKernelWasmSha384;
+    }
+    const rbOptsJson = Object.keys(rbOpts).length > 0 ? JSON.stringify(rbOpts) : undefined;
     if (kernelCtx.bootProfileStore && !prof?.root?.cow_fs?.volume_uuid) {
       rbBootRes = await kernelCtx.bootProfileStore.withProvisionLock(async () => {
         const freshProfile = await kernelCtx.bootProfileStore.load();

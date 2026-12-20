@@ -1366,6 +1366,8 @@ pub struct MultiKernelEspSlot<'a> {
     pub wasm_bytes: &'a [u8],
     pub initrd_rel: &'a str,
     pub initramfs_sha384: &'a str,
+    pub expected_root_sha384: Option<&'a str>,
+    pub expected_root_kind: Option<&'a str>,
     pub cmdline: &'a str,
     pub is_uki: bool,
     pub release_seq: u64,
@@ -1401,7 +1403,7 @@ pub fn install_multikernel_esp_slot(
             &wasm_sha384,
             slot.initramfs_sha384,
             Some(slot.cmdline),
-            None,
+            slot.expected_root_sha384,
         )
     } else {
         let mut d = abi::boot::default_kernel_descriptor_with_digests(
@@ -1410,8 +1412,12 @@ pub fn install_multikernel_esp_slot(
             slot.initramfs_sha384,
         );
         d.default_cmdline = Some(slot.cmdline.to_string());
+        d.expected_root_sha384 = slot.expected_root_sha384.map(str::to_string);
         d
     };
+    if let Some(kind) = slot.expected_root_kind {
+        desc.expected_root_kind = Some(kind.to_string());
+    }
     desc.wasm_path = wasm_path_canonical;
     desc.release_seq = Some(slot.release_seq);
     desc.validate()
@@ -1465,10 +1471,20 @@ pub fn install_multikernel_esp_slot(
 
     if let Some(tries) = slot.tries_left {
         let bs_path = esp_root.join("loader/boot-state.json");
-        let mut bstate: abi::boot_ctl::BootStateStore = fs::read(&bs_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let mut bstate: abi::boot_ctl::BootStateStore = match fs::read(&bs_path) {
+            Ok(bytes) => {
+                let parsed: abi::boot_ctl::BootStateStore = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("parse {} (refusing to overwrite): {e}", bs_path.display()))?;
+                parsed
+                    .validate()
+                    .map_err(|e| format!("invalid {} (refusing to overwrite): {e}", bs_path.display()))?;
+                parsed
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                abi::boot_ctl::BootStateStore::new()
+            }
+            Err(e) => return Err(format!("read {}: {e}", bs_path.display()).into()),
+        };
         bstate
             .register_tries(&qualified_id, tries, Some(slot.release_seq), 1_700_000_000)
             .map_err(|e| format!("register slot tries: {e}"))?;
@@ -1786,6 +1802,7 @@ mod tests {
         trust.add_release_key(&pk).unwrap();
         trust.add_release_slh_key(&slh_pk).unwrap();
         let initrd_sha = os_image::digest(b"initramfs-ab-test");
+        let root_tpl_sha = os_image::digest(b"root-template-ab-test");
         let wasm_a = b"\0asm\x01\x00\x00\x00\x00\x08\x06slot-a\x01";
         let wasm_b = b"\0asm\x01\x00\x00\x00\x00\x08\x06slot-b\x02";
 
@@ -1801,6 +1818,8 @@ mod tests {
                 wasm_rel: "kernels/slot-a.wasm",
                 wasm_bytes: wasm_a,
                 initramfs_sha384: &initrd_sha,
+                expected_root_sha384: Some(&root_tpl_sha),
+                expected_root_kind: Some(abi::boot::EXPECTED_ROOT_KIND_ROOT_TEMPLATE),
                 cmdline: "root=cowfs:UUID=auto ro os.release_seq=10 init=/usr/bin/init",
                 is_uki: true,
                 release_seq: 10,
@@ -1814,6 +1833,10 @@ mod tests {
         assert_eq!(desc_a.wasm_path, "/boot/kernels/slot-a.wasm");
         assert_eq!(desc_a.sha384, os_image::digest(wasm_a));
         assert_eq!(desc_a.release_seq, Some(10));
+        assert_eq!(desc_a.expected_root_sha384.as_deref(), Some(root_tpl_sha.as_str()));
+        desc_a
+            .validate_multi_kernel_payload(&desc_a.sha384, Some(&initrd_sha), Some(&root_tpl_sha))
+            .expect("packaged UKI slot must satisfy production validate_multi_kernel_payload");
 
         let desc_b = super::install_multikernel_esp_slot(
             &dir,
@@ -1827,6 +1850,8 @@ mod tests {
                 wasm_rel: "kernels/slot-b.wasm",
                 wasm_bytes: wasm_b,
                 initramfs_sha384: &initrd_sha,
+                expected_root_sha384: Some(&root_tpl_sha),
+                expected_root_kind: Some(abi::boot::EXPECTED_ROOT_KIND_ROOT_TEMPLATE),
                 cmdline: "root=cowfs:UUID=auto ro os.release_seq=11 init=/usr/bin/init",
                 is_uki: false,
                 release_seq: 11,

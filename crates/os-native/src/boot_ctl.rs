@@ -1241,6 +1241,14 @@ pub fn resolve_candidate_release_seq_for_descriptor(
     if let Some(seq) = kdesc.and_then(|k| k.effective_release_seq()) {
         return Some(seq);
     }
+    // P1 #7: Alternative non-bundled kernels (ESP-resident or staged) MUST carry authenticated
+    // sequence evidence directly inside their signed descriptor; never inherit an unrelated slot's
+    // previous boot-state record, unsigned BLS options, or the active release bundle sequence.
+    if let Some(k) = kdesc
+        && !abi::boot::is_bundled_kernel_wasm_path(&k.wasm_path)
+    {
+        return None;
+    }
     resolve_candidate_release_seq(
         store,
         qualified_id,
@@ -1250,19 +1258,27 @@ pub fn resolve_candidate_release_seq_for_descriptor(
     )
 }
 
-/// If the currently active boot attempt in `$STATE/boot-state.json` is an unblessed non-fallback
-/// entry that failed before `/run/os/boot-healthy`, mark it `Bad` when its tries reached `0` and
-/// return the highest-priority blessed `Good` same-source fallback entry ID (satisfying
-/// `min_release_seq`) so [`crate::NativeOsHost::boot`] can cleanly retry without wiping user data.
-pub fn select_blessed_fallback_after_stage1_failure(
+/// Stage 1 automatic fallback retry context carried across a native host retry so fallback
+/// selects from live, verified, BLS-ordered ESP entries and preserves `fallback_used = true`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeStage1FallbackCtx {
+    pub failed_qualified_id: String,
+    pub reason: String,
+}
+
+/// Inspect `$STATE/boot-state.json` after a failed `NativeOsHost::boot_once`: strictly verify that
+/// `active_attempt` was allocated by THIS boot (`attempt_id >= min_attempt_id`), is not already a
+/// fallback attempt, and targets an unblessed entry. Marks the entry `Bad` if `tries_left == 0`
+/// and returns its `qualified_id` so the retry selects a live blessed candidate from the ESP.
+pub fn detect_stage1_failure_for_attempt(
     state_dir: &Path,
+    min_attempt_id: u64,
 ) -> Result<Option<String>, String> {
     let mut store = load_host_boot_state(state_dir)?;
-    let security = load_host_security_state(state_dir)?;
     let Some(active) = store.active_attempt.clone() else {
         return Ok(None);
     };
-    if active.fallback_used {
+    if active.attempt_id < min_attempt_id || active.fallback_used {
         return Ok(None);
     }
     let failed_qid = active.qualified_id.clone();
@@ -1275,20 +1291,7 @@ pub fn select_blessed_fallback_after_stage1_failure(
         }
     }
     save_host_boot_state(state_dir, &store).map_err(|e| e.to_string())?;
-    let fallback = store
-        .entries
-        .iter()
-        .filter(|(qid, rec)| {
-            *qid != &failed_qid
-                && rec.status == abi::boot_ctl::BootAttemptStatus::Good
-                && abi::boot::parse_qualified_bls_id(qid)
-                    .map(|(src, _)| src == active.source)
-                    .unwrap_or(false)
-                && security.allows_release_seq(rec.release_seq)
-        })
-        .max_by_key(|(_, rec)| (rec.release_seq.unwrap_or(0), rec.last_blessed_attempt_id.unwrap_or(0)))
-        .map(|(qid, _)| qid.clone());
-    Ok(fallback)
+    Ok(Some(failed_qid))
 }
 
 /// Inspect an optional kernel descriptor staged inside `/run/nextroot` (checking

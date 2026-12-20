@@ -380,6 +380,8 @@ async fn native_stage1_esp_enforces_pqc_kernel_v3_signature_and_rejects_raw_wasm
                 initramfs_descriptor_sha384: Some(&initrd_desc_sha),
                 root_template_sha384: None,
                 release_seq: None,
+                release_id: None,
+                bundle_dir: None,
             };
 
             let (esp, _, active, _) = resolve_native_stage1_esp(
@@ -697,6 +699,8 @@ async fn native_stage1_esp_upgrades_changed_kernel_and_initramfs_preserving_cust
                 initramfs_descriptor_sha384: Some(&id_a),
                 root_template_sha384: None,
                 release_seq: None,
+                release_id: None,
+                bundle_dir: None,
             };
             let bind_b = NativeEspReleaseBinding {
                 kernel_descriptor_sha384: &kd_b,
@@ -705,6 +709,8 @@ async fn native_stage1_esp_upgrades_changed_kernel_and_initramfs_preserving_cust
                 initramfs_descriptor_sha384: Some(&id_b),
                 root_template_sha384: None,
                 release_seq: None,
+                release_id: None,
+                bundle_dir: None,
             };
 
             // 1. Boot Release A -> seeds fresh ESP; add custom user BLS entry & custom kernel file.
@@ -13594,6 +13600,78 @@ async fn write_file_on_any_fs(
     fs.release(&open).await
 }
 
+/// Build a real executable WebAssembly v1 native-ABI kernel binary exporting:
+/// `memory`, `os_kernel_abi_version() -> i32`, `os_kernel_init() -> i32`, `os_kernel_tag() -> i32`.
+fn build_native_abi_kernel_wasm(abi_ver: i32, init_rc: i32, tag: i32) -> Vec<u8> {
+    fn enc_u32(mut v: u32, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn enc_i32(mut v: i32, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            let sign = (b & 0x40) != 0;
+            let done = (v == 0 && !sign) || (v == -1 && sign);
+            if !done {
+                b |= 0x80;
+            }
+            out.push(b);
+            if done {
+                break;
+            }
+        }
+    }
+    fn enc_sec(id: u8, payload: &[u8], out: &mut Vec<u8>) {
+        out.push(id);
+        enc_u32(payload.len() as u32, out);
+        out.extend_from_slice(payload);
+    }
+    fn enc_str(s: &str, out: &mut Vec<u8>) {
+        enc_u32(s.len() as u32, out);
+        out.extend_from_slice(s.as_bytes());
+    }
+    let mut wasm = b"\0asm\x01\x00\x00\x00".to_vec();
+    // Type section: 1 type `() -> i32`
+    enc_sec(1, &[1, 0x60, 0, 1, 0x7f], &mut wasm);
+    // Function section: 3 functions of type 0
+    enc_sec(3, &[3, 0, 0, 0], &mut wasm);
+    // Memory section: 1 memory min=1 page
+    enc_sec(5, &[1, 0x00, 1], &mut wasm);
+    // Export section: memory + 3 functions
+    let mut exp = vec![4];
+    enc_str("memory", &mut exp);
+    exp.extend_from_slice(&[0x02, 0]);
+    for (idx, name) in ["os_kernel_abi_version", "os_kernel_init", "os_kernel_tag"]
+        .iter()
+        .enumerate()
+    {
+        enc_str(name, &mut exp);
+        exp.extend_from_slice(&[0x00, idx as u8]);
+    }
+    enc_sec(7, &exp, &mut wasm);
+    // Code section: 3 bodies returning i32 constants
+    let mut code = vec![3];
+    for val in [abi_ver, init_rc, tag] {
+        let mut body = vec![0, 0x41];
+        enc_i32(val, &mut body);
+        body.push(0x0b);
+        enc_u32(body.len() as u32, &mut code);
+        code.extend_from_slice(&body);
+    }
+    enc_sec(10, &code, &mut wasm);
+    wasm
+}
+
 #[tokio::test]
 async fn native_multikernel_cowfs_esp_selection_tamper_symlink_and_tries_fallback() {
     let local = tokio::task::LocalSet::new();
@@ -13634,9 +13712,11 @@ async fn native_multikernel_cowfs_esp_selection_tamper_symlink_and_tries_fallbac
             )
             .unwrap();
 
-            // Two distinct spec-valid WebAssembly v1 binaries (validated by wasmtime).
-            let wasm_a = b"\0asm\x01\x00\x00\x00\x00\x08\x06slot-a\x01";
-            let wasm_b = b"\0asm\x01\x00\x00\x00\x00\x08\x06slot-b\x02";
+            // Two distinct executable native-ABI WebAssembly v1 binaries (actually instantiated in Wasmtime).
+            let wasm_a_vec = build_native_abi_kernel_wasm(1, 0, 101);
+            let wasm_b_vec = build_native_abi_kernel_wasm(1, 0, 202);
+            let wasm_a = wasm_a_vec.as_slice();
+            let wasm_b = wasm_b_vec.as_slice();
             let sha_a = os_image::digest(wasm_a);
             let sha_b = os_image::digest(wasm_b);
 
@@ -13808,7 +13888,7 @@ async fn native_multikernel_cowfs_esp_selection_tamper_symlink_and_tries_fallbac
             esp.close_clean().await.unwrap();
             drop(esp);
 
-            // 1. Default boot dispatches Slot B with exact metadata.
+            // 1. Default boot dispatches & ACTUALLY executes Slot B (`tag=202`) in Wasmtime.
             let res_b = resolve_native_stage1_esp_with_boot_state_entry(
                 Rc::clone(&hs),
                 Rc::clone(&ps),
@@ -13821,18 +13901,26 @@ async fn native_multikernel_cowfs_esp_selection_tamper_symlink_and_tries_fallbac
                 None,
                 Some(&dir),
                 None,
+                None,
             )
             .await
             .expect("default Slot B must verify and boot");
             assert_eq!(res_b.active.entry_id, "os-slot-b.conf");
             assert_eq!(res_b.active.release_seq, Some(11));
             assert!(!res_b.active.fallback_used);
+            assert_eq!(
+                res_b.dispatched_kernel,
+                NativeKernelExecution::WasmtimeNativeAbi {
+                    abi_version: 1,
+                    kernel_tag: Some(202),
+                }
+            );
             let kb = res_b.active.kernel.as_ref().expect("Slot B descriptor");
             assert_eq!(kb.wasm_path, "/boot/kernels/slot-b.wasm");
             assert_eq!(kb.sha384, sha_b);
             res_b.esp.close_clean().await.unwrap();
 
-            // 2. Explicit `--boot-entry os-slot-a.conf` dispatches Slot A.
+            // 2. Explicit `--boot-entry os-slot-a.conf` dispatches & executes Slot A (`tag=101`).
             let res_a = resolve_native_stage1_esp_with_boot_state_entry(
                 Rc::clone(&hs),
                 Rc::clone(&ps),
@@ -13845,11 +13933,19 @@ async fn native_multikernel_cowfs_esp_selection_tamper_symlink_and_tries_fallbac
                 None,
                 Some(&dir),
                 Some("os-slot-a.conf"),
+                None,
             )
             .await
             .expect("explicit Slot A must verify and boot");
             assert_eq!(res_a.active.entry_id, "os-slot-a.conf");
             assert_eq!(res_a.active.release_seq, Some(10));
+            assert_eq!(
+                res_a.dispatched_kernel,
+                NativeKernelExecution::WasmtimeNativeAbi {
+                    abi_version: 1,
+                    kernel_tag: Some(101),
+                }
+            );
             let ka = res_a.active.kernel.as_ref().expect("Slot A descriptor");
             assert_eq!(ka.wasm_path, "/boot/kernels/slot-a.wasm");
             assert_eq!(ka.sha384, sha_a);
@@ -13868,6 +13964,7 @@ async fn native_multikernel_cowfs_esp_selection_tamper_symlink_and_tries_fallbac
                 None,
                 Some(&dir),
                 Some("os-raw.conf"),
+                None,
             )
             .await
             .err()
@@ -13875,6 +13972,128 @@ async fn native_multikernel_cowfs_esp_selection_tamper_symlink_and_tries_fallbac
             assert!(
                 raw_err.contains("verify") || raw_err.contains("signature") || raw_err.contains("raw WebAssembly"),
                 "unexpected raw wasm error: {raw_err}"
+            );
+
+            // 3b. Empty WASM stub without ABI exports AND unsequenced alternative ESP kernel under
+            //     nonzero min_release_seq MUST both fail closed (Codex P1 #1 & P1 #7).
+            let esp_neg = Rc::new(
+                CowFs::open(
+                    Rc::clone(&hs),
+                    Rc::clone(&ps),
+                    VolumeId(abi::boot::ESP_VOLUME_ID.to_string()),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_native(Rc::clone(&clk)),
+                )
+                .await
+                .unwrap(),
+            );
+            let stub_wasm = b"\0asm\x01\x00\x00\x00";
+            let stub_sha = os_image::digest(stub_wasm);
+            let mut desc_stub =
+                abi::boot::default_kernel_descriptor_with_digests("6.2.0", &stub_sha, &init_sha);
+            desc_stub.wasm_path = "/boot/kernels/stub.wasm".into();
+            desc_stub.release_seq = Some(12);
+            let raw_stub = serde_json::to_vec(&desc_stub).unwrap();
+            let sig_stub = serde_json::to_vec(
+                &os_image::sign_dual_v4(
+                    os_image::SIGNING_DOMAIN_KERNEL_V4,
+                    &raw_stub,
+                    &seed,
+                    &slh_sk,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            native_cowfs_write_file(&esp_neg, &["kernels"], "stub.wasm", stub_wasm, 0o644)
+                .await
+                .unwrap();
+            native_cowfs_write_file(&esp_neg, &[], "vmlinuz-stub", &raw_stub, 0o644)
+                .await
+                .unwrap();
+            native_cowfs_write_file(&esp_neg, &[], "vmlinuz-stub.sig", &sig_stub, 0o644)
+                .await
+                .unwrap();
+            native_cowfs_write_file(
+                &esp_neg,
+                &["loader", "entries"],
+                "os-stub.conf",
+                b"title Stub Empty WASM\nlinux /vmlinuz-stub\ninitrd /initramfs-os.img\noptions root=cowfs:UUID=auto ro os.release_seq=12 init=/usr/bin/init\n",
+                0o644,
+            )
+            .await
+            .unwrap();
+            let mut desc_unseq =
+                abi::boot::default_kernel_descriptor_with_digests("6.3.0", &sha_b, &init_sha);
+            desc_unseq.wasm_path = "/boot/kernels/slot-b.wasm".into();
+            desc_unseq.release_seq = None;
+            let raw_unseq = serde_json::to_vec(&desc_unseq).unwrap();
+            let sig_unseq = serde_json::to_vec(
+                &os_image::sign_dual_v4(
+                    os_image::SIGNING_DOMAIN_KERNEL_V4,
+                    &raw_unseq,
+                    &seed,
+                    &slh_sk,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            native_cowfs_write_file(&esp_neg, &[], "vmlinuz-unseq", &raw_unseq, 0o644)
+                .await
+                .unwrap();
+            native_cowfs_write_file(&esp_neg, &[], "vmlinuz-unseq.sig", &sig_unseq, 0o644)
+                .await
+                .unwrap();
+            native_cowfs_write_file(
+                &esp_neg,
+                &["loader", "entries"],
+                "os-unseq.conf",
+                b"title Unsequenced Slot\nlinux /vmlinuz-unseq\ninitrd /initramfs-os.img\noptions root=cowfs:UUID=auto ro os.release_seq=99 init=/usr/bin/init\n",
+                0o644,
+            )
+            .await
+            .unwrap();
+            esp_neg.close_clean().await.unwrap();
+            drop(esp_neg);
+
+            let stub_err = resolve_native_stage1_esp_with_boot_state_entry(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                &profile,
+                Rc::clone(&clk),
+                Some(&trust),
+                None,
+                None,
+                None,
+                None,
+                Some(&dir),
+                Some("os-stub.conf"),
+                None,
+            )
+            .await
+            .err()
+            .expect("empty stub WASM without kernel exports must fail closed (ENOEXEC)");
+            assert!(stub_err.contains("ENOEXEC"), "unexpected stub error: {stub_err}");
+
+            let unseq_err = resolve_native_stage1_esp_with_boot_state_entry(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                &profile,
+                Rc::clone(&clk),
+                Some(&trust),
+                None,
+                None,
+                None,
+                None,
+                Some(&dir),
+                Some("os-unseq.conf"),
+                None,
+            )
+            .await
+            .err()
+            .expect("unsequenced alternative ESP kernel must not inherit BLS options os.release_seq=99");
+            assert!(
+                unseq_err.contains("min_release_seq"),
+                "unexpected unsequenced rollback error: {unseq_err}"
             );
 
             // 4. Tamper Slot B's `wasm_path` binary on ESP -> default boot fails Slot B verification,
@@ -13894,7 +14113,7 @@ async fn native_multikernel_cowfs_esp_selection_tamper_symlink_and_tries_fallbac
                 &esp_tamper,
                 &["kernels"],
                 "slot-b.wasm",
-                b"\0asm\x01\x00\x00\x00\x00\x08\x06slot-b\xff",
+                &build_native_abi_kernel_wasm(1, 0, 999),
                 0o644,
             )
             .await
@@ -13914,12 +14133,20 @@ async fn native_multikernel_cowfs_esp_selection_tamper_symlink_and_tries_fallbac
                 None,
                 Some(&dir),
                 None,
+                None,
             )
             .await
             .expect("tampered unblessed Slot B must automatically fall back to blessed Slot A");
             assert_eq!(res_fb.active.entry_id, "os-slot-a.conf");
             assert!(res_fb.active.fallback_used);
             assert_eq!(res_fb.active.kernel.as_ref().unwrap().sha384, sha_a);
+            assert_eq!(
+                res_fb.dispatched_kernel,
+                NativeKernelExecution::WasmtimeNativeAbi {
+                    abi_version: 1,
+                    kernel_tag: Some(101),
+                }
+            );
             res_fb.esp.close_clean().await.unwrap();
 
             let post_state = crate::boot_ctl::load_host_boot_state(&dir).unwrap();
@@ -13969,6 +14196,7 @@ async fn native_multikernel_cowfs_esp_selection_tamper_symlink_and_tries_fallbac
                 None,
                 Some(&dir),
                 Some("os-slot-b.conf"),
+                None,
             )
             .await
             .err()
@@ -13978,7 +14206,7 @@ async fn native_multikernel_cowfs_esp_selection_tamper_symlink_and_tries_fallbac
                 "expected symlink rejection, got: {sym_err}"
             );
 
-            // 6. Stage 1 failure fallback helper selects blessed Slot A without wiping user data.
+            // 6. Stage 1 failure detection + live BLS retry preserves `fallback_used == true` (P2 #10-12).
             let mut s1_state = abi::boot_ctl::BootStateStore::new();
             let s1_a = s1_state
                 .begin_attempt_or_fallback(
@@ -13998,6 +14226,7 @@ async fn native_multikernel_cowfs_esp_selection_tamper_symlink_and_tries_fallbac
             s1_state
                 .register_tries("local:os-slot-b.conf", 1, Some(11), 1_735_200_202)
                 .unwrap();
+            let pre_b_attempt_id = s1_state.next_attempt_id;
             let cand_b = abi::boot_ctl::BootCandidate {
                 qualified_id: "local:os-slot-b.conf".into(),
                 source: abi::boot::BlsEntrySource::Local,
@@ -14015,14 +14244,54 @@ async fn native_multikernel_cowfs_esp_selection_tamper_symlink_and_tries_fallbac
                 )
                 .unwrap();
             crate::boot_ctl::save_host_boot_state(&dir, &s1_state).unwrap();
-            let fb_id = crate::boot_ctl::select_blessed_fallback_after_stage1_failure(&dir)
-                .unwrap();
-            assert_eq!(fb_id.as_deref(), Some("local:os-slot-a.conf"));
+            // Stale min_attempt_id newer than active attempt MUST NOT trigger fallback.
+            assert_eq!(
+                crate::boot_ctl::detect_stage1_failure_for_attempt(&dir, pre_b_attempt_id + 10)
+                    .unwrap(),
+                None
+            );
+            let failed_qid =
+                crate::boot_ctl::detect_stage1_failure_for_attempt(&dir, pre_b_attempt_id)
+                    .unwrap();
+            assert_eq!(failed_qid.as_deref(), Some("local:os-slot-b.conf"));
             let after_s1 = crate::boot_ctl::load_host_boot_state(&dir).unwrap();
             assert_eq!(
                 after_s1.entries["local:os-slot-b.conf"].status,
                 abi::boot_ctl::BootAttemptStatus::Bad
             );
+            let fb_ctx = crate::boot_ctl::NativeStage1FallbackCtx {
+                failed_qualified_id: failed_qid.unwrap(),
+                reason: "Stage 1 init failed".into(),
+            };
+            let res_s1_fb = resolve_native_stage1_esp_with_boot_state_entry(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                &profile,
+                Rc::clone(&clk),
+                Some(&trust),
+                None,
+                None,
+                None,
+                None,
+                Some(&dir),
+                None,
+                Some(&fb_ctx),
+            )
+            .await
+            .expect("Stage 1 retry via live BLS fallback must select blessed Slot A");
+            assert_eq!(res_s1_fb.active.entry_id, "os-slot-a.conf");
+            assert!(
+                res_s1_fb.active.fallback_used,
+                "Stage 1 fallback retry MUST preserve fallback_used = true"
+            );
+            assert_eq!(
+                res_s1_fb.dispatched_kernel,
+                NativeKernelExecution::WasmtimeNativeAbi {
+                    abi_version: 1,
+                    kernel_tag: Some(101),
+                }
+            );
+            res_s1_fb.esp.close_clean().await.unwrap();
 
             let _ = fs::remove_dir_all(&dir);
         })
@@ -14104,8 +14373,10 @@ async fn native_multikernel_vfat_fat32_esp_ab_switching_and_fallback_parity() {
             )
             .unwrap();
 
-            let wasm_a = b"\0asm\x01\x00\x00\x00\x00\x08\x06vfat-a\x01";
-            let wasm_b = b"\0asm\x01\x00\x00\x00\x00\x08\x06vfat-b\x02";
+            let wasm_a_vec = build_native_abi_kernel_wasm(1, 0, 301);
+            let wasm_b_vec = build_native_abi_kernel_wasm(1, 0, 302);
+            let wasm_a = wasm_a_vec.as_slice();
+            let wasm_b = wasm_b_vec.as_slice();
             let sha_a = os_image::digest(wasm_a);
             let sha_b = os_image::digest(wasm_b);
 
@@ -14246,7 +14517,7 @@ async fn native_multikernel_vfat_fat32_esp_ab_switching_and_fallback_parity() {
             crate::boot_ctl::save_host_boot_state(&dir, &bstate).unwrap();
             crate::boot_ctl::merge_and_save_host_security_state(&dir, &sec).unwrap();
 
-            // 1. Default FAT32 ESP boot dispatches Slot B.
+            // 1. Default FAT32 ESP boot dispatches & executes Slot B (`tag=302`).
             let res_b = resolve_native_stage1_esp_on_volume_with_entry(
                 NativeEspVolume::Vfat(open_vfat().await),
                 false,
@@ -14259,6 +14530,7 @@ async fn native_multikernel_vfat_fat32_esp_ab_switching_and_fallback_parity() {
                 None,
                 Some(&dir),
                 None,
+                None,
             )
             .await
             .expect("FAT32 ESP Slot B must verify and boot");
@@ -14266,13 +14538,20 @@ async fn native_multikernel_vfat_fat32_esp_ab_switching_and_fallback_parity() {
             assert_eq!(res_b.active.release_seq, Some(21));
             assert!(!res_b.active.fallback_used);
             assert_eq!(
+                res_b.dispatched_kernel,
+                NativeKernelExecution::WasmtimeNativeAbi {
+                    abi_version: 1,
+                    kernel_tag: Some(302),
+                }
+            );
+            assert_eq!(
                 res_b.active.kernel.as_ref().unwrap().wasm_path,
                 "/boot/kernels/slot-b.wasm"
             );
             assert_eq!(res_b.active.kernel.as_ref().unwrap().sha384, sha_b);
             res_b.esp.close_clean().await.unwrap();
 
-            // 2. Explicit `--boot-entry os-slot-a.conf` dispatches Slot A on FAT32 ESP.
+            // 2. Explicit `--boot-entry os-slot-a.conf` dispatches & executes Slot A (`tag=301`) on FAT32 ESP.
             let res_a = resolve_native_stage1_esp_on_volume_with_entry(
                 NativeEspVolume::Vfat(open_vfat().await),
                 false,
@@ -14285,12 +14564,20 @@ async fn native_multikernel_vfat_fat32_esp_ab_switching_and_fallback_parity() {
                 None,
                 Some(&dir),
                 Some("os-slot-a.conf"),
+                None,
             )
             .await
             .expect("FAT32 ESP Slot A must verify and boot");
             assert_eq!(res_a.active.entry_id, "os-slot-a.conf");
             assert_eq!(res_a.active.release_seq, Some(20));
             assert_eq!(res_a.active.kernel.as_ref().unwrap().sha384, sha_a);
+            assert_eq!(
+                res_a.dispatched_kernel,
+                NativeKernelExecution::WasmtimeNativeAbi {
+                    abi_version: 1,
+                    kernel_tag: Some(301),
+                }
+            );
             res_a.esp.close_clean().await.unwrap();
 
             // 3. Tamper `/kernels/slot-b.wasm` on FAT32 ESP -> automatic tries-based fallback to blessed Slot A!
@@ -14299,7 +14586,7 @@ async fn native_multikernel_vfat_fat32_esp_ab_switching_and_fallback_parity() {
                 vfat_tamper.as_ref(),
                 &["kernels"],
                 "slot-b.wasm",
-                b"\0asm\x01\x00\x00\x00\x00\x08\x06vfat-b\xff",
+                &build_native_abi_kernel_wasm(1, 0, 999),
             )
             .await
             .unwrap();
@@ -14318,12 +14605,20 @@ async fn native_multikernel_vfat_fat32_esp_ab_switching_and_fallback_parity() {
                 None,
                 Some(&dir),
                 None,
+                None,
             )
             .await
             .expect("tampered unblessed Slot B on FAT32 ESP must fall back to blessed Slot A");
             assert_eq!(res_fb.active.entry_id, "os-slot-a.conf");
             assert!(res_fb.active.fallback_used);
             assert_eq!(res_fb.active.kernel.as_ref().unwrap().sha384, sha_a);
+            assert_eq!(
+                res_fb.dispatched_kernel,
+                NativeKernelExecution::WasmtimeNativeAbi {
+                    abi_version: 1,
+                    kernel_tag: Some(301),
+                }
+            );
             res_fb.esp.close_clean().await.unwrap();
 
             let _ = fs::remove_dir_all(&dir);

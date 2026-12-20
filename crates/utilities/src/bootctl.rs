@@ -15,7 +15,8 @@ use abi::boot::{
     parse_local_or_qualified_bls_id, resolve_boot_entry, resolve_kernel_wasm_location,
     sort_bls_entries, valid_bls_entry_id, valid_boot_cmdline,
 };
-use abi::boot_ctl::{BootAttemptStatus, BootStateStore, MAX_BOOT_TRIES};
+use abi::boot_ctl::{BootAttemptStatus, BootRegisterTriesReq, BootStateStore, MAX_BOOT_TRIES};
+use os_utilities::bless_boot::{BootCtlBackend, OsBootCtlBackend};
 use serde_json::json;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -249,11 +250,23 @@ fn read_oneshot(esp: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn read_esp_boot_state_strict(esp: &Path) -> Result<Option<BootStateStore>, String> {
+    let path = esp.join("loader/boot-state.json");
+    let raw = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("bootctl: read {}: {e}", path.display())),
+    };
+    let store: BootStateStore = serde_json::from_slice(&raw)
+        .map_err(|e| format!("bootctl: parse {} (refusing to overwrite): {e}", path.display()))?;
+    store
+        .validate()
+        .map_err(|e| format!("bootctl: invalid {} (refusing to overwrite): {e}", path.display()))?;
+    Ok(Some(store))
+}
+
 fn read_esp_boot_state(esp: &Path) -> Option<BootStateStore> {
-    let raw = fs::read(esp.join("loader/boot-state.json")).ok()?;
-    let store: BootStateStore = serde_json::from_slice(&raw).ok()?;
-    store.validate().ok()?;
-    Some(store)
+    read_esp_boot_state_strict(esp).ok().flatten()
 }
 
 fn infer_entry_slot(entry: &BlsEntry) -> Option<String> {
@@ -1116,14 +1129,48 @@ pub(crate) fn run_with_context(
                 return (String::new(), vec![e], 1);
             }
             if let Some(tries_left) = tries_opt {
-                let mut bstate = read_esp_boot_state(&esp).unwrap_or_default();
-                let now_sec = current_epoch_ms() / 1000;
-                if let Err(e) = bstate.register_tries(&qualified_id, tries_left, release_seq, now_sec) {
-                    return (String::new(), vec![format!("bootctl: register tries: {e}")], 1);
+                let mut registered_authoritative = false;
+                if esp == Path::new(BOOT_DIR) {
+                    let req = BootRegisterTriesReq {
+                        qualified_id: qualified_id.clone(),
+                        tries_left,
+                        release_seq,
+                    };
+                    let mut backend = OsBootCtlBackend::new();
+                    match backend.register_tries(&req) {
+                        Ok(_) => {
+                            registered_authoritative = true;
+                        }
+                        Err(e)
+                            if matches!(
+                                os_posix::errno_of(&e),
+                                Some(abi::Errno::ENOENT | abi::Errno::ENODEV | abi::Errno::ENOSYS)
+                            ) || e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return (
+                                String::new(),
+                                vec![format!("bootctl: BOOT_IOC_REGISTER_TRIES failed: {e}")],
+                                1,
+                            );
+                        }
+                    }
                 }
-                let raw_bs = serde_json::to_string_pretty(&bstate).unwrap_or_default() + "\n";
-                if let Err(e) = write_text_file(&esp.join("loader/boot-state.json"), &raw_bs) {
-                    return (String::new(), vec![e], 1);
+                if !registered_authoritative {
+                    let mut bstate = match read_esp_boot_state_strict(&esp) {
+                        Ok(Some(s)) => s,
+                        Ok(None) => BootStateStore::new(),
+                        Err(e) => return (String::new(), vec![e], 1),
+                    };
+                    let now_sec = current_epoch_ms() / 1000;
+                    if let Err(e) =
+                        bstate.register_tries(&qualified_id, tries_left, release_seq, now_sec)
+                    {
+                        return (String::new(), vec![format!("bootctl: register tries: {e}")], 1);
+                    }
+                    let raw_bs = serde_json::to_string_pretty(&bstate).unwrap_or_default() + "\n";
+                    if let Err(e) = write_text_file(&esp.join("loader/boot-state.json"), &raw_bs) {
+                        return (String::new(), vec![e], 1);
+                    }
                 }
             }
             if set_default {
@@ -1737,6 +1784,37 @@ mod tests {
         assert!(list_txt.contains("/kernels/slot-b.wasm"), "list={list_txt}");
         assert!(list_txt.contains("tries: left=3"), "list={list_txt}");
         assert!(list_txt.contains("blessed"), "list={list_txt}");
+
+        // Corrupt/unreadable boot-state.json MUST fail closed without overwriting!
+        let corrupt = b"{not-valid-json";
+        fs::write(dir.join("loader/boot-state.json"), corrupt).unwrap();
+        let (_, corrupt_errs, corrupt_code) = run_with_context(
+            &s(&[
+                "add-entry",
+                "os-slot-c",
+                "--title",
+                "OS Slot C",
+                "--kernel",
+                "--wasm-path",
+                "/kernels/slot-b.wasm",
+                "--release-seq",
+                "12",
+                "--tries",
+                "3",
+            ]),
+            &dir,
+            Some(0),
+        );
+        assert_eq!(corrupt_code, 1, "corrupt boot-state.json must fail closed");
+        assert!(
+            corrupt_errs.iter().any(|e| e.contains("refusing to overwrite")),
+            "corrupt_errs={corrupt_errs:?}"
+        );
+        assert_eq!(
+            fs::read(dir.join("loader/boot-state.json")).unwrap(),
+            corrupt,
+            "corrupt boot-state.json must be preserved untouched"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

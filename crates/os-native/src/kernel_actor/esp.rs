@@ -5,6 +5,7 @@ use cowtree::{VolumeId, WriterMode};
 use os_cowfs::native_sqlite::{NativePackStore, NativeSqliteHeadStore};
 use os_cowfs::{CowFs, CowFsConfig, CowFsOpenMode};
 use std::collections::HashMap;
+use std::fs;
 use std::path::Path;
 use std::rc::Rc;
 use vfs::{Cred, Filesystem, OpenOptions, SetAttr, StartAnchor, Timespec, Vfs, WriteAt};
@@ -104,12 +105,208 @@ pub(super) async fn native_fs_read_file(
     native_fs_read_file_bounded(fs, rel_parts, NATIVE_MAX_BOOT_FILE_BYTES).await
 }
 
-fn validate_native_wasm_binary(bytes: &[u8]) -> Result<(), String> {
+/// Concrete native Stage 0/1 execution result for a verified kernel image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum NativeKernelExecution {
+    /// Active native host release kernel (`BundledRelease` or matching-digest shared ESP kernel).
+    NativeHostRelease,
+    /// Pure native-ABI WebAssembly kernel module actually instantiated & executed in Wasmtime
+    /// (`os_kernel_abi_version() == 1`, `os_kernel_init() == 0`, optional `os_kernel_tag() -> i32`).
+    WasmtimeNativeAbi {
+        abi_version: u32,
+        kernel_tag: Option<i32>,
+    },
+}
+
+/// Strictly read a regular host file under `base_dir / rel_parts` bounded by `max_bytes`,
+/// rejecting traversal segments and symlinks at every path component (`ELOOP`).
+fn read_host_staged_file_bounded(
+    base_dir: &Path,
+    rel_parts: &[&str],
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if rel_parts.is_empty()
+        || rel_parts
+            .iter()
+            .any(|s| s.is_empty() || *s == "." || *s == ".." || s.contains(['/', '\\', '\0']))
+    {
+        return Err("invalid staged asset relative path".to_string());
+    }
+    let mut cur = base_dir.to_path_buf();
+    for (idx, seg) in rel_parts.iter().enumerate() {
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur)
+            .map_err(|e| format!("stat staged asset {}: {e}", cur.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("ELOOP: staged asset symlink rejected at {}", cur.display()));
+        }
+        let is_last = idx + 1 == rel_parts.len();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return Err(format!("staged asset {} is not a regular file", cur.display()));
+            }
+            if meta.len() > max_bytes as u64 {
+                return Err(format!(
+                    "EFBIG: staged asset {} exceeds {max_bytes} bytes",
+                    cur.display()
+                ));
+            }
+        } else if !meta.file_type().is_dir() {
+            return Err(format!("ENOTDIR: staged asset parent {} is not a directory", cur.display()));
+        }
+    }
+    let bytes = fs::read(&cur).map_err(|e| format!("read staged asset {}: {e}", cur.display()))?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "EFBIG: staged asset {} exceeds {max_bytes} bytes",
+            cur.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Validate WebAssembly binary structure, enforce ABI v1 export/import compatibility, and
+/// instantiate native-ABI WASM kernel modules in Wasmtime (`os_kernel_abi_version` +
+/// `os_kernel_init`), rejecting empty stubs or mismatched browser-only `wasm-bindgen` binaries
+/// instead of silently discarding `wasm_bytes` (Codex P1 #1).
+fn validate_and_dispatch_native_wasm_kernel(
+    bytes: &[u8],
+    actual_wasm_sha: &str,
+    has_custom_glue: bool,
+    release_binding: Option<NativeEspReleaseBinding<'_>>,
+) -> Result<NativeKernelExecution, String> {
     abi::boot::validate_wasm_binary_header(bytes)?;
-    static VALIDATOR_ENGINE: std::sync::OnceLock<wasmtime::Engine> = std::sync::OnceLock::new();
-    let engine = VALIDATOR_ENGINE.get_or_init(wasmtime::Engine::default);
-    wasmtime::Module::validate(engine, bytes)
-        .map_err(|e| format!("WebAssembly binary validation failed: {e}"))
+    static NATIVE_KERNEL_ENGINE: std::sync::OnceLock<wasmtime::Engine> =
+        std::sync::OnceLock::new();
+    let engine = NATIVE_KERNEL_ENGINE.get_or_init(|| {
+        let mut cfg = wasmtime::Config::new();
+        cfg.consume_fuel(true);
+        wasmtime::Engine::new(&cfg).expect("valid native kernel wasmtime engine")
+    });
+    let module = wasmtime::Module::new(engine, bytes)
+        .map_err(|e| format!("WebAssembly binary compilation/validation failed: {e}"))?;
+
+    let mut has_memory = false;
+    let mut has_native_abi_ver = false;
+    let mut has_native_init = false;
+    let mut has_native_tag = false;
+    let mut std_funcs = std::collections::HashSet::new();
+    for ex in module.exports() {
+        match (ex.name(), ex.ty()) {
+            ("memory", wasmtime::ExternType::Memory(_)) => has_memory = true,
+            ("os_kernel_abi_version", wasmtime::ExternType::Func(_)) => has_native_abi_ver = true,
+            ("os_kernel_init", wasmtime::ExternType::Func(_)) => has_native_init = true,
+            ("os_kernel_tag", wasmtime::ExternType::Func(_)) => has_native_tag = true,
+            (
+                name @ ("__wbindgen_start"
+                | "kernel_new"
+                | "kernel_boot_cowfs_root"
+                | "kernel_boot_status"
+                | "kernel_init"),
+                wasmtime::ExternType::Func(_),
+            ) => {
+                std_funcs.insert(name);
+            }
+            _ => {}
+        }
+    }
+    if !has_memory {
+        return Err(
+            "ENOEXEC: kernel WASM binary missing required exported WebAssembly memory".to_string(),
+        );
+    }
+
+    let imports: Vec<_> = module.imports().collect();
+    if has_native_abi_ver && has_native_init && imports.is_empty() {
+        let mut store = wasmtime::Store::new(engine, ());
+        store
+            .set_fuel(1_000_000)
+            .map_err(|e| format!("native WASM kernel fuel setup failed: {e}"))?;
+        let instance = wasmtime::Instance::new(&mut store, &module, &[])
+            .map_err(|e| format!("ENOEXEC: native WASM kernel instantiation failed: {e}"))?;
+        let abi_fn = instance
+            .get_typed_func::<(), i32>(&mut store, "os_kernel_abi_version")
+            .map_err(|e| format!("ENOEXEC: invalid os_kernel_abi_version signature: {e}"))?;
+        let ver = abi_fn
+            .call(&mut store, ())
+            .map_err(|e| format!("ENOEXEC: os_kernel_abi_version trapped: {e}"))?;
+        if ver != abi::boot::KERNEL_ABI_VERSION as i32 {
+            return Err(format!(
+                "ENOEXEC: native WASM kernel ABI version {ver} incompatible with host ABI {}",
+                abi::boot::KERNEL_ABI_VERSION
+            ));
+        }
+        let init_fn = instance
+            .get_typed_func::<(), i32>(&mut store, "os_kernel_init")
+            .map_err(|e| format!("ENOEXEC: invalid os_kernel_init signature: {e}"))?;
+        let rc = init_fn
+            .call(&mut store, ())
+            .map_err(|e| format!("ENOEXEC: os_kernel_init trapped: {e}"))?;
+        if rc != 0 {
+            return Err(format!(
+                "ENOEXEC: native WASM kernel os_kernel_init() returned non-zero status {rc}"
+            ));
+        }
+        let kernel_tag = if has_native_tag {
+            let tag_fn = instance
+                .get_typed_func::<(), i32>(&mut store, "os_kernel_tag")
+                .map_err(|e| format!("ENOEXEC: invalid os_kernel_tag signature: {e}"))?;
+            Some(
+                tag_fn
+                    .call(&mut store, ())
+                    .map_err(|e| format!("ENOEXEC: os_kernel_tag trapped: {e}"))?,
+            )
+        } else {
+            None
+        };
+        return Ok(NativeKernelExecution::WasmtimeNativeAbi {
+            abi_version: abi::boot::KERNEL_ABI_VERSION,
+            kernel_tag,
+        });
+    }
+
+    // Standard browser `wasm-bindgen` kernel ABI v1 check.
+    let required = [
+        "__wbindgen_start",
+        "kernel_new",
+        "kernel_boot_cowfs_root",
+        "kernel_boot_status",
+        "kernel_init",
+    ];
+    if !has_custom_glue {
+        for req in required {
+            if !std_funcs.contains(req) {
+                return Err(format!(
+                    "ENOEXEC: kernel WASM binary incompatible with ABI v1 (missing export '{req}')"
+                ));
+            }
+        }
+        for imp in &imports {
+            if !matches!(imp.module(), "./client_kernel_bg.js" | "wbg") {
+                return Err(format!(
+                    "ENOEXEC: kernel WASM binary requires unsupported import '{}.{}'",
+                    imp.module(),
+                    imp.name()
+                ));
+            }
+        }
+    } else if std_funcs.is_empty() {
+        return Err(
+            "ENOEXEC: custom-glue kernel WASM binary missing required kernel exports".to_string(),
+        );
+    }
+
+    // Honest native boundary: os-native cannot execute an alternative browser JS-glue WASM
+    // binary whose digest differs from the loaded native release bundle!
+    if let Some(binding) = release_binding
+        && actual_wasm_sha != binding.client_kernel_sha384
+    {
+        return Err(format!(
+            "ENOTSUP: browser-only wasm-bindgen kernel sha384 {actual_wasm_sha} differs from native host release {}; native hosts can only instantiate matching release kernels or pure native-ABI WASM kernels",
+            binding.client_kernel_sha384
+        ));
+    }
+    Ok(NativeKernelExecution::NativeHostRelease)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -193,6 +390,8 @@ pub(super) struct NativeEspReleaseBinding<'a> {
     pub(super) initramfs_descriptor_sha384: Option<&'a str>,
     pub(super) root_template_sha384: Option<&'a str>,
     pub(super) release_seq: Option<u64>,
+    pub(super) release_id: Option<&'a str>,
+    pub(super) bundle_dir: Option<&'a Path>,
 }
 
 #[derive(Clone, Copy)]
@@ -903,6 +1102,8 @@ pub(super) struct NativeResolvedStage1Esp {
     pub(super) esp_ro: bool,
     pub(super) esp_source: String,
     pub(super) active: abi::boot::ActiveBootEntry,
+    #[allow(dead_code)]
+    pub(super) dispatched_kernel: NativeKernelExecution,
     pub(super) cmdline: String,
     pub(super) locked_policy: abi::boot::LockedBootPolicy,
     pub(super) verified_sidecars: Vec<(abi::boot::ExtraSidecarEntry, Vec<u8>)>,
@@ -918,7 +1119,7 @@ pub(super) async fn verify_native_esp_entry_kernel_and_initrds(
     trust: Option<&os_image::Trust>,
     release_binding: Option<NativeEspReleaseBinding<'_>>,
     is_primary: bool,
-) -> Result<abi::boot::WasmKernelDescriptor, String> {
+) -> Result<(abi::boot::WasmKernelDescriptor, NativeKernelExecution), String> {
     let kpath = entry.kernel_path();
     let rel = kpath
         .strip_prefix("/boot/")
@@ -948,7 +1149,7 @@ pub(super) async fn verify_native_esp_entry_kernel_and_initrds(
     };
     let wasm_loc = abi::boot::resolve_kernel_wasm_location(&kernel.wasm_path)
         .map_err(|e| format!("ESP kernel descriptor {kpath} invalid wasm_path: {e}"))?;
-    match &wasm_loc {
+    let execution = match &wasm_loc {
         abi::boot::KernelWasmLocation::BundledRelease => {
             if let Some(binding) = release_binding {
                 if is_primary
@@ -981,6 +1182,7 @@ pub(super) async fn verify_native_esp_entry_kernel_and_initrds(
                         .map_err(|e| format!("ESP kernel descriptor {kpath} UKI binding: {e}"))?;
                 }
             }
+            NativeKernelExecution::NativeHostRelease
         }
         abi::boot::KernelWasmLocation::EspPath { rel_parts, .. } => {
             let part_refs: Vec<&str> = rel_parts.iter().map(String::as_str).collect();
@@ -993,12 +1195,6 @@ pub(super) async fn verify_native_esp_entry_kernel_and_initrds(
                             kernel.wasm_path
                         )
                     })?;
-            validate_native_wasm_binary(&wasm_bytes).map_err(|e| {
-                format!(
-                    "ESP kernel payload {} for {kpath} invalid WASM binary: {e}",
-                    kernel.wasm_path
-                )
-            })?;
             let actual_wasm_sha = os_image::digest(&wasm_bytes);
             if let (Some(glue_path), Some(expected_glue_sha)) = (
                 kernel.js_glue_path.as_deref(),
@@ -1034,21 +1230,84 @@ pub(super) async fn verify_native_esp_entry_kernel_and_initrds(
                     release_binding.and_then(|b| b.root_template_sha384),
                 )
                 .map_err(|e| format!("ESP multi-kernel payload {kpath} failed verification: {e}"))?;
+            validate_and_dispatch_native_wasm_kernel(
+                &wasm_bytes,
+                &actual_wasm_sha,
+                kernel.js_glue_path.is_some(),
+                release_binding,
+            )
+            .map_err(|e| {
+                format!(
+                    "ESP kernel payload {} for {kpath} native dispatch failed: {e}",
+                    kernel.wasm_path
+                )
+            })?
         }
-        abi::boot::KernelWasmLocation::StagedRelease { .. } => {
-            if let Some(binding) = release_binding {
-                kernel
-                    .validate_multi_kernel_payload(
-                        binding.client_kernel_sha384,
-                        Some(binding.initramfs_sha384),
-                        binding.root_template_sha384,
+        abi::boot::KernelWasmLocation::StagedRelease {
+            release_id: staged_rel_id,
+            asset_path,
+        } => {
+            let Some(bundle_dir) = release_binding.and_then(|b| b.bundle_dir) else {
+                return Err(format!(
+                    "ENOTSUP: staged release kernel {} for {kpath} requires host bundle_dir",
+                    kernel.wasm_path
+                ));
+            };
+            let asset_rel = asset_path.trim_start_matches('/');
+            let mut staged_parts = vec!["boot", "releases", staged_rel_id.as_str(), "assets"];
+            staged_parts.extend(asset_rel.split('/'));
+            let wasm_bytes = match read_host_staged_file_bounded(
+                bundle_dir,
+                &staged_parts,
+                abi::boot::MAX_KERNEL_WASM_BYTES,
+            ) {
+                Ok(b) => b,
+                Err(_)
+                    if release_binding.and_then(|b| b.release_id)
+                        == Some(staged_rel_id.as_str()) =>
+                {
+                    let alt_parts: Vec<&str> = asset_rel.split('/').collect();
+                    read_host_staged_file_bounded(
+                        bundle_dir,
+                        &alt_parts,
+                        abi::boot::MAX_KERNEL_WASM_BYTES,
                     )
                     .map_err(|e| {
-                        format!("ESP staged kernel {kpath} failed release binding: {e}")
-                    })?;
-            }
+                        format!(
+                            "read staged release kernel {} for {kpath}: {e}",
+                            kernel.wasm_path
+                        )
+                    })?
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "read staged release kernel {} for {kpath}: {e}",
+                        kernel.wasm_path
+                    ));
+                }
+            };
+            let actual_wasm_sha = os_image::digest(&wasm_bytes);
+            kernel
+                .validate_multi_kernel_payload(
+                    &actual_wasm_sha,
+                    release_binding.map(|b| b.initramfs_sha384),
+                    release_binding.and_then(|b| b.root_template_sha384),
+                )
+                .map_err(|e| format!("ESP staged kernel {kpath} failed verification: {e}"))?;
+            validate_and_dispatch_native_wasm_kernel(
+                &wasm_bytes,
+                &actual_wasm_sha,
+                kernel.js_glue_path.is_some(),
+                release_binding,
+            )
+            .map_err(|e| {
+                format!(
+                    "staged release kernel {} for {kpath} native dispatch failed: {e}",
+                    kernel.wasm_path
+                )
+            })?
         }
-    }
+    };
     let mut initrd_paths: Vec<String> = entry
         .initrd
         .iter()
@@ -1128,7 +1387,7 @@ pub(super) async fn verify_native_esp_entry_kernel_and_initrds(
                 })?;
         }
     }
-    Ok(kernel)
+    Ok((kernel, execution))
 }
 
 /// Open/seed (and on authenticated Release v4 upgrades, atomically update default OS files on)
@@ -1223,6 +1482,7 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state(
         release_binding,
         state_dir,
         None,
+        None,
     )
     .await
 }
@@ -1240,6 +1500,7 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state_entry(
     release_binding: Option<NativeEspReleaseBinding<'_>>,
     state_dir: Option<&Path>,
     explicit_boot_entry: Option<&str>,
+    stage1_fallback: Option<&crate::boot_ctl::NativeStage1FallbackCtx>,
 ) -> Result<NativeResolvedStage1Esp, String> {
     let now_sec = (clock)().sec;
     let mut effective_security = match state_dir {
@@ -1346,6 +1607,7 @@ pub(super) async fn resolve_native_stage1_esp_with_boot_state_entry(
         release_binding,
         state_dir,
         explicit_boot_entry,
+        stage1_fallback,
     )
     .await?;
 
@@ -1400,6 +1662,7 @@ pub(super) async fn resolve_native_stage1_esp_on_volume(
         release_binding,
         state_dir,
         None,
+        None,
     )
     .await
 }
@@ -1417,6 +1680,7 @@ pub(super) async fn resolve_native_stage1_esp_on_volume_with_entry(
     release_binding: Option<NativeEspReleaseBinding<'_>>,
     state_dir: Option<&Path>,
     explicit_boot_entry: Option<&str>,
+    stage1_fallback: Option<&crate::boot_ctl::NativeStage1FallbackCtx>,
 ) -> Result<NativeResolvedStage1Esp, String> {
     let now_sec = (clock)().sec;
     let esp_fs = esp_vol.as_fs();
@@ -1424,6 +1688,7 @@ pub(super) async fn resolve_native_stage1_esp_on_volume_with_entry(
 
     struct ResolvedEspPayload {
         active: abi::boot::ActiveBootEntry,
+        dispatched_kernel: NativeKernelExecution,
         cmdline: String,
         locked_policy: abi::boot::LockedBootPolicy,
         verified_sidecars: Vec<(abi::boot::ExtraSidecarEntry, Vec<u8>)>,
@@ -1540,24 +1805,33 @@ pub(super) async fn resolve_native_stage1_esp_on_volume_with_entry(
                 || (!r.status.is_good() && r.tries_left == 0)
         });
 
-        let mut verified_kernels: HashMap<String, abi::boot::WasmKernelDescriptor> = HashMap::new();
+        let mut verified_kernels: HashMap<String, (abi::boot::WasmKernelDescriptor, NativeKernelExecution)> =
+            HashMap::new();
         let mut entries_by_qid: HashMap<String, abi::boot::BlsEntry> = HashMap::new();
         let mut candidates: Vec<abi::boot_ctl::BootCandidate> = Vec::with_capacity(entries.len());
         let mut primary_verify_err: Option<String> = None;
 
-        // Place `primary_entry` strictly first, followed by all other same-source entries in
-        // sorted BLS priority order so fallback picks the highest-priority blessed entry.
+        // Place `primary_entry` strictly first (unless retrying in Stage 1 fallback mode, where
+        // live entries remain in pure sorted BLS priority order), followed by all other
+        // same-source entries in sorted BLS priority order so fallback picks the highest-priority
+        // live verified blessed entry (Codex P2 #11).
         let mut ordered_entries: Vec<&abi::boot::BlsEntry> = Vec::with_capacity(entries.len());
-        ordered_entries.push(&primary_entry);
-        for entry in &entries {
-            if entry.effective_qualified_id().ok().as_deref() != Some(primary_qid.as_str()) {
+        if stage1_fallback.is_some() {
+            for entry in &entries {
                 ordered_entries.push(entry);
+            }
+        } else {
+            ordered_entries.push(&primary_entry);
+            for entry in &entries {
+                if entry.effective_qualified_id().ok().as_deref() != Some(primary_qid.as_str()) {
+                    ordered_entries.push(entry);
+                }
             }
         }
 
         for entry in ordered_entries {
             let qid = entry.effective_qualified_id()?;
-            let is_primary = qid == primary_qid;
+            let is_primary = stage1_fallback.is_none() && qid == primary_qid;
             entries_by_qid.insert(qid.clone(), entry.clone());
             match verify_native_esp_entry_kernel_and_initrds(
                 esp_fs.as_ref(),
@@ -1568,13 +1842,16 @@ pub(super) async fn resolve_native_stage1_esp_on_volume_with_entry(
             )
             .await
             {
-                Ok(kdesc) => {
+                Ok((kdesc, exec_mode)) => {
+                    let bundled_matches_primary_binding = is_primary
+                        && abi::boot::is_bundled_kernel_wasm_path(&kdesc.wasm_path)
+                        && release_binding.is_some_and(|b| kdesc.sha384 == b.client_kernel_sha384);
                     let release_seq = crate::boot_ctl::resolve_candidate_release_seq_for_descriptor(
                         &boot_state,
                         &qid,
                         &entry.cmdline(),
                         Some(&kdesc),
-                        if is_primary {
+                        if bundled_matches_primary_binding {
                             release_binding.and_then(|b| b.release_seq)
                         } else {
                             None
@@ -1588,7 +1865,7 @@ pub(super) async fn resolve_native_stage1_esp_on_volume_with_entry(
                         initrd_sha384: kdesc.initramfs_sha384.clone(),
                         signature_valid: true,
                     });
-                    verified_kernels.insert(qid, kdesc);
+                    verified_kernels.insert(qid, (kdesc, exec_mode));
                 }
                 Err(err) => {
                     if is_primary {
@@ -1613,7 +1890,7 @@ pub(super) async fn resolve_native_stage1_esp_on_volume_with_entry(
             }
         }
 
-        if explicit_trimmed.is_some() && !primary_exhausted_or_bad {
+        if stage1_fallback.is_none() && explicit_trimmed.is_some() && !primary_exhausted_or_bad {
             if let Some(orig) = primary_verify_err {
                 return Err(format!(
                     "explicit --boot-entry '{primary_qid}' failed verification: {orig}"
@@ -1629,23 +1906,50 @@ pub(super) async fn resolve_native_stage1_esp_on_volume_with_entry(
             }
         }
 
-        let selection = match boot_state.begin_attempt_or_fallback(
-            &primary_qid,
-            &candidates,
-            effective_security.min_release_seq,
-            now_sec,
-        ) {
-            Ok(sel) => sel,
-            Err(err) => {
-                if let Some(dir) = state_dir {
-                    let _ = crate::boot_ctl::save_host_boot_state(dir, &boot_state);
+        let selection = if let Some(fb_ctx) = stage1_fallback {
+            match boot_state.fallback_after_boot_failure(
+                &fb_ctx.failed_qualified_id,
+                true,
+                &candidates,
+                effective_security.min_release_seq,
+                &fb_ctx.reason,
+                now_sec,
+            ) {
+                Ok(sel) => sel,
+                Err(err) => {
+                    if let Some(dir) = state_dir {
+                        let _ = crate::boot_ctl::save_host_boot_state(dir, &boot_state);
+                    }
+                    return Err(format!("Stage 1 fallback failed: {err}"));
                 }
-                if let Some(orig) = primary_verify_err {
-                    return Err(format!("{orig} ({err})"));
+            }
+        } else {
+            match boot_state.begin_attempt_or_fallback(
+                &primary_qid,
+                &candidates,
+                effective_security.min_release_seq,
+                now_sec,
+            ) {
+                Ok(sel) => sel,
+                Err(err) => {
+                    if let Some(dir) = state_dir {
+                        let _ = crate::boot_ctl::save_host_boot_state(dir, &boot_state);
+                    }
+                    if let Some(orig) = primary_verify_err {
+                        return Err(format!("{orig} ({err})"));
+                    }
+                    return Err(err.to_string());
                 }
-                return Err(err.to_string());
             }
         };
+
+        // P2 #10: Persist the newly allocated boot attempt BEFORE fallible UKI cmdline, sidecar,
+        // or Stage 1 mount/init steps so any subsequent Stage 1 failure is accurately associated
+        // with this exact attempt and consumes tries / triggers automatic fallback.
+        if let Some(dir) = state_dir {
+            crate::boot_ctl::save_host_boot_state(dir, &boot_state)
+                .map_err(|e| format!("persist host boot-state.json: {e}"))?;
+        }
 
         let selected = entries_by_qid
             .remove(&selection.attempt.qualified_id)
@@ -1655,7 +1959,7 @@ pub(super) async fn resolve_native_stage1_esp_on_volume_with_entry(
                     selection.attempt.qualified_id
                 )
             })?;
-        let kernel = verified_kernels
+        let (kernel, dispatched_kernel) = verified_kernels
             .remove(&selection.attempt.qualified_id)
             .ok_or_else(|| {
                 format!(
@@ -1834,6 +2138,7 @@ pub(super) async fn resolve_native_stage1_esp_on_volume_with_entry(
         };
         Ok(ResolvedEspPayload {
             active,
+            dispatched_kernel,
             cmdline,
             locked_policy,
             verified_sidecars,
@@ -1851,6 +2156,7 @@ pub(super) async fn resolve_native_stage1_esp_on_volume_with_entry(
             esp_ro,
             esp_source,
             active: payload.active,
+            dispatched_kernel: payload.dispatched_kernel,
             cmdline: payload.cmdline,
             locked_policy: payload.locked_policy,
             verified_sidecars: payload.verified_sidecars,

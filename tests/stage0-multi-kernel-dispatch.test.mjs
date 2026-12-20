@@ -10,11 +10,13 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+  EMPTY_SHA384,
   SIGNING_DOMAIN_KERNEL_V4,
   KERNEL_KIND_KERNEL,
   KERNEL_KIND_UKI,
 } from '../web/kernel/release-core.js';
 import {
+  MAX_BOOT_ENTRIES_TRACKED,
   verifyKernelCandidateBeforeCompile,
   instantiateVerifiedKernelModule,
   dispatchStage0MultiKernel,
@@ -905,4 +907,225 @@ test('Track 4A: Stage 0 menu metadata rendering, Kernel B selection dispatch, an
   assert.ok(!allowlistBlock.includes('stage0FallbackReason'), 'stage0FallbackReason must stay strictly Worker-owned');
   assert.ok(bootJsSrc.includes('dispatchStage0MultiKernel'), 'boot.js must run Stage 0 dynamic dispatch');
   assert.ok(bootJsSrc.includes('fallbackAfterStage1BootFailure'), 'boot.js must wire Stage 1 fallback');
+  assert.ok(bootJsSrc.includes('closeRootCleanlyForFallback'), 'boot.js must abort fallback if close_clean_root fails');
+  assert.ok(bootJsSrc.includes('isMenuAutoBoot'), 'boot.js must keep menu countdown auto-boot eligible for fallback');
+  assert.ok(stage0MenuSrc.includes('kernel_meta: res.kernel_meta'), 'stage0-menu.js must retain Cloud ESP kernel_meta');
+
+  // 4. Rust ABI parity: MAX_BOOT_ENTRIES_TRACKED must match crates/abi/src/boot_ctl.rs (256).
+  const abiBootCtlSrc = await readFile(join(ROOT, 'crates/abi/src/boot_ctl.rs'), 'utf8');
+  const m = abiBootCtlSrc.match(/pub const MAX_BOOT_ENTRIES_TRACKED:\s*usize\s*=\s*(\d+);/);
+  assert.ok(m, 'MAX_BOOT_ENTRIES_TRACKED constant must exist in crates/abi/src/boot_ctl.rs');
+  assert.equal(MAX_BOOT_ENTRIES_TRACKED, Number(m[1]), 'JS and Rust MAX_BOOT_ENTRIES_TRACKED must match');
+});
+
+test('Track 4A Codex regressions: loopback dev placeholder, unsequenced rollback block, trust recheck, and pre-compile release bindings', async () => {
+  const { ROOT_ML_1, ROOT_SLH_1, REL_KEY_A, REL_SLH_A } = getReleaseTestKeys();
+  const { trust } = makeTrustV3({
+    epoch: 1,
+    minReleaseSeq: 5,
+    rootMldsa: [ROOT_ML_1],
+    rootSlh: [ROOT_SLH_1],
+    releaseKeys: [REL_KEY_A],
+    releaseSlhKeys: [REL_SLH_A],
+  });
+  const wasmA = buildRealKernelWasm(501);
+  const glueBytes = buildRealNoModulesGlueBytes();
+  const initrdSha = sha384(utf8('initramfs-codex'));
+  const rootTplSha = sha384(utf8('root-tpl-codex'));
+
+  // 1. P1 #3: Unanchored loopback dev boot allows default bundled EMPTY_SHA384 placeholder ONLY when
+  //    allowUnsignedDev === true, trust === null, release === null, and location === bundled.
+  const devDesc = {
+    kind: KERNEL_KIND_KERNEL,
+    name: 'os-client-kernel',
+    version: '0.0.0-dev',
+    abi_version: 1,
+    architecture: 'wasm32',
+    wasm_path: '/pkg/client_kernel_bg.wasm',
+    sha384: EMPTY_SHA384,
+    capabilities: ['vfs'],
+  };
+  const devDescBytes = utf8(JSON.stringify(devDesc));
+  const localDevEntry = {
+    id: 'os-local.conf',
+    source: { kind: 'local' },
+    qualified_id: 'local:os-local.conf',
+    title: 'OS Local Dev',
+    linux: '/vmlinuz-os-wasm',
+    initrd: ['/initramfs-os.img'],
+    options: ['root=cowfs:UUID=auto ro init=/usr/bin/init'],
+    architecture: 'wasm32',
+  };
+  const devVerified = await verifyKernelCandidateBeforeCompile({
+    entry: localDevEntry,
+    bundle: { linuxPath: '/boot/vmlinuz-os-wasm', descriptorBytes: devDescBytes, sigBytes: null },
+    trust: null,
+    release: null,
+    bundledWasmBytes: wasmA,
+    bundledJsBytes: glueBytes,
+    isDefaultBundledPrimary: true,
+    allowUnsignedDev: true,
+  });
+  assert.equal(devVerified.unsignedLoopbackPlaceholder, true);
+  assert.equal(devVerified.wasmSha384, sha384(wasmA));
+
+  // Same placeholder MUST fail closed when trust is present.
+  await assert.rejects(
+    () => verifyKernelCandidateBeforeCompile({
+      entry: localDevEntry,
+      bundle: {
+        linuxPath: '/boot/vmlinuz-os-wasm',
+        descriptorBytes: devDescBytes,
+        sigBytes: utf8(JSON.stringify(signDualV4(REL_KEY_A, REL_SLH_A, SIGNING_DOMAIN_KERNEL_V4, devDescBytes))),
+      },
+      trust,
+      pqc,
+      release: null,
+      bundledWasmBytes: wasmA,
+      bundledJsBytes: glueBytes,
+      isDefaultBundledPrimary: true,
+      allowUnsignedDev: true,
+    }),
+    /SHA-384 mismatch|rollback/i,
+  );
+
+  // 2. P1 #7: Unsequenced alternative ESP kernel MUST NOT inherit prior boot_state or BLS options
+  //    release_seq when min_release_seq > 0!
+  const unseqDesc = {
+    kind: KERNEL_KIND_KERNEL,
+    name: 'os-client-kernel',
+    version: '4.9.0',
+    abi_version: 1,
+    architecture: 'wasm32',
+    wasm_path: '/boot/kernels/slot-unseq.wasm',
+    sha384: sha384(wasmA),
+    initramfs_sha384: initrdSha,
+    capabilities: ['vfs'],
+  };
+  const unseqBytes = utf8(JSON.stringify(unseqDesc));
+  const unseqSig = utf8(JSON.stringify(signDualV4(REL_KEY_A, REL_SLH_A, SIGNING_DOMAIN_KERNEL_V4, unseqBytes)));
+  await assert.rejects(
+    () => verifyKernelCandidateBeforeCompile({
+      entry: {
+        id: 'os-slot-b.conf',
+        source: { kind: 'local' },
+        qualified_id: 'local:os-slot-b.conf',
+        title: 'Unsequenced Slot B',
+        linux: '/vmlinuz-slot-b',
+        initrd: ['/initramfs-os.img'],
+        options: ['root=cowfs:UUID=auto ro os.release_seq=99 init=/usr/bin/init'],
+        architecture: 'wasm32',
+      },
+      bundle: {
+        linuxPath: '/boot/vmlinuz-slot-b',
+        descriptorBytes: unseqBytes,
+        sigBytes: unseqSig,
+        wasmBytes: wasmA,
+      },
+      trust,
+      pqc,
+      bootState: {
+        version: 1,
+        next_attempt_id: 2,
+        entries: {
+          'local:os-slot-b.conf': {
+            qualified_id: 'local:os-slot-b.conf',
+            tries_left: 2,
+            tries_done: 0,
+            status: 'unblessed',
+            release_seq: 99,
+            last_attempt_id: 1,
+            updated_at_sec: 1,
+          },
+        },
+      },
+      securityState: { version: 1, min_release_seq: 5 },
+      bundledJsBytes: glueBytes,
+    }),
+    err => err.stage0FailureKind === 'kernel_rollback_blocked',
+  );
+
+  // 3. P2 #15: Under an active release, UKI missing expected_root_sha384 MUST fail closed BEFORE
+  //    WebAssembly.compile!
+  const missingRootUki = makeSignedKernelFixture({
+    mlKey: REL_KEY_A,
+    slhKey: REL_SLH_A,
+    entryId: 'os-uki-noroot.conf',
+    title: 'UKI Missing Root Pin',
+    linux: '/vmlinuz-uki-noroot',
+    wasmPath: '/boot/kernels/uki-noroot.wasm',
+    wasmBytes: wasmA,
+    releaseSeq: 6,
+    isUki: true,
+    initramfsSha384: initrdSha,
+  });
+  const origCompile = WebAssembly.compile;
+  let compileCount = 0;
+  WebAssembly.compile = async (...args) => {
+    compileCount += 1;
+    return origCompile.apply(WebAssembly, args);
+  };
+  try {
+    await assert.rejects(
+      () => verifyKernelCandidateBeforeCompile({
+        entry: missingRootUki.entry,
+        bundle: missingRootUki.bundle,
+        trust,
+        pqc,
+        release: {
+          format: 'os.release',
+          version: 4,
+          release_seq: 6,
+          initramfs: initrdSha,
+          root_template: rootTplSha,
+        },
+        bundledJsBytes: glueBytes,
+      }),
+      /missing required expected_root_sha384/i,
+    );
+    assert.equal(compileCount, 0, 'WebAssembly.compile MUST NOT run when UKI root binding is missing');
+  } finally {
+    WebAssembly.compile = origCompile;
+  }
+
+  // 4. P1 #8: Concurrent trust rotation / key revocation detected by recheckTrustBeforeActivate
+  //    MUST block activation even though initial verification passed!
+  const slotOk = makeSignedKernelFixture({
+    mlKey: REL_KEY_A,
+    slhKey: REL_SLH_A,
+    entryId: 'os-slot-recheck.conf',
+    title: 'Trust Recheck Slot',
+    linux: '/vmlinuz-recheck',
+    wasmPath: '/boot/kernels/recheck.wasm',
+    wasmBytes: wasmA,
+    releaseSeq: 6,
+    isUki: false,
+    initramfsSha384: initrdSha,
+  });
+  let instantiated = false;
+  const recheckRes = await dispatchStage0MultiKernel({
+    selectedEntry: slotOk.entry,
+    allEntries: [slotOk.entry],
+    explicitSelection: true,
+    trust,
+    pqc,
+    readKernelBundle: async () => slotOk.bundle,
+    bundledJsBytes: glueBytes,
+    instantiateKernel: async () => {
+      instantiated = true;
+      return { kernel: {} };
+    },
+    recheckTrustBeforeActivate: async () => ({
+      changed: true,
+      trust,
+      securityState: {
+        version: 1,
+        min_release_seq: 5,
+        revoked_keys: [REL_KEY_A.id],
+      },
+      pqc,
+    }),
+  });
+  assert.equal(recheckRes.ok, false, 'mid-dispatch key revocation must block activation');
+  assert.equal(instantiated, false, 'kernel must NOT be instantiated after trust rotation revokes signer');
 });

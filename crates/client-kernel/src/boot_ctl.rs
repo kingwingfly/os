@@ -367,6 +367,14 @@ pub fn resolve_candidate_release_seq(
     if let Some(seq) = kdesc.and_then(|k| k.effective_release_seq()) {
         return Some(seq);
     }
+    // P1 #7: Alternative non-bundled kernels (ESP-resident or staged) MUST carry authenticated
+    // sequence evidence directly inside their signed descriptor; never inherit an unrelated slot's
+    // previous boot-state record, unsigned BLS options, or the active release bundle sequence.
+    if let Some(k) = kdesc
+        && !abi::boot::is_bundled_kernel_wasm_path(&k.wasm_path)
+    {
+        return None;
+    }
     if let Ok(qid) = entry.effective_qualified_id()
         && let Some(seq) = boot_state.entries.get(&qid).and_then(|r| r.release_seq)
     {
@@ -1037,11 +1045,16 @@ pub async fn select_boot_attempt_with_fallback<F: Filesystem + ?Sized>(
                 // `release_seq` (signed UKI `default_cmdline`, `boot_state`, or BLS `options`) and
                 // fail closed when `effective_min_release_seq > 0` and their `release_seq` is
                 // absent or below the floor!
+                let bundled_matches_primary_binding = is_primary
+                    && abi::boot::is_bundled_kernel_wasm_path(&kdesc.wasm_path)
+                    && effective_policy
+                        .binding
+                        .is_some_and(|b| kdesc.sha384 == b.client_kernel_sha384);
                 let release_seq = resolve_candidate_release_seq(
                     &entry,
                     Some(&kdesc),
                     &boot_ctl.boot_state,
-                    if is_primary {
+                    if bundled_matches_primary_binding {
                         effective_policy.binding.and_then(|b| b.release_seq)
                     } else {
                         None
@@ -1114,19 +1127,40 @@ pub async fn select_boot_attempt_with_fallback<F: Filesystem + ?Sized>(
                 ),
             )
         })?;
-    if let Some(dispatched_sha) = effective_policy.dispatched_kernel_sha384
-        && chosen_kernel.sha384 != dispatched_sha
-    {
-        boot_ctl.boot_state = boot_state_before_attempt;
-        return Err(Error::because(
-            Errno::EXDEV,
-            format!(
-                "selected kernel '{}' sha384 {} does not match Stage 0 dispatched kernel {}",
-                chosen_entry.kernel_path(),
-                chosen_kernel.sha384,
-                dispatched_sha
-            ),
-        ));
+    let is_unsigned_loopback_placeholder = effective_policy.allow_unsigned_kernel
+        && effective_policy.trust.is_none()
+        && effective_policy.binding.is_none()
+        && abi::boot::is_bundled_kernel_wasm_path(&chosen_kernel.wasm_path)
+        && chosen_kernel.sha384 == EMPTY_SHA384;
+    if !is_unsigned_loopback_placeholder {
+        if let Some(dispatched_sha) = effective_policy.dispatched_kernel_sha384 {
+            if chosen_kernel.sha384 != dispatched_sha {
+                boot_ctl.boot_state = boot_state_before_attempt;
+                return Err(Error::because(
+                    Errno::EXDEV,
+                    format!(
+                        "selected kernel '{}' sha384 {} does not match Stage 0 dispatched kernel {}",
+                        chosen_entry.kernel_path(),
+                        chosen_kernel.sha384,
+                        dispatched_sha
+                    ),
+                ));
+            }
+        } else if let Some(binding) = effective_policy.binding
+            && !abi::boot::is_bundled_kernel_wasm_path(&chosen_kernel.wasm_path)
+            && chosen_kernel.sha384 != binding.client_kernel_sha384
+        {
+            boot_ctl.boot_state = boot_state_before_attempt;
+            return Err(Error::because(
+                Errno::EXDEV,
+                format!(
+                    "alternative kernel '{}' sha384 {} requires fresh Stage 0 dispatch (active bundled kernel is {})",
+                    chosen_entry.kernel_path(),
+                    chosen_kernel.sha384,
+                    binding.client_kernel_sha384
+                ),
+            ));
+        }
     }
 
     boot_ctl.mark_boot_state_dirty();

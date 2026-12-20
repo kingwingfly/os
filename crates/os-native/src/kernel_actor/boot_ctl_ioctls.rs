@@ -623,7 +623,7 @@ impl KernelActor {
         let entry = abi::boot::parse_bls_entry_with_source(source, &entry_id, text)
             .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
         let eff_trust = self.effective_trust_for_boot_ctl();
-        let kdesc = verify_native_esp_entry_kernel_and_initrds(
+        let (kdesc, _exec_mode) = verify_native_esp_entry_kernel_and_initrds(
             esp_fs.as_ref(),
             &entry,
             eff_trust.as_ref(),

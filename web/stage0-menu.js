@@ -986,6 +986,7 @@ export function installStage0BootMenu() {
         esp_read_only: res.esp_read_only !== false,
         entries: normalizedEntries,
         extra_sidecars: res.extra_sidecars ?? res.esp?.extra_sidecars ?? {},
+        kernel_meta: res.kernel_meta ?? res.esp?.kernel_meta ?? {},
         expectedPublicRoot: expectedPublicRoot || null,
       });
       if (expectedPublicRoot) {
@@ -1066,6 +1067,8 @@ export function installStage0BootMenu() {
         payload.bootEntryOverride = cleanEntry;
       } else if (!autoBoot) {
         payload.bootEntry = targetQid;
+      } else {
+        payload.autoBoot = true;
       }
       if (!overrideEntry && editorOpen) {
         payload.cmdlineOverride = editorText.trim();

@@ -1054,6 +1054,267 @@ function boot(bootOverride = null) {
       } catch {}
       return { bootState, securityState };
     };
+    const readCurrentCommittedTrustAndSecurity = async () => {
+      const { bootState, securityState } = await readCurrentBootAndSecurityState();
+      let trustJson = typeof kernelCtx.bootOptsCached?.trustJson === 'string' && kernelCtx.bootOptsCached.trustJson
+        ? kernelCtx.bootOptsCached.trustJson
+        : null;
+      if (typeof indexedDB !== 'undefined' && (trustSyncPending || trustJson || hasAnchoredTrustOrInstall)) {
+        try {
+          const { createOfflineInstaller } = await import(kernelCtx.asset('/offline-installer.js'));
+          kernelCtx.offlineInstaller ??= createOfflineInstaller();
+          const st = await kernelCtx.offlineInstaller.getState();
+          if (st?.trustRoot?.rawTrustB64) {
+            const committed = new TextDecoder('utf-8', { fatal: true }).decode(
+              decodeBase64UrlStrict(st.trustRoot.rawTrustB64),
+            );
+            trustJson = committed;
+            if (kernelCtx.bootOptsCached) {
+              kernelCtx.bootOptsCached = {
+                ...kernelCtx.bootOptsCached,
+                trustJson: committed,
+                allowUnsignedKernel: false,
+              };
+            }
+            if (typeof kernelCtx.kernel?.set_trust === 'function') {
+              try { kernelCtx.kernel.set_trust(committed); } catch {}
+            }
+          } else if (hasAnchoredTrustOrInstall || trustSyncPending) {
+            // Committed trust head disappeared: fail closed!
+            trustJson = null;
+            if (kernelCtx.bootOptsCached) {
+              kernelCtx.bootOptsCached = {
+                ...kernelCtx.bootOptsCached,
+                trustJson: undefined,
+                allowUnsignedKernel: false,
+              };
+            }
+            if (typeof kernelCtx.kernel?.clear_trust === 'function') {
+              try { kernelCtx.kernel.clear_trust(); } catch {}
+            }
+          }
+        } catch {
+          // On IDB reread failure while anchored, fail closed.
+          trustJson = null;
+          if (kernelCtx.bootOptsCached) {
+            kernelCtx.bootOptsCached = {
+              ...kernelCtx.bootOptsCached,
+              trustJson: undefined,
+              allowUnsignedKernel: false,
+            };
+          }
+        }
+      }
+      const parsedTrust = trustJson ? parseStrictJsonText(trustJson, 'os.trust v4') : null;
+      const parsedRelease = typeof kernelCtx.bootOptsCached?.releaseJson === 'string' && kernelCtx.bootOptsCached.releaseJson
+        ? parseStrictJsonText(kernelCtx.bootOptsCached.releaseJson, 'os.release v4')
+        : null;
+      const allowUnsignedDev = !parsedTrust
+        && !parsedRelease
+        && !hasAnchoredTrustOrInstall
+        && kernelCtx.bootOptsCached?.allowUnsignedKernel === true
+        && releaseId === 'legacy'
+        && isLoopbackHost();
+      return {
+        bootState,
+        securityState,
+        securityStateJson: JSON.stringify(securityState ?? null),
+        trustJson,
+        parsedTrust,
+        parsedRelease,
+        allowUnsignedDev,
+      };
+    };
+    const makeTrustRecheckCallback = (initialTrustJson, initialSecurityStateJson) => {
+      let seenTrustJson = initialTrustJson;
+      let seenSecJson = initialSecurityStateJson;
+      return async () => {
+        const fresh = await readCurrentCommittedTrustAndSecurity();
+        const changed = fresh.trustJson !== seenTrustJson || fresh.securityStateJson !== seenSecJson;
+        if (!changed) return { changed: false };
+        seenTrustJson = fresh.trustJson;
+        seenSecJson = fresh.securityStateJson;
+        const freshPqc = fresh.parsedTrust ? await loadPqcVerify() : null;
+        return {
+          changed: true,
+          trust: fresh.parsedTrust,
+          securityState: fresh.securityState,
+          pqc: freshPqc,
+          allowUnsignedDev: fresh.allowUnsignedDev,
+        };
+      };
+    };
+    const closeRootCleanlyForFallback = async () => {
+      if (typeof kernelCtx.kernel?.close_clean_root !== 'function') return { closed: true };
+      try {
+        const raw = await kernelCtx.kernel.close_clean_root();
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (parsed && parsed.closed === false) {
+          return {
+            closed: false,
+            detail: parsed.error || parsed.detail || 'Failed to flush and release root volume before fallback.',
+          };
+        }
+        return { closed: true };
+      } catch (err) {
+        const f = kernelCtx.failure(err);
+        return { closed: false, detail: f.detail || String(err?.message ?? err) };
+      }
+    };
+    const buildFallbackAttemptOpts = async ({
+      fbRes,
+      cloudEspTenant = null,
+      cloudEspVolumeId = null,
+      cloudEspExpectedPublicRoot = null,
+    }) => {
+      const fbCmdline = Array.isArray(fbRes.entry?.options)
+        ? fbRes.entry.options.join(' ')
+        : String(fbRes.entry?.options ?? '');
+      const fbTarget = parseBootCmdline(fbCmdline);
+      const fbCloudMeta = await prepareCloudForCmdline(fbCmdline, null, { cloudEspVolumeId });
+      if (
+        !fbCloudMeta?.failure
+        && !fbTarget.backing
+        && !cloudEspVolumeId
+        && kernelCtx.stage0TransientBootSignInSeq !== 0
+        && kernelCtx.stage0TransientBootSignInSeq === kernelCtx.kernelCloudSignInSeq
+      ) {
+        kernelCtx.stage0TransientBootSignInSeq = 0;
+        clearKernelVolumeKeyMaterial();
+        clearStage0CloudEsps();
+        try {
+          if (typeof kernelCtx.kernel?.cloud_sign_out === 'function') {
+            await kernelCtx.kernel.cloud_sign_out();
+          } else if (typeof kernelCtx.kernel?.cloud_revoke_tokens_only === 'function') {
+            await kernelCtx.kernel.cloud_revoke_tokens_only();
+          }
+        } catch {}
+      }
+      const fbAttemptOpts = {
+        ...(kernelCtx.bootOptsCached ?? {}),
+        bootEntry: fbRes.qualifiedId,
+        dispatchedKernelSha384: fbRes.verified.wasmSha384,
+        ...(fbRes.fallbackFrom ? { stage0FallbackFrom: fbRes.fallbackFrom } : {}),
+        ...(fbRes.fallbackReason ? { stage0FallbackReason: fbRes.fallbackReason } : {}),
+        ...(fbCloudMeta?.cloudVolumeId ? { cloudVolumeId: fbCloudMeta.cloudVolumeId } : {}),
+        ...(fbCloudMeta?.cloudTenant ? { cloudTenant: fbCloudMeta.cloudTenant } : {}),
+        ...(cloudEspTenant ? { cloudEspTenant } : {}),
+        ...(cloudEspVolumeId ? { cloudEspVolumeId } : {}),
+        ...(cloudEspExpectedPublicRoot ? { cloudEspExpectedPublicRoot } : {}),
+        ...(fbCloudMeta?.cloudImageRef ? { cloudImageRef: fbCloudMeta.cloudImageRef } : {}),
+        ...(fbCloudMeta?.cloudCatalogId ? { cloudCatalogId: fbCloudMeta.cloudCatalogId } : {}),
+      };
+      return {
+        attemptOpts: fbAttemptOpts,
+        failure: fbCloudMeta?.failure ?? null,
+        target: fbTarget,
+        cmdline: fbCmdline,
+      };
+    };
+    kernelCtx.dispatchKernelForReboot = async prof => {
+      const baseOpts = { ...(kernelCtx.bootOptsCached ?? {}) };
+      if (
+        !kernelCtx.cowfsStore
+        || typeof kernelCtx.kernel?.stage0_inspect !== 'function'
+        || typeof kernelCtx.kernel?.stage0_read_esp_kernel_bundle !== 'function'
+      ) {
+        if (typeof kernelCtx.activeKernelWasmSha384 === 'string' && kernelCtx.activeKernelWasmSha384) {
+          baseOpts.dispatchedKernelSha384 = kernelCtx.activeKernelWasmSha384;
+        }
+        return { ok: true, attemptOpts: baseOpts };
+      }
+      const inspectRaw = await kernelCtx.kernel.stage0_inspect(
+        kernelCtx.cowfsStore,
+        prof ? JSON.stringify(prof) : undefined,
+        Object.keys(baseOpts).length > 0 ? JSON.stringify(baseOpts) : undefined,
+      );
+      const rbEspInfo = JSON.parse(inspectRaw);
+      const rbSelected = rbEspInfo?.selected ?? null;
+      if (!rbSelected) {
+        if (typeof kernelCtx.activeKernelWasmSha384 === 'string' && kernelCtx.activeKernelWasmSha384) {
+          baseOpts.dispatchedKernelSha384 = kernelCtx.activeKernelWasmSha384;
+        }
+        return { ok: true, attemptOpts: baseOpts };
+      }
+      const trustSnap = await readCurrentCommittedTrustAndSecurity();
+      const pqcMod = trustSnap.parsedTrust ? await loadPqcVerify() : null;
+      const bundledWasm = await ensureBundledKernelWasmBytes().catch(() => null);
+      const bundledJs = await ensureBundledKernelJsBytes().catch(() => null);
+      const rbDispatch = await dispatchStage0MultiKernel({
+        selectedEntry: rbSelected,
+        allEntries: Array.isArray(rbEspInfo?.entries) ? rbEspInfo.entries : [],
+        explicitSelection: Boolean(rbEspInfo?.oneshot_used),
+        bootState: trustSnap.bootState,
+        securityState: trustSnap.securityState,
+        trust: trustSnap.parsedTrust,
+        release: trustSnap.parsedRelease,
+        pqc: pqcMod,
+        readKernelBundle: async (_cand, linuxPath) => await kernelCtx.kernel.stage0_read_esp_kernel_bundle(
+          kernelCtx.cowfsStore,
+          linuxPath,
+          undefined,
+        ),
+        bundledWasmBytes: bundledWasm,
+        bundledJsBytes: bundledJs,
+        bundledWasmPinSha384: kernelCtx.CLIENT_KERNEL_WASM_SHA384,
+        bundledJsPinSha384: kernelCtx.CLIENT_KERNEL_JS_SHA384,
+        allowUnsignedDev: trustSnap.allowUnsignedDev,
+        readStagedAsset: readStagedReleaseAsset,
+        currentActive: {
+          kernel: kernelCtx.kernel,
+          wasmBindgen: kernelCtx.activeWasmBindgen,
+          wasmSha384: kernelCtx.activeKernelWasmSha384,
+          glueSha384: kernelCtx.activeKernelGlueSha384,
+        },
+        kernelId: kernelCtx.kernelId,
+        persistBootState: async nextState => {
+          const rawJson = JSON.stringify(nextState);
+          await kernelCtx.persistBootStateJson(rawJson);
+          if (typeof kernelCtx.kernel?.set_boot_state_json === 'function') {
+            try { kernelCtx.kernel.set_boot_state_json(rawJson); } catch {}
+          }
+        },
+        recheckTrustBeforeActivate: makeTrustRecheckCallback(trustSnap.trustJson, trustSnap.securityStateJson),
+      });
+      if (!rbDispatch.ok) {
+        const err = rbDispatch.error ?? new Error('Warm reboot kernel dispatch failed.');
+        err.errno = rbDispatch.errno || err.errno || 'EACCES';
+        throw err;
+      }
+      if (!rbDispatch.instance.reused) {
+        await attachKernelInstance(
+          rbDispatch.instance.kernel,
+          rbDispatch.instance.wasmBindgen,
+          kernelCtx.bootOptsCached ?? {},
+        );
+        kernelCtx.activeKernelWasmSha384 = rbDispatch.verified.wasmSha384;
+        kernelCtx.activeKernelGlueSha384 = rbDispatch.verified.jsGlueSha384 ?? null;
+        if (rbDispatch.bootState && typeof kernelCtx.kernel?.set_boot_state_json === 'function') {
+          try { kernelCtx.kernel.set_boot_state_json(JSON.stringify(rbDispatch.bootState)); } catch {}
+        }
+        await kernelCtx.kernel.boot_vfs(kernelCtx.bootOptsCached ? JSON.stringify(kernelCtx.bootOptsCached) : undefined);
+      }
+      kernelCtx.activeDispatchedKernel = {
+        qualifiedId: rbDispatch.qualifiedId,
+        entryId: rbDispatch.entry?.id ?? null,
+        linuxPath: rbDispatch.verified.linuxPath,
+        wasmPath: rbDispatch.verified.descriptor.wasm_path,
+        wasmSha384: rbDispatch.verified.wasmSha384,
+        releaseSeq: rbDispatch.verified.releaseSeq,
+        fallbackUsed: rbDispatch.fallbackUsed,
+        fallbackFrom: rbDispatch.fallbackFrom,
+      };
+      const attemptOpts = {
+        ...(kernelCtx.bootOptsCached ?? {}),
+        dispatchedKernelSha384: rbDispatch.verified.wasmSha384,
+        ...(rbDispatch.fallbackUsed ? {
+          bootEntry: rbDispatch.qualifiedId,
+          ...(rbDispatch.fallbackFrom ? { stage0FallbackFrom: rbDispatch.fallbackFrom } : {}),
+          ...(rbDispatch.fallbackReason ? { stage0FallbackReason: rbDispatch.fallbackReason } : {}),
+        } : {}),
+      };
+      return { ok: true, attemptOpts, dispatchRes: rbDispatch };
+    };
     const readStagedReleaseAsset = async (targetRelId, assetPath) => {
       if (!kernelCtx.offlineInstaller || typeof kernelCtx.offlineInstaller.verifyInstalledOffline !== 'function') {
         return null;
@@ -1212,7 +1473,7 @@ function boot(bootOverride = null) {
           const cloudEspVolumeId = typeof effectiveOverride.cloudEspVolumeId === 'string' && effectiveOverride.cloudEspVolumeId.trim()
             ? effectiveOverride.cloudEspVolumeId.trim()
             : (cloudEspParsed?.volumeId ?? overrideEspSrc?.volume_id ?? null);
-          const cachedCloudEsp = cloudEspTenant && cloudEspVolumeId
+          let cachedCloudEsp = cloudEspTenant && cloudEspVolumeId
             ? stage0CloudEsps.get(`${cloudEspTenant}/${cloudEspVolumeId}`) ?? null
             : null;
           const cloudMeta = overrideFailure
@@ -1222,6 +1483,50 @@ function boot(bootOverride = null) {
                 replacedRoot ? null : effectiveOverride,
                 { cloudEspVolumeId },
               );
+          // P2 #13: On a fresh worker with a URL/stored Cloud ESP boot entry, inspect and cache
+          // the requested Cloud ESP BEFORE kernel dispatch so we never fall back to local `espInfo.selected`.
+          const rawEspRootPre = typeof effectiveOverride.cloudEspExpectedPublicRoot === 'string'
+            ? effectiveOverride.cloudEspExpectedPublicRoot.trim().toLowerCase()
+            : (cachedCloudEsp?.expectedPublicRoot ?? null);
+          const cloudEspExpectedPublicRootPre = rawEspRootPre && /^[a-f0-9]{96}$/.test(rawEspRootPre) ? rawEspRootPre : null;
+          let cloudEspInspectFailure = null;
+          if (
+            !overrideFailure
+            && !cloudMeta.failure
+            && cloudEspTenant
+            && cloudEspVolumeId
+            && !cachedCloudEsp
+            && typeof kernelCtx.kernel?.stage0_inspect_cloud_esp === 'function'
+          ) {
+            try {
+              const cloudInspectRaw = await kernelCtx.kernel.stage0_inspect_cloud_esp(
+                JSON.stringify({
+                  tenant: cloudEspTenant,
+                  volumeId: cloudEspVolumeId,
+                  ...(cloudEspExpectedPublicRootPre ? { expectedPublicRoot: cloudEspExpectedPublicRootPre } : {}),
+                }),
+                kernelCtx.bootOptsCached ? JSON.stringify(kernelCtx.bootOptsCached) : undefined,
+              );
+              const parsedCloudEsp = JSON.parse(cloudInspectRaw);
+              cachedCloudEsp = {
+                tenant: cloudEspTenant,
+                volumeId: cloudEspVolumeId,
+                expectedPublicRoot: cloudEspExpectedPublicRootPre,
+                entries: Array.isArray(parsedCloudEsp?.entries) ? parsedCloudEsp.entries : [],
+                extra_sidecars: parsedCloudEsp?.extra_sidecars ?? {},
+                kernel_meta: parsedCloudEsp?.kernel_meta ?? {},
+              };
+              stage0CloudEsps.set(`${cloudEspTenant}/${cloudEspVolumeId}`, cachedCloudEsp);
+            } catch (err) {
+              const f = kernelCtx.failure(err);
+              cloudEspInspectFailure = {
+                kind: 'cloud_esp_failed',
+                errno: f.errno || 'EIO',
+                message: `Failed to inspect Cloud /boot ESP (${cloudEspTenant}/${cloudEspVolumeId}).`,
+                detail: f.detail || String(err?.message ?? err),
+              };
+            }
+          }
           // If the user fell back from a failed Cloud boot/ESP attempt to a purely local OS
           // entry, sign out any leftover narrow Stage 0 transient Cloud scope so the booted
           // local desktop is not trapped in a read-only (`volumes_ro`/`sysroot_ro`) session.
@@ -1276,31 +1581,57 @@ function boot(bootOverride = null) {
           // Track 4A: Stage 0 Dynamic Multi-Kernel Dispatch — resolve, dual-PQC verify, enforce
           // security-state anti-rollback + exact SHA-384 + ABI compatibility, and dynamically
           // instantiate the selected entry's verified kernel WASM binary BEFORE Stage 1.
-          let stage0DispatchFailure = null;
+          let stage0DispatchFailure = cloudEspInspectFailure;
           lastDispatchCtx = null;
-          const selectedBlsEntry = effectiveOverride.bootEntryOverride
-            ?? findEntryForQualifiedOrBareId(espInfo, effectiveOverride.bootEntry)
-            ?? espInfo?.selected
-            ?? null;
-          const explicitEntrySelection = Boolean(
+          let selectedBlsEntry = null;
+          if (effectiveOverride.bootEntryOverride) {
+            selectedBlsEntry = effectiveOverride.bootEntryOverride;
+          } else if (cloudEspTenant && cloudEspVolumeId) {
+            const cloudEntries = Array.isArray(cachedCloudEsp?.entries) ? cachedCloudEsp.entries : [];
+            const want = typeof effectiveOverride.bootEntry === 'string' ? effectiveOverride.bootEntry.trim() : '';
+            selectedBlsEntry = want
+              ? (cloudEntries.find(e => stage0EntryQualifiedId(e) === want || e.id === want) ?? null)
+              : (cloudEntries[0] ?? null);
+            if (!stage0DispatchFailure && !cloudMeta.failure && !selectedBlsEntry) {
+              stage0DispatchFailure = {
+                kind: 'not_bootable',
+                errno: 'ENOENT',
+                message: `Cloud ESP entry '${want || '(default)'}' not found in ${cloudEspTenant}/${cloudEspVolumeId}.`,
+                detail: `Requested Cloud boot entry was not present in inspected Cloud /boot ESP.`,
+                entry_id: want || undefined,
+                root_spec: target.root,
+              };
+            }
+          } else {
+            selectedBlsEntry = findEntryForQualifiedOrBareId(espInfo, effectiveOverride.bootEntry)
+              ?? espInfo?.selected
+              ?? null;
+          }
+          // P1 #4: Automatic menu countdown expiry passes `pendingChoice` with no `bootEntry`,
+          // `bootEntryOverride`, or `cmdlineOverride` (and `autoBoot: true`); keep it eligible for
+          // automatic tries-based fallback instead of misclassifying it as an explicit override!
+          const isMenuAutoBoot = Boolean(
             pendingChoice
+            && !pendingChoice.bootEntry
+            && !pendingChoice.bootEntryOverride
+            && typeof pendingChoice.cmdlineOverride !== 'string',
+          );
+          const explicitEntrySelection = Boolean(
+            (pendingChoice && !isMenuAutoBoot)
             || effectiveOverride.bootEntry
             || effectiveOverride.bootEntryOverride
             || espInfo?.oneshot_used,
           );
+          let effectiveTarget = target;
+          let effectiveAttemptOpts = attemptOpts;
           if (
             !cloudMeta.failure
+            && !stage0DispatchFailure
             && selectedBlsEntry
             && typeof kernelCtx.kernel?.stage0_read_esp_kernel_bundle === 'function'
           ) {
-            const { bootState: curBootState, securityState: curSecurityState } = await readCurrentBootAndSecurityState();
-            const parsedTrust = typeof kernelCtx.bootOptsCached?.trustJson === 'string' && kernelCtx.bootOptsCached.trustJson
-              ? parseStrictJsonText(kernelCtx.bootOptsCached.trustJson, 'os.trust v4')
-              : null;
-            const parsedRelease = typeof kernelCtx.bootOptsCached?.releaseJson === 'string' && kernelCtx.bootOptsCached.releaseJson
-              ? parseStrictJsonText(kernelCtx.bootOptsCached.releaseJson, 'os.release v4')
-              : null;
-            const pqcMod = parsedTrust ? await loadPqcVerify() : null;
+            const trustSnap = await readCurrentCommittedTrustAndSecurity();
+            const pqcMod = trustSnap.parsedTrust ? await loadPqcVerify() : null;
             const allSourceEntries = cloudEspTenant && cloudEspVolumeId
               ? (cachedCloudEsp?.entries ?? getCachedCloudEspEntries())
               : (Array.isArray(espInfo?.entries) ? espInfo.entries : []);
@@ -1313,19 +1644,14 @@ function boot(bootOverride = null) {
               : undefined;
             const bundledWasm = await ensureBundledKernelWasmBytes().catch(() => null);
             const bundledJs = await ensureBundledKernelJsBytes().catch(() => null);
-            const allowUnsignedDev = !parsedTrust
-              && !parsedRelease
-              && kernelCtx.bootOptsCached?.allowUnsignedKernel === true
-              && releaseId === 'legacy'
-              && isLoopbackHost();
             const dispatchRes = await dispatchStage0MultiKernel({
               selectedEntry: selectedBlsEntry,
               allEntries: allSourceEntries,
               explicitSelection: explicitEntrySelection,
-              bootState: curBootState,
-              securityState: curSecurityState,
-              trust: parsedTrust,
-              release: parsedRelease,
+              bootState: trustSnap.bootState,
+              securityState: trustSnap.securityState,
+              trust: trustSnap.parsedTrust,
+              release: trustSnap.parsedRelease,
               pqc: pqcMod,
               readKernelBundle: async (_cand, linuxPath) => await kernelCtx.kernel.stage0_read_esp_kernel_bundle(
                 kernelCtx.cowfsStore,
@@ -1336,7 +1662,7 @@ function boot(bootOverride = null) {
               bundledJsBytes: bundledJs,
               bundledWasmPinSha384: kernelCtx.CLIENT_KERNEL_WASM_SHA384,
               bundledJsPinSha384: kernelCtx.CLIENT_KERNEL_JS_SHA384,
-              allowUnsignedDev,
+              allowUnsignedDev: trustSnap.allowUnsignedDev,
               readStagedAsset: readStagedReleaseAsset,
               currentActive: {
                 kernel: kernelCtx.kernel,
@@ -1352,6 +1678,7 @@ function boot(bootOverride = null) {
                   try { kernelCtx.kernel.set_boot_state_json(rawJson); } catch {}
                 }
               },
+              recheckTrustBeforeActivate: makeTrustRecheckCallback(trustSnap.trustJson, trustSnap.securityStateJson),
             });
             if (!dispatchRes.ok) {
               stage0DispatchFailure = {
@@ -1374,7 +1701,7 @@ function boot(bootOverride = null) {
                 if (dispatchRes.bootState && typeof kernelCtx.kernel?.set_boot_state_json === 'function') {
                   try { kernelCtx.kernel.set_boot_state_json(JSON.stringify(dispatchRes.bootState)); } catch {}
                 }
-                if (target.backing || cloudEspVolumeId) {
+                if (!dispatchRes.fallbackUsed && (target.backing || cloudEspVolumeId)) {
                   const reauth = await prepareCloudForCmdline(
                     cmdline,
                     replacedRoot ? null : effectiveOverride,
@@ -1390,6 +1717,30 @@ function boot(bootOverride = null) {
                 }
               }
               if (!stage0DispatchFailure) {
+                if (dispatchRes.fallbackUsed) {
+                  // P2 #14: Rebuild root target, Cloud auth, and attempt options strictly from
+                  // the fallback entry so stale primary Cloud hints never leak onto a fallback UKI.
+                  const rebuilt = await buildFallbackAttemptOpts({
+                    fbRes: dispatchRes,
+                    cloudEspTenant,
+                    cloudEspVolumeId,
+                    cloudEspExpectedPublicRoot,
+                  });
+                  if (rebuilt.failure) {
+                    stage0DispatchFailure = {
+                      ...rebuilt.failure,
+                      entry_id: dispatchRes.qualifiedId,
+                      root_spec: rebuilt.target.root,
+                    };
+                  } else {
+                    effectiveAttemptOpts = rebuilt.attemptOpts;
+                    effectiveTarget = rebuilt.target;
+                  }
+                } else {
+                  effectiveAttemptOpts.dispatchedKernelSha384 = dispatchRes.verified.wasmSha384;
+                }
+              }
+              if (!stage0DispatchFailure) {
                 kernelCtx.activeDispatchedKernel = {
                   qualifiedId: dispatchRes.qualifiedId,
                   entryId: dispatchRes.entry?.id ?? null,
@@ -1400,26 +1751,17 @@ function boot(bootOverride = null) {
                   fallbackUsed: dispatchRes.fallbackUsed,
                   fallbackFrom: dispatchRes.fallbackFrom,
                 };
-                attemptOpts.dispatchedKernelSha384 = dispatchRes.verified.wasmSha384;
-                if (dispatchRes.fallbackUsed) {
-                  attemptOpts.bootEntry = dispatchRes.qualifiedId;
-                  delete attemptOpts.bootEntryOverride;
-                  if (dispatchRes.fallbackFrom) attemptOpts.stage0FallbackFrom = dispatchRes.fallbackFrom;
-                  if (dispatchRes.fallbackReason) attemptOpts.stage0FallbackReason = dispatchRes.fallbackReason;
-                }
                 lastDispatchCtx = {
                   entry: dispatchRes.entry,
                   allEntries: allSourceEntries,
                   explicitSelection: explicitEntrySelection,
                   fallbackUsed: dispatchRes.fallbackUsed,
                   cloudEspOptsJson,
-                  trust: parsedTrust,
-                  release: parsedRelease,
-                  pqc: pqcMod,
+                  cloudEspTenant,
+                  cloudEspVolumeId,
+                  cloudEspExpectedPublicRoot,
                   bundledWasm,
                   bundledJs,
-                  allowUnsignedDev,
-                  baseAttemptOpts: { ...attemptOpts },
                 };
               }
             }
@@ -1435,7 +1777,7 @@ function boot(bootOverride = null) {
               stage: 'stage0_menu',
               stage1_failure: {
                 ...failObj,
-                root_spec: failObj.root_spec ?? target.root,
+                root_spec: failObj.root_spec ?? effectiveTarget.root,
                 entry_id: failObj.entry_id
                   ?? effectiveOverride.bootEntryOverride?.qualified_id
                   ?? effectiveOverride.bootEntryOverride?.id
@@ -1444,10 +1786,10 @@ function boot(bootOverride = null) {
                   ?? espInfo?.selected?.id,
               },
             };
-          } else if (needsFirstUuid && !target.backing) {
+          } else if (needsFirstUuid && !effectiveTarget.backing) {
             bootRes = await kernelCtx.bootProfileStore.withProvisionLock(async () => {
               const freshProfile = await kernelCtx.bootProfileStore.load();
-              const res = await runBoot(freshProfile, attemptOpts);
+              const res = await runBoot(freshProfile, effectiveAttemptOpts);
               const transition = provisionedCowfsTransition(freshProfile, res);
               if (transition) {
                 const claim = await kernelCtx.bootProfileStore.claimVolumeUuid(transition.volumeUuid, {
@@ -1461,104 +1803,134 @@ function boot(bootOverride = null) {
                 if (!claim.won && claim.volumeUuid && claim.volumeUuid !== transition.volumeUuid) {
                   // Another tab won first-boot provisioning: close our unexposed volume & reopen winner.
                   await kernelCtx.kernel.close_clean_root().catch(() => {});
-                  const optsJson = Object.keys(attemptOpts).length > 0 ? JSON.stringify(attemptOpts) : undefined;
+                  const optsJson = Object.keys(effectiveAttemptOpts).length > 0 ? JSON.stringify(effectiveAttemptOpts) : undefined;
                   await kernelCtx.kernel.boot_vfs(optsJson);
-                  return runBoot(claim.profile, attemptOpts);
+                  return runBoot(claim.profile, effectiveAttemptOpts);
                 }
               }
               return res;
             });
           } else {
-            bootRes = await runBoot(profile, attemptOpts);
+            bootRes = await runBoot(profile, effectiveAttemptOpts);
           }
 
           // Track 4A: Automatic Stage 1 pre-blessing fallback — if an unblessed non-fallback A/B
-          // kernel fails Stage 1 (before blessing) and a blessed same-source fallback exists,
-          // preserve user data untouched, persist decremented tries, dynamically dispatch the
-          // blessed fallback kernel, and boot it cleanly once.
+          // kernel fails Stage 1 (either `stage1_recovery` or post-selection `stage0_menu` with
+          // `stage1_failure` before blessing) and a blessed same-source fallback exists, cleanly
+          // close the failed root, recheck committed trust, rebuild fallback root options,
+          // dynamically dispatch the blessed fallback kernel, and boot it cleanly once.
           const legacyEtcResetRequired = bootRes?.stage === 'stage1_recovery' && isAmutableLegacyEtcRecovery(bootRes);
+          const eligibleStage1MenuFailure = bootRes?.stage === 'stage0_menu'
+            && Boolean(bootRes?.stage1_failure)
+            && !cloudMeta.failure
+            && !stage0DispatchFailure
+            && !['cloud_auth_required', 'legacy_profile', 'legacy_etc_reset_required'].includes(bootRes.stage1_failure.kind);
+          const eligibleStage1Failure = (bootRes?.stage === 'stage1_recovery' && !legacyEtcResetRequired)
+            || eligibleStage1MenuFailure;
           if (
-            bootRes?.stage === 'stage1_recovery'
-            && !legacyEtcResetRequired
+            eligibleStage1Failure
             && lastDispatchCtx
             && !lastDispatchCtx.fallbackUsed
             && !lastDispatchCtx.explicitSelection
           ) {
-            const { bootState: postBootState, securityState: postSecurityState } = await readCurrentBootAndSecurityState();
+            const freshSnap = await readCurrentCommittedTrustAndSecurity();
             const failedQid = stage0EntryQualifiedId(lastDispatchCtx.entry);
-            if (!isBootStateEntryBlessed(postBootState, failedQid)) {
-              const fbRes = await fallbackAfterStage1BootFailure({
-                failedEntry: lastDispatchCtx.entry,
-                allEntries: lastDispatchCtx.allEntries,
-                reason: bootRes?.recovery?.message || 'Stage 1 boot failed before blessing',
-                bootState: postBootState,
-                alreadyDecremented: true,
-                securityState: postSecurityState,
-                trust: lastDispatchCtx.trust,
-                release: lastDispatchCtx.release,
-                pqc: lastDispatchCtx.pqc,
-                readKernelBundle: async (_cand, linuxPath) => await kernelCtx.kernel.stage0_read_esp_kernel_bundle(
-                  kernelCtx.cowfsStore,
-                  linuxPath,
-                  lastDispatchCtx.cloudEspOptsJson,
-                ),
-                bundledWasmBytes: lastDispatchCtx.bundledWasm,
-                bundledJsBytes: lastDispatchCtx.bundledJs,
-                bundledWasmPinSha384: kernelCtx.CLIENT_KERNEL_WASM_SHA384,
-                bundledJsPinSha384: kernelCtx.CLIENT_KERNEL_JS_SHA384,
-                allowUnsignedDev: lastDispatchCtx.allowUnsignedDev,
-                readStagedAsset: readStagedReleaseAsset,
-                currentActive: {
-                  kernel: kernelCtx.kernel,
-                  wasmBindgen: kernelCtx.activeWasmBindgen,
-                  wasmSha384: kernelCtx.activeKernelWasmSha384,
-                  glueSha384: kernelCtx.activeKernelGlueSha384,
-                },
-                kernelId: kernelCtx.kernelId,
-                persistBootState: async nextState => {
-                  const rawJson = JSON.stringify(nextState);
-                  await kernelCtx.persistBootStateJson(rawJson);
-                  if (typeof kernelCtx.kernel?.set_boot_state_json === 'function') {
-                    try { kernelCtx.kernel.set_boot_state_json(rawJson); } catch {}
+            if (!isBootStateEntryBlessed(freshSnap.bootState, failedQid)) {
+              const closeRes = await closeRootCleanlyForFallback();
+              if (!closeRes.closed) {
+                bootRes = {
+                  stage: 'stage1_recovery',
+                  recovery: {
+                    reason: { kind: 'close_failed', detail: closeRes.detail },
+                    message: `Refused automatic fallback because failed root volume could not close cleanly: ${closeRes.detail}`,
+                    available_snapshots: [],
+                  },
+                };
+              } else {
+                const alreadyDecremented = freshSnap.bootState?.active_attempt?.qualified_id === failedQid;
+                const pqcMod = freshSnap.parsedTrust ? await loadPqcVerify() : null;
+                const fbRes = await fallbackAfterStage1BootFailure({
+                  failedEntry: lastDispatchCtx.entry,
+                  allEntries: lastDispatchCtx.allEntries,
+                  reason: bootRes?.recovery?.message || bootRes?.stage1_failure?.message || 'Stage 1 boot failed before blessing',
+                  bootState: freshSnap.bootState,
+                  alreadyDecremented,
+                  securityState: freshSnap.securityState,
+                  trust: freshSnap.parsedTrust,
+                  release: freshSnap.parsedRelease,
+                  pqc: pqcMod,
+                  readKernelBundle: async (_cand, linuxPath) => await kernelCtx.kernel.stage0_read_esp_kernel_bundle(
+                    kernelCtx.cowfsStore,
+                    linuxPath,
+                    lastDispatchCtx.cloudEspOptsJson,
+                  ),
+                  bundledWasmBytes: lastDispatchCtx.bundledWasm,
+                  bundledJsBytes: lastDispatchCtx.bundledJs,
+                  bundledWasmPinSha384: kernelCtx.CLIENT_KERNEL_WASM_SHA384,
+                  bundledJsPinSha384: kernelCtx.CLIENT_KERNEL_JS_SHA384,
+                  allowUnsignedDev: freshSnap.allowUnsignedDev,
+                  readStagedAsset: readStagedReleaseAsset,
+                  currentActive: {
+                    kernel: kernelCtx.kernel,
+                    wasmBindgen: kernelCtx.activeWasmBindgen,
+                    wasmSha384: kernelCtx.activeKernelWasmSha384,
+                    glueSha384: kernelCtx.activeKernelGlueSha384,
+                  },
+                  kernelId: kernelCtx.kernelId,
+                  persistBootState: async nextState => {
+                    const rawJson = JSON.stringify(nextState);
+                    await kernelCtx.persistBootStateJson(rawJson);
+                    if (typeof kernelCtx.kernel?.set_boot_state_json === 'function') {
+                      try { kernelCtx.kernel.set_boot_state_json(rawJson); } catch {}
+                    }
+                  },
+                  recheckTrustBeforeActivate: makeTrustRecheckCallback(freshSnap.trustJson, freshSnap.securityStateJson),
+                });
+                if (fbRes.ok) {
+                  if (!fbRes.instance.reused) {
+                    await attachKernelInstance(
+                      fbRes.instance.kernel,
+                      fbRes.instance.wasmBindgen,
+                      kernelCtx.bootOptsCached ?? {},
+                    );
+                    kernelCtx.activeKernelWasmSha384 = fbRes.verified.wasmSha384;
+                    kernelCtx.activeKernelGlueSha384 = fbRes.verified.jsGlueSha384 ?? null;
+                  } else {
+                    await kernelCtx.kernel.boot_vfs(kernelCtx.bootOptsCached ? JSON.stringify(kernelCtx.bootOptsCached) : undefined);
                   }
-                },
-              });
-              if (fbRes.ok) {
-                await kernelCtx.kernel.close_clean_root().catch(() => {});
-                if (!fbRes.instance.reused) {
-                  await attachKernelInstance(
-                    fbRes.instance.kernel,
-                    fbRes.instance.wasmBindgen,
-                    kernelCtx.bootOptsCached ?? {},
-                  );
-                  kernelCtx.activeKernelWasmSha384 = fbRes.verified.wasmSha384;
-                  kernelCtx.activeKernelGlueSha384 = fbRes.verified.jsGlueSha384 ?? null;
-                } else {
-                  await kernelCtx.kernel.boot_vfs(kernelCtx.bootOptsCached ? JSON.stringify(kernelCtx.bootOptsCached) : undefined);
+                  if (fbRes.bootState && typeof kernelCtx.kernel?.set_boot_state_json === 'function') {
+                    try { kernelCtx.kernel.set_boot_state_json(JSON.stringify(fbRes.bootState)); } catch {}
+                  }
+                  const rebuilt = await buildFallbackAttemptOpts({
+                    fbRes,
+                    cloudEspTenant: lastDispatchCtx.cloudEspTenant,
+                    cloudEspVolumeId: lastDispatchCtx.cloudEspVolumeId,
+                    cloudEspExpectedPublicRoot: lastDispatchCtx.cloudEspExpectedPublicRoot,
+                  });
+                  if (rebuilt.failure) {
+                    bootRes = {
+                      stage: 'stage0_menu',
+                      stage1_failure: {
+                        ...rebuilt.failure,
+                        entry_id: fbRes.qualifiedId,
+                        root_spec: rebuilt.target.root,
+                      },
+                    };
+                  } else {
+                    kernelCtx.activeDispatchedKernel = {
+                      qualifiedId: fbRes.qualifiedId,
+                      entryId: fbRes.entry?.id ?? null,
+                      linuxPath: fbRes.verified.linuxPath,
+                      wasmPath: fbRes.verified.descriptor.wasm_path,
+                      wasmSha384: fbRes.verified.wasmSha384,
+                      releaseSeq: fbRes.verified.releaseSeq,
+                      fallbackUsed: true,
+                      fallbackFrom: fbRes.fallbackFrom,
+                    };
+                    lastDispatchCtx = { ...lastDispatchCtx, entry: fbRes.entry, fallbackUsed: true };
+                    bootRes = await runBoot(profile, rebuilt.attemptOpts);
+                  }
                 }
-                if (fbRes.bootState && typeof kernelCtx.kernel?.set_boot_state_json === 'function') {
-                  try { kernelCtx.kernel.set_boot_state_json(JSON.stringify(fbRes.bootState)); } catch {}
-                }
-                kernelCtx.activeDispatchedKernel = {
-                  qualifiedId: fbRes.qualifiedId,
-                  entryId: fbRes.entry?.id ?? null,
-                  linuxPath: fbRes.verified.linuxPath,
-                  wasmPath: fbRes.verified.descriptor.wasm_path,
-                  wasmSha384: fbRes.verified.wasmSha384,
-                  releaseSeq: fbRes.verified.releaseSeq,
-                  fallbackUsed: true,
-                  fallbackFrom: fbRes.fallbackFrom,
-                };
-                const fbAttemptOpts = {
-                  ...lastDispatchCtx.baseAttemptOpts,
-                  bootEntry: fbRes.qualifiedId,
-                  dispatchedKernelSha384: fbRes.verified.wasmSha384,
-                  stage0FallbackFrom: fbRes.fallbackFrom,
-                  stage0FallbackReason: fbRes.fallbackReason,
-                };
-                delete fbAttemptOpts.bootEntryOverride;
-                lastDispatchCtx = { ...lastDispatchCtx, entry: fbRes.entry, fallbackUsed: true };
-                bootRes = await runBoot(profile, fbAttemptOpts);
               }
             }
           }
@@ -1638,113 +2010,125 @@ function boot(bootOverride = null) {
         kernelCtx.lastBootRes = bootRes;
       } else {
         let recoveredViaFallback = false;
+        let closeFallbackError = null;
         if (
           runBootFn
           && lastDispatchCtx
           && !lastDispatchCtx.fallbackUsed
           && !lastDispatchCtx.explicitSelection
         ) {
-          const { bootState: postBootState, securityState: postSecurityState } = await readCurrentBootAndSecurityState();
+          const freshSnap = await readCurrentCommittedTrustAndSecurity();
           const failedQid = stage0EntryQualifiedId(lastDispatchCtx.entry);
-          if (!isBootStateEntryBlessed(postBootState, failedQid)) {
-            const fbRes = await fallbackAfterStage1BootFailure({
-              failedEntry: lastDispatchCtx.entry,
-              allEntries: lastDispatchCtx.allEntries,
-              reason: handoff.error || 'Stage 1 /init failed before switch_root.',
-              bootState: postBootState,
-              alreadyDecremented: true,
-              securityState: postSecurityState,
-              trust: lastDispatchCtx.trust,
-              release: lastDispatchCtx.release,
-              pqc: lastDispatchCtx.pqc,
-              readKernelBundle: async (_cand, linuxPath) => await kernelCtx.kernel.stage0_read_esp_kernel_bundle(
-                kernelCtx.cowfsStore,
-                linuxPath,
-                lastDispatchCtx.cloudEspOptsJson,
-              ),
-              bundledWasmBytes: lastDispatchCtx.bundledWasm,
-              bundledJsBytes: lastDispatchCtx.bundledJs,
-              bundledWasmPinSha384: kernelCtx.CLIENT_KERNEL_WASM_SHA384,
-              bundledJsPinSha384: kernelCtx.CLIENT_KERNEL_JS_SHA384,
-              allowUnsignedDev: lastDispatchCtx.allowUnsignedDev,
-              readStagedAsset: readStagedReleaseAsset,
-              currentActive: {
-                kernel: kernelCtx.kernel,
-                wasmBindgen: kernelCtx.activeWasmBindgen,
-                wasmSha384: kernelCtx.activeKernelWasmSha384,
-                glueSha384: kernelCtx.activeKernelGlueSha384,
-              },
-              kernelId: kernelCtx.kernelId,
-              persistBootState: async nextState => {
-                const rawJson = JSON.stringify(nextState);
-                await kernelCtx.persistBootStateJson(rawJson);
-                if (typeof kernelCtx.kernel?.set_boot_state_json === 'function') {
-                  try { kernelCtx.kernel.set_boot_state_json(rawJson); } catch {}
+          if (!isBootStateEntryBlessed(freshSnap.bootState, failedQid)) {
+            const closeRes = await closeRootCleanlyForFallback();
+            if (!closeRes.closed) {
+              closeFallbackError = `Refused automatic fallback because failed root volume could not close cleanly: ${closeRes.detail}`;
+            } else {
+              const pqcMod = freshSnap.parsedTrust ? await loadPqcVerify() : null;
+              const fbRes = await fallbackAfterStage1BootFailure({
+                failedEntry: lastDispatchCtx.entry,
+                allEntries: lastDispatchCtx.allEntries,
+                reason: handoff.error || 'Stage 1 /init failed before switch_root.',
+                bootState: freshSnap.bootState,
+                alreadyDecremented: true,
+                securityState: freshSnap.securityState,
+                trust: freshSnap.parsedTrust,
+                release: freshSnap.parsedRelease,
+                pqc: pqcMod,
+                readKernelBundle: async (_cand, linuxPath) => await kernelCtx.kernel.stage0_read_esp_kernel_bundle(
+                  kernelCtx.cowfsStore,
+                  linuxPath,
+                  lastDispatchCtx.cloudEspOptsJson,
+                ),
+                bundledWasmBytes: lastDispatchCtx.bundledWasm,
+                bundledJsBytes: lastDispatchCtx.bundledJs,
+                bundledWasmPinSha384: kernelCtx.CLIENT_KERNEL_WASM_SHA384,
+                bundledJsPinSha384: kernelCtx.CLIENT_KERNEL_JS_SHA384,
+                allowUnsignedDev: freshSnap.allowUnsignedDev,
+                readStagedAsset: readStagedReleaseAsset,
+                currentActive: {
+                  kernel: kernelCtx.kernel,
+                  wasmBindgen: kernelCtx.activeWasmBindgen,
+                  wasmSha384: kernelCtx.activeKernelWasmSha384,
+                  glueSha384: kernelCtx.activeKernelGlueSha384,
+                },
+                kernelId: kernelCtx.kernelId,
+                persistBootState: async nextState => {
+                  const rawJson = JSON.stringify(nextState);
+                  await kernelCtx.persistBootStateJson(rawJson);
+                  if (typeof kernelCtx.kernel?.set_boot_state_json === 'function') {
+                    try { kernelCtx.kernel.set_boot_state_json(rawJson); } catch {}
+                  }
+                },
+                recheckTrustBeforeActivate: makeTrustRecheckCallback(freshSnap.trustJson, freshSnap.securityStateJson),
+              });
+              if (fbRes.ok) {
+                if (!fbRes.instance.reused) {
+                  await attachKernelInstance(
+                    fbRes.instance.kernel,
+                    fbRes.instance.wasmBindgen,
+                    kernelCtx.bootOptsCached ?? {},
+                  );
+                  kernelCtx.activeKernelWasmSha384 = fbRes.verified.wasmSha384;
+                  kernelCtx.activeKernelGlueSha384 = fbRes.verified.jsGlueSha384 ?? null;
+                } else {
+                  await kernelCtx.kernel.boot_vfs(kernelCtx.bootOptsCached ? JSON.stringify(kernelCtx.bootOptsCached) : undefined);
                 }
-              },
-            });
-            if (fbRes.ok) {
-              await kernelCtx.kernel.close_clean_root().catch(() => {});
-              if (!fbRes.instance.reused) {
-                await attachKernelInstance(
-                  fbRes.instance.kernel,
-                  fbRes.instance.wasmBindgen,
-                  kernelCtx.bootOptsCached ?? {},
-                );
-                kernelCtx.activeKernelWasmSha384 = fbRes.verified.wasmSha384;
-                kernelCtx.activeKernelGlueSha384 = fbRes.verified.jsGlueSha384 ?? null;
-              } else {
-                await kernelCtx.kernel.boot_vfs(kernelCtx.bootOptsCached ? JSON.stringify(kernelCtx.bootOptsCached) : undefined);
-              }
-              if (fbRes.bootState && typeof kernelCtx.kernel?.set_boot_state_json === 'function') {
-                try { kernelCtx.kernel.set_boot_state_json(JSON.stringify(fbRes.bootState)); } catch {}
-              }
-              kernelCtx.activeDispatchedKernel = {
-                qualifiedId: fbRes.qualifiedId,
-                entryId: fbRes.entry?.id ?? null,
-                linuxPath: fbRes.verified.linuxPath,
-                wasmPath: fbRes.verified.descriptor.wasm_path,
-                wasmSha384: fbRes.verified.wasmSha384,
-                releaseSeq: fbRes.verified.releaseSeq,
-                fallbackUsed: true,
-                fallbackFrom: fbRes.fallbackFrom,
-              };
-              const fbAttemptOpts = {
-                ...lastDispatchCtx.baseAttemptOpts,
-                bootEntry: fbRes.qualifiedId,
-                dispatchedKernelSha384: fbRes.verified.wasmSha384,
-                stage0FallbackFrom: fbRes.fallbackFrom,
-                stage0FallbackReason: fbRes.fallbackReason,
-              };
-              delete fbAttemptOpts.bootEntryOverride;
-              lastDispatchCtx = { ...lastDispatchCtx, entry: fbRes.entry, fallbackUsed: true };
-              bootRes = await runBootFn(profile, fbAttemptOpts);
-              kernelCtx.lastBootRes = bootRes;
-              value = JSON.parse(await kernelCtx.kernel.init());
-              if (bootRes?.stage === 'stage1') {
-                kernelCtx.currentBootStage = 'stage1';
-                const fbHandoff = await kernelCtx.launchStage1InitAndWaitSwitchRoot(30_000);
-                if (fbHandoff.ok && kernelCtx.currentBootStage === 'stage2') {
-                  pid1AlreadyLaunched = true;
-                  bootRes = fbHandoff.boot ?? readKernelBootStatus(kernelCtx.kernel) ?? { ...bootRes, stage: 'stage2' };
+                if (fbRes.bootState && typeof kernelCtx.kernel?.set_boot_state_json === 'function') {
+                  try { kernelCtx.kernel.set_boot_state_json(JSON.stringify(fbRes.bootState)); } catch {}
+                }
+                const rebuilt = await buildFallbackAttemptOpts({
+                  fbRes,
+                  cloudEspTenant: lastDispatchCtx.cloudEspTenant,
+                  cloudEspVolumeId: lastDispatchCtx.cloudEspVolumeId,
+                  cloudEspExpectedPublicRoot: lastDispatchCtx.cloudEspExpectedPublicRoot,
+                });
+                if (!rebuilt.failure) {
+                  kernelCtx.activeDispatchedKernel = {
+                    qualifiedId: fbRes.qualifiedId,
+                    entryId: fbRes.entry?.id ?? null,
+                    linuxPath: fbRes.verified.linuxPath,
+                    wasmPath: fbRes.verified.descriptor.wasm_path,
+                    wasmSha384: fbRes.verified.wasmSha384,
+                    releaseSeq: fbRes.verified.releaseSeq,
+                    fallbackUsed: true,
+                    fallbackFrom: fbRes.fallbackFrom,
+                  };
+                  lastDispatchCtx = { ...lastDispatchCtx, entry: fbRes.entry, fallbackUsed: true };
+                  bootRes = await runBootFn(profile, rebuilt.attemptOpts);
                   kernelCtx.lastBootRes = bootRes;
-                  recoveredViaFallback = true;
+                  value = JSON.parse(await kernelCtx.kernel.init());
+                  if (bootRes?.stage === 'stage1') {
+                    kernelCtx.currentBootStage = 'stage1';
+                    const fbHandoff = await kernelCtx.launchStage1InitAndWaitSwitchRoot(30_000);
+                    if (fbHandoff.ok && kernelCtx.currentBootStage === 'stage2') {
+                      pid1AlreadyLaunched = true;
+                      bootRes = fbHandoff.boot ?? readKernelBootStatus(kernelCtx.kernel) ?? { ...bootRes, stage: 'stage2' };
+                      kernelCtx.lastBootRes = bootRes;
+                      recoveredViaFallback = true;
+                    }
+                  } else if (bootRes?.stage === 'stage2') {
+                    recoveredViaFallback = true;
+                  }
                 }
-              } else if (bootRes?.stage === 'stage2') {
-                recoveredViaFallback = true;
               }
             }
           }
         }
         if (!recoveredViaFallback) {
-          kernelCtx.currentBootStage = handoff.stage === 'stage1' ? 'stage1' : 'stage1_recovery';
+          kernelCtx.currentBootStage = closeFallbackError
+            ? 'stage1_recovery'
+            : (handoff.stage === 'stage1' ? 'stage1' : 'stage1_recovery');
           if (kernelCtx.currentBootStage === 'stage1_recovery') {
             bootRes = {
               ...(bootRes ?? {}),
               stage: 'stage1_recovery',
               recovery: {
-                reason: { kind: 'stage1_init_failed', detail: handoff.error || 'Stage 1 /init failed before switch_root.' },
-                message: handoff.error || 'Stage 1 /init failed before switch_root.',
+                reason: {
+                  kind: closeFallbackError ? 'close_failed' : 'stage1_init_failed',
+                  detail: closeFallbackError || handoff.error || 'Stage 1 /init failed before switch_root.',
+                },
+                message: closeFallbackError || handoff.error || 'Stage 1 /init failed before switch_root.',
                 available_snapshots: [],
               },
             };

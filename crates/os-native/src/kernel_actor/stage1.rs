@@ -390,6 +390,7 @@ impl KernelActor {
             None,
             Vec::new(),
             None,
+            None,
             gui_event_tx,
         )
         .await
@@ -413,6 +414,7 @@ impl KernelActor {
         disk_image: Option<PathBuf>,
         luks_passphrases: Vec<zeroize::Zeroizing<Vec<u8>>>,
         boot_entry: Option<String>,
+        stage1_fallback: Option<crate::boot_ctl::NativeStage1FallbackCtx>,
         gui_event_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::gui_host::NativeGuiEvent>>,
     ) -> Result<(Self, Arc<SignalControl>, LoadedImage), String> {
         fs::create_dir_all(&state_dir)
@@ -2570,6 +2572,8 @@ impl KernelActor {
                 initramfs_descriptor_sha384: release.initramfs_descriptor_sha384.as_deref(),
                 root_template_sha384: Some(&release.release.root_template),
                 release_seq,
+                release_id: Some(&release.release_id),
+                bundle_dir: Some(&release.bundle_dir),
             };
             let (resolved_stage1, esp_partuuid_opt) = if disk_image.is_some() {
                 let (disk_esp, disk_esp_ro, disk_esp_src, disk_esp_slot, disk_esp_partuuid) =
@@ -2598,6 +2602,7 @@ impl KernelActor {
                     Some(release_binding),
                     Some(&state_dir),
                     boot_entry.as_deref(),
+                    stage1_fallback.as_ref(),
                 )
                 .await?;
                 if resolved.locked_policy.volatile_mode && !resolved.esp_ro {
@@ -2622,6 +2627,7 @@ impl KernelActor {
                     Some(release_binding),
                     Some(&state_dir),
                     boot_entry.as_deref(),
+                    stage1_fallback.as_ref(),
                 )
                 .await?;
                 (resolved, None)
@@ -2631,6 +2637,7 @@ impl KernelActor {
                 esp_ro,
                 esp_source,
                 active: active_entry,
+                dispatched_kernel: _dispatched_kernel,
                 cmdline: effective_cmdline,
                 locked_policy,
                 verified_sidecars,
