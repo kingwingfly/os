@@ -338,6 +338,7 @@ fn loopback_config(ports: &[u16], quota: NetQuota) -> NativeNetdConfig {
         }),
         loopback_test_allowlist: allowlist,
         tls_config: None,
+        cluster_dns: None,
     }
 }
 
@@ -777,6 +778,7 @@ async fn nt_tls_mode_on_os_strict_gateway_echo_and_half_close() {
                     }),
                     loopback_test_allowlist: allowlist,
                     tls_config: Some(tls_cfg),
+                    cluster_dns: None,
                 }
             };
 
@@ -1987,6 +1989,194 @@ async fn p01_reexec_and_authenticated_login_preserve_native_net_policy() {
             assert!(
                 matches!(resp2, HostNetResp::Opened { .. }),
                 "expected Opened after set_authenticated_cred, got {resp2:?}"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn nt_cluster_dns_resolves_clusterip_headless_and_srv_within_tenant() {
+    use os_cluster_state::discovery::{
+        ServiceDiscovery, ServicePort, ServiceProtocol, ServiceSpec, ServiceType,
+    };
+    use os_cluster_state::memory::MemoryClusterStore;
+    use os_cluster_state::scheduler::{
+        BindingPhase, BindingStatusReport, NodeRegistrationSpec, ScheduledWorkloadSpec,
+        SchedulerController,
+    };
+    use os_cluster_state::{ClusterGrant, NodeCapacity, ResourceRequests};
+    use os_native::ClusterStateDnsResolver;
+    use std::collections::BTreeMap;
+
+    let store = Arc::new(MemoryClusterStore::new("prod"));
+    let grant = ClusterGrant {
+        tenant: "u1".into(),
+        owner: "ctrl".into(),
+        admin: true,
+        scope: abi::auth_v2::RemoteScope::full(),
+    };
+    let ctrl = SchedulerController::new(Arc::clone(&store), grant.clone());
+    let disc = ServiceDiscovery::new(Arc::clone(&store), grant.clone());
+
+    let (_, node, _) = ctrl
+        .register_node(
+            &NodeRegistrationSpec {
+                node_id: "node-1".into(),
+                host_kind: "os-native".into(),
+                instance_id: "inst-1".into(),
+                capacity: NodeCapacity {
+                    cpu_millicores: 2000,
+                    memory_bytes: 2 * 1024 * 1024 * 1024,
+                    ephemeral_bytes: 1024 * 1024 * 1024,
+                    max_pods: 4,
+                },
+                labels: BTreeMap::new(),
+                capabilities: vec!["wasix".into()],
+                region: Some("us-east-1".into()),
+                zone: Some("us-east-1a".into()),
+                taints: Vec::new(),
+                lease_ttl_secs: 60,
+            },
+            1000,
+        )
+        .await
+        .unwrap();
+    ctrl.submit_workload(
+        &ScheduledWorkloadSpec {
+            tenant: "u1".into(),
+            namespace: "prod".into(),
+            workload_id: "web-0".into(),
+            org_id: None,
+            project_id: None,
+            image_ref: "oci:apps/web@sha256:00".into(),
+            labels: BTreeMap::from([("app".into(), "web".into())]),
+            requests: ResourceRequests {
+                cpu_millicores: 100,
+                memory_bytes: 64 * 1024 * 1024,
+                ephemeral_bytes: 0,
+            },
+            node_selector: BTreeMap::new(),
+            tolerations: Vec::new(),
+            anti_affinity: Vec::new(),
+            topology_spread: Vec::new(),
+            ports: vec![8080],
+            desired_state: "pending".into(),
+            created_at: 1001,
+        },
+        1001,
+    )
+    .await
+    .unwrap();
+    ctrl.reconcile_once(1001).await.unwrap();
+    let b = &ctrl
+        .list_bound_workloads_for_node("node-1", node.node_generation, node.lease_id, 1002)
+        .await
+        .unwrap()[0];
+    ctrl.report_binding_status(
+        &BindingStatusReport {
+            namespace: "prod".into(),
+            workload_id: "web-0".into(),
+            node_id: "node-1".into(),
+            node_generation: node.node_generation,
+            node_lease_id: node.lease_id,
+            schedule_generation: b.schedule_generation,
+            lease_epoch: b.lease_epoch,
+            phase: BindingPhase::Running,
+            ready: true,
+            pod_ip_v4: Some("10.64.9.10".into()),
+            pod_ip_v6: None,
+        },
+        1002,
+    )
+    .await
+    .unwrap();
+
+    let svc = disc
+        .create_service(
+            &ServiceSpec {
+                tenant: "u1".into(),
+                namespace: "prod".into(),
+                name: "web".into(),
+                service_type: ServiceType::ClusterIp,
+                selector: BTreeMap::from([("app".into(), "web".into())]),
+                ports: vec![ServicePort {
+                    name: "http".into(),
+                    protocol: ServiceProtocol::Tcp,
+                    port: 80,
+                    target_port: 8080,
+                }],
+            },
+            1003,
+        )
+        .await
+        .unwrap();
+    disc.reconcile_all_services(1003).await.unwrap();
+
+    let resolver = Arc::new(ClusterStateDnsResolver::new(
+        Arc::clone(&store),
+        grant,
+        Arc::new(|| 1004),
+    ));
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let mut h = Harness::new(NativeNetdConfig {
+                policy: None,
+                loopback_test_allowlist: LoopbackTestAllowlist::new(),
+                tls_config: None,
+                cluster_dns: Some(resolver),
+            })
+            .await;
+
+            async fn do_resolve(h: &mut Harness, host: &str, port: u16) -> HostNetResp {
+                let host_sid = h.connect_host_as(NETD_PID, 0).await;
+                let (_client_end, netd_client_end) = h.make_client_sock_pair();
+                h.send_ctrl(
+                    NETD_PID,
+                    0,
+                    host_sid,
+                    &HostNetReq::Resolve {
+                        host: host.to_string(),
+                        port,
+                    },
+                    Some(netd_client_end),
+                );
+                let mut rx = Vec::new();
+                h.recv_ctrl_resp(NETD_PID, host_sid, &mut rx).await
+            }
+
+            // ClusterIP A/AAAA resolution via netd HostNetReq::Resolve.
+            let resp = do_resolve(&mut h, "web.prod.svc.cluster.local", 80).await;
+            match resp {
+                HostNetResp::Resolved { addrs } => {
+                    assert!(addrs.contains(svc.cluster_ip_v4.as_ref().unwrap()));
+                    assert!(addrs.contains(svc.cluster_ip_v6.as_ref().unwrap()));
+                }
+                other => panic!("expected cluster DNS Resolved, got {other:?}"),
+            }
+
+            // SRV resolution via netd HostNetReq::Resolve.
+            let srv_resp = do_resolve(&mut h, "_http._tcp.web.prod.svc.cluster.local", 0).await;
+            match srv_resp {
+                HostNetResp::Resolved { addrs } => {
+                    assert_eq!(addrs, vec!["web.prod.svc.cluster.local:80"]);
+                }
+                other => panic!("expected cluster SRV Resolved, got {other:?}"),
+            }
+
+            // Non-cluster external domain remains strictly default-denied!
+            let ext_resp = do_resolve(&mut h, "example.com", 443).await;
+            assert!(
+                matches!(
+                    ext_resp,
+                    HostNetResp::Error {
+                        errno: Errno::EACCES,
+                        error: abi::net_ctl::NetErrorKind::PolicyDenied,
+                        ..
+                    }
+                ),
+                "external domain must remain default-denied: {ext_resp:?}"
             );
         })
         .await;

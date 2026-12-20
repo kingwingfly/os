@@ -248,7 +248,12 @@ fn check_node_write_key(grant: &ClusterGrant, key: &str) -> Result<(), ClusterEr
     let Some((_, rel)) = split_tenant_key(key) else {
         return Err(ClusterError::because(Errno::EINVAL, "invalid key"));
     };
-    for protected in ["nodes/", "node-meta/", "overlay/node-endpoints/"] {
+    for protected in [
+        "nodes/",
+        "node-meta/",
+        "overlay/node-endpoints/",
+        "scheduler/nodes/",
+    ] {
         if let Some(rest) = rel.strip_prefix(protected) {
             let target_node = rest.split('/').next().unwrap_or("");
             if target_node != bound_node {
@@ -307,7 +312,12 @@ fn check_node_delete_range(
     let Some(bound_node) = grant.scope.cluster_node_id.as_deref() else {
         return Ok(());
     };
-    for dir in ["nodes", "node-meta", "overlay/node-endpoints"] {
+    for dir in [
+        "nodes",
+        "node-meta",
+        "overlay/node-endpoints",
+        "scheduler/nodes",
+    ] {
         check_node_delete_in_dir(&grant.tenant, bound_node, dir, resolved)?;
     }
     let nets_start = format!("/t/{}/overlay/networks/", grant.tenant);

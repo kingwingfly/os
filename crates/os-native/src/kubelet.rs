@@ -305,6 +305,10 @@ pub struct NativeKubeletRunOptions {
     pub lease_ttl_secs: u64,
     pub labels: BTreeMap<String, String>,
     pub capabilities: Vec<String>,
+    pub capacity: os_cluster_state::NodeCapacity,
+    pub region: Option<String>,
+    pub zone: Option<String>,
+    pub taints: Vec<os_cluster_state::NodeTaint>,
     pub ready_file: Option<PathBuf>,
     pub drain_flag: Option<Arc<AtomicBool>>,
     /// External Trust v3 anchor file used to verify OCI sandbox images and lazy inputs.
@@ -324,6 +328,10 @@ impl NativeKubeletRunOptions {
             lease_ttl_secs: 15,
             labels: BTreeMap::new(),
             capabilities: vec!["wasix".into(), "cowfs".into(), "oci".into()],
+            capacity: os_cluster_state::NodeCapacity::default(),
+            region: None,
+            zone: None,
+            taints: Vec::new(),
             ready_file: None,
             drain_flag: None,
             trust_path: None,
@@ -878,6 +886,10 @@ pub async fn run_native_kubelet_loop(
         instance_id: enroll.instance_id.clone(),
         labels: opts.labels.clone(),
         capabilities: opts.capabilities.clone(),
+        capacity: opts.capacity,
+        region: opts.region.clone(),
+        zone: opts.zone.clone(),
+        taints: opts.taints.clone(),
         lease_ttl_secs: opts.lease_ttl_secs.clamp(5, 300),
     };
 

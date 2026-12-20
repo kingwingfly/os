@@ -5,11 +5,13 @@
 //! transactions, persistent prefix watches, lease expiration, and MVCC compaction); no etcd or
 //! Kubernetes wire protocol compatibility is claimed.
 pub mod authz;
+pub mod discovery;
 pub mod fencing;
 pub mod http_url;
 pub mod memory;
 pub mod range;
 pub mod records;
+pub mod scheduler;
 pub mod schema;
 pub mod wire;
 
@@ -92,4 +94,46 @@ pub trait ClusterStore {
         limit: u32,
         now_secs: u64,
     ) -> BoxFuture<'a, Result<WatchBatch, ClusterError>>;
+}
+
+impl<T: ClusterStore + ?Sized> ClusterStore for &T {
+    fn rpc<'a>(
+        &'a self,
+        grant: &'a ClusterGrant,
+        call: ClusterCall,
+        now_secs: u64,
+    ) -> BoxFuture<'a, Result<ClusterReply, ClusterError>> {
+        (**self).rpc(grant, call, now_secs)
+    }
+
+    fn poll_watch<'a>(
+        &'a self,
+        grant: &'a ClusterGrant,
+        cursor: &'a mut WatchCursor,
+        limit: u32,
+        now_secs: u64,
+    ) -> BoxFuture<'a, Result<WatchBatch, ClusterError>> {
+        (**self).poll_watch(grant, cursor, limit, now_secs)
+    }
+}
+
+impl<T: ClusterStore + ?Sized> ClusterStore for std::sync::Arc<T> {
+    fn rpc<'a>(
+        &'a self,
+        grant: &'a ClusterGrant,
+        call: ClusterCall,
+        now_secs: u64,
+    ) -> BoxFuture<'a, Result<ClusterReply, ClusterError>> {
+        (**self).rpc(grant, call, now_secs)
+    }
+
+    fn poll_watch<'a>(
+        &'a self,
+        grant: &'a ClusterGrant,
+        cursor: &'a mut WatchCursor,
+        limit: u32,
+        now_secs: u64,
+    ) -> BoxFuture<'a, Result<WatchBatch, ClusterError>> {
+        (**self).poll_watch(grant, cursor, limit, now_secs)
+    }
 }

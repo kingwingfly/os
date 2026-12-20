@@ -6,6 +6,200 @@ use abi::auth_v2::valid_cluster_record_id;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Allocatable scheduling capacity declared by a cluster node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeCapacity {
+    #[serde(default)]
+    pub cpu_millicores: u64,
+    #[serde(default)]
+    pub memory_bytes: u64,
+    #[serde(default)]
+    pub ephemeral_bytes: u64,
+    #[serde(default)]
+    pub max_pods: u32,
+}
+
+impl NodeCapacity {
+    pub const fn is_zero(&self) -> bool {
+        self.cpu_millicores == 0
+            && self.memory_bytes == 0
+            && self.ephemeral_bytes == 0
+            && self.max_pods == 0
+    }
+
+    pub fn validate(&self) -> Result<(), ClusterError> {
+        if self.is_zero() {
+            return Ok(());
+        }
+        if self.cpu_millicores == 0 || self.memory_bytes == 0 || self.max_pods == 0 {
+            return Err(ClusterError::because(
+                Errno::EINVAL,
+                "non-zero node capacity must declare cpu_millicores, memory_bytes, and max_pods",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Scheduling taint enforcement mode on a node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaintEffect {
+    NoSchedule,
+    PreferNoSchedule,
+    NoExecute,
+}
+
+/// Taint applied to a node restricting which workloads may schedule or remain bound.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeTaint {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub effect: TaintEffect,
+}
+
+impl NodeTaint {
+    pub fn validate(&self) -> Result<(), ClusterError> {
+        if self.key.is_empty()
+            || self.key.len() > 128
+            || self.value.as_ref().is_some_and(|v| v.len() > 128)
+        {
+            return Err(ClusterError::because(Errno::EINVAL, "invalid node taint"));
+        }
+        Ok(())
+    }
+}
+
+/// Toleration matching operator for node taints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TolerationOperator {
+    #[default]
+    Equal,
+    Exists,
+}
+
+/// Workload toleration allowing placement/execution on a tainted node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Toleration {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub operator: TolerationOperator,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<TaintEffect>,
+}
+
+impl Toleration {
+    pub fn validate(&self) -> Result<(), ClusterError> {
+        if self.key.len() > 128 || self.value.as_ref().is_some_and(|v| v.len() > 128) {
+            return Err(ClusterError::because(Errno::EINVAL, "invalid toleration"));
+        }
+        if self.operator == TolerationOperator::Equal && self.key.is_empty() {
+            return Err(ClusterError::because(
+                Errno::EINVAL,
+                "equal toleration requires a non-empty key",
+            ));
+        }
+        if self.operator == TolerationOperator::Exists && self.value.is_some() {
+            return Err(ClusterError::because(
+                Errno::EINVAL,
+                "exists toleration must not specify a value",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn matches(&self, taint: &NodeTaint) -> bool {
+        if let Some(eff) = self.effect
+            && eff != taint.effect
+        {
+            return false;
+        }
+        match self.operator {
+            TolerationOperator::Exists => self.key.is_empty() || self.key == taint.key,
+            TolerationOperator::Equal => self.key == taint.key && self.value == taint.value,
+        }
+    }
+}
+
+/// Per-workload resource reservation checked against node allocatable capacity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceRequests {
+    #[serde(default)]
+    pub cpu_millicores: u64,
+    #[serde(default)]
+    pub memory_bytes: u64,
+    #[serde(default)]
+    pub ephemeral_bytes: u64,
+}
+
+impl ResourceRequests {
+    pub fn validate(&self) -> Result<(), ClusterError> {
+        if self.cpu_millicores == 0 && self.memory_bytes == 0 && self.ephemeral_bytes == 0 {
+            return Ok(());
+        }
+        Ok(())
+    }
+}
+
+/// Hard pod anti-affinity rule preventing co-location within the same topology domain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PodAntiAffinity {
+    pub topology_key: String,
+    pub label_selector: BTreeMap<String, String>,
+}
+
+impl PodAntiAffinity {
+    pub fn validate(&self) -> Result<(), ClusterError> {
+        if self.topology_key.is_empty()
+            || self.topology_key.len() > 128
+            || self.label_selector.is_empty()
+            || self.label_selector.len() > 32
+        {
+            return Err(ClusterError::because(
+                Errno::EINVAL,
+                "invalid pod anti-affinity constraint",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Hard topology spread constraint bounding skew across topology domains (zones/regions/nodes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopologySpreadConstraint {
+    pub topology_key: String,
+    pub max_skew: u32,
+    pub label_selector: BTreeMap<String, String>,
+}
+
+impl TopologySpreadConstraint {
+    pub fn validate(&self) -> Result<(), ClusterError> {
+        if self.topology_key.is_empty()
+            || self.topology_key.len() > 128
+            || self.max_skew == 0
+            || self.label_selector.is_empty()
+            || self.label_selector.len() > 32
+        {
+            return Err(ClusterError::because(
+                Errno::EINVAL,
+                "invalid topology spread constraint",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Durable node metadata stored at `/t/<tenant>/node-meta/<node_id>` (not lease-bound).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +210,14 @@ pub struct NodeMetaRecord {
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "NodeCapacity::is_zero")]
+    pub capacity: NodeCapacity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taints: Vec<NodeTaint>,
     pub enrolled_at: u64,
 }
 
@@ -26,11 +228,24 @@ impl NodeMetaRecord {
                 self.host_kind.as_str(),
                 "browser" | "os-native" | "container"
             )
+            || self.taints.len() > 32
+            || self
+                .region
+                .as_ref()
+                .is_some_and(|r| !valid_cluster_record_id(r))
+            || self
+                .zone
+                .as_ref()
+                .is_some_and(|z| !valid_cluster_record_id(z))
         {
             return Err(ClusterError::because(
                 Errno::EINVAL,
                 "invalid node metadata record",
             ));
+        }
+        self.capacity.validate()?;
+        for taint in &self.taints {
+            taint.validate()?;
         }
         Ok(())
     }
@@ -213,6 +428,10 @@ mod tests {
             host_kind: "os-native".into(),
             labels: BTreeMap::from([("arch".into(), "wasm32".into())]),
             capabilities: vec!["wasix".into()],
+            capacity: NodeCapacity::default(),
+            region: None,
+            zone: None,
+            taints: Vec::new(),
             enrolled_at: 100,
         };
         meta.validate().unwrap();

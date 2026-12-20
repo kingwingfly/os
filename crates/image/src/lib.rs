@@ -122,6 +122,8 @@ pub const SIGNING_DOMAIN_CATALOG_DDI_V4: &str = "os.catalog.ddi.v4";
 pub const SIGNING_DOMAIN_DELEGATION_V4: &str = "os.delegation.v4";
 /// Dual-signature signing context (`ctx = domain.as_bytes()`) for package repository indexes (`os.pkg.index.v1`).
 pub const SIGNING_DOMAIN_PKG_INDEX: &str = "os.pkg.index.v1";
+/// v4 dual-signature signing context (`ctx = domain.as_bytes()`) for multi-region snapshot replication & failover manifests.
+pub const SIGNING_DOMAIN_SNAPSHOT_REPLICATION_V4: &str = "os.snapshot.replication.v4";
 
 /// Returns `true` for any pure-PQC dual-signature domain.
 pub fn is_v4_signing_domain(domain: &str) -> bool {
@@ -134,6 +136,7 @@ pub fn is_v4_signing_domain(domain: &str) -> bool {
             | SIGNING_DOMAIN_CATALOG_DDI_V4
             | SIGNING_DOMAIN_DELEGATION_V4
             | SIGNING_DOMAIN_PKG_INDEX
+            | SIGNING_DOMAIN_SNAPSHOT_REPLICATION_V4
     )
 }
 

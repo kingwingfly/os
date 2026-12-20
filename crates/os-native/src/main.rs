@@ -377,6 +377,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         policy: net_policy,
         loopback_test_allowlist: loopback_allowlist,
         tls_config: tls_config.clone(),
+        cluster_dns: None,
     };
     let resolved_overlay_token = if overlay_token.is_some() || overlay_token_file.is_some() {
         Some(read_token_arg(overlay_token, overlay_token_file)?)

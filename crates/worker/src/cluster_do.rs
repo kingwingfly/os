@@ -5,7 +5,8 @@
 //! All `u64` columns are read via `CAST(col AS TEXT)` + `db::exact_u64` for JS float53 safety.
 use crate::auth;
 use crate::cluster_gateway::{
-    self, ClusterDoRpc, ClusterIssueTicket, SessionCheck, VerifiedClusterCred,
+    self, ClusterControlAction, ClusterDoControl, ClusterDoRpc, ClusterIssueTicket, SessionCheck,
+    VerifiedClusterCred,
 };
 use crate::db::{self, Db, int, text};
 use abi::Errno;
@@ -1393,6 +1394,7 @@ impl DurableObject for ClusterState {
         let path = req.path();
         match (req.method(), path.as_str()) {
             (Method::Post, "/internal/rpc") => self.handle_rpc(&mut req).await,
+            (Method::Post, "/internal/control") => self.handle_control(&mut req).await,
             (Method::Post, "/internal/watch-ticket") => self.handle_issue_ticket(&mut req).await,
             (Method::Post, "/internal/revalidate-watches") => {
                 self.handle_revalidate_watches(&mut req).await
@@ -1699,6 +1701,118 @@ impl ClusterState {
                     self.notify_watchers().await;
                 }
                 Response::from_json(&reply)
+            }
+            Err(err) => cluster_gateway::error_response(&err, false),
+        }
+    }
+
+    async fn handle_control(&self, req: &mut Request) -> Result<Response> {
+        let cmd: ClusterDoControl = match serde_json::from_str(&req.text().await?) {
+            Ok(c) => c,
+            Err(_) => {
+                return cluster_gateway::error_response(&ClusterError::new(Errno::EINVAL), false);
+            }
+        };
+        if cmd
+            .enrolled_cluster
+            .as_ref()
+            .is_some_and(|c| c != &cmd.cluster)
+        {
+            return cluster_gateway::error_response(&ClusterError::new(Errno::EACCES), false);
+        }
+        if let Err(err) = self.verify_do_identity(&cmd.cluster) {
+            return cluster_gateway::error_response(&err, false);
+        }
+        if let Err((err, schema_mismatch)) = self.ensure_ready(Some(&cmd.cluster)) {
+            return cluster_gateway::error_response(&err, schema_mismatch);
+        }
+        let now = auth::now();
+        let store = StateClusterStore {
+            state: &self.state,
+            notify: Cell::new(false),
+            touch_alarm: Cell::new(false),
+        };
+        let reply_json: CResult<serde_json::Value> = match cmd.action {
+            ClusterControlAction::ReconcileScheduler {
+                heartbeat_timeout_secs,
+            } => {
+                let mut ctrl =
+                    os_cluster_state::scheduler::SchedulerController::new(&store, cmd.grant);
+                if let Some(secs) = heartbeat_timeout_secs {
+                    ctrl = ctrl.with_heartbeat_timeout_secs(secs);
+                }
+                ctrl.reconcile_once(now)
+                    .await
+                    .and_then(|r| serde_json::to_value(r).map_err(|_| ClusterError::new(Errno::EIO)))
+            }
+            ClusterControlAction::SubmitWorkload { spec } => {
+                let ctrl =
+                    os_cluster_state::scheduler::SchedulerController::new(&store, cmd.grant);
+                ctrl.submit_workload(&spec, now)
+                    .await
+                    .map(|revision| serde_json::json!({ "revision": revision }))
+            }
+            ClusterControlAction::HeartbeatNode {
+                node_id,
+                lease_id,
+                status,
+                taints,
+            } => {
+                let ctrl =
+                    os_cluster_state::scheduler::SchedulerController::new(&store, cmd.grant);
+                ctrl.heartbeat_node(&node_id, lease_id, status.as_deref(), taints, now)
+                    .await
+                    .and_then(|(node, revision)| {
+                        serde_json::to_value(serde_json::json!({
+                            "node": node,
+                            "revision": revision,
+                        }))
+                        .map_err(|_| ClusterError::new(Errno::EIO))
+                    })
+            }
+            ClusterControlAction::ReportBindingStatus { report } => {
+                let ctrl =
+                    os_cluster_state::scheduler::SchedulerController::new(&store, cmd.grant);
+                ctrl.report_binding_status(&report, now)
+                    .await
+                    .and_then(|b| serde_json::to_value(b).map_err(|_| ClusterError::new(Errno::EIO)))
+            }
+            ClusterControlAction::CreateService { spec } => {
+                let disc =
+                    os_cluster_state::discovery::ServiceDiscovery::new(&store, cmd.grant);
+                disc.create_service(&spec, now)
+                    .await
+                    .and_then(|s| serde_json::to_value(s).map_err(|_| ClusterError::new(Errno::EIO)))
+            }
+            ClusterControlAction::ReconcileServices {
+                heartbeat_timeout_secs,
+            } => {
+                let mut disc =
+                    os_cluster_state::discovery::ServiceDiscovery::new(&store, cmd.grant);
+                if let Some(secs) = heartbeat_timeout_secs {
+                    disc = disc.with_heartbeat_timeout_secs(secs);
+                }
+                disc.reconcile_all_services(now)
+                    .await
+                    .and_then(|s| serde_json::to_value(s).map_err(|_| ClusterError::new(Errno::EIO)))
+            }
+            ClusterControlAction::ResolveServiceDns { qname, qtype } => {
+                let disc =
+                    os_cluster_state::discovery::ServiceDiscovery::new(&store, cmd.grant);
+                disc.resolve_dns(&qname, qtype, now)
+                    .await
+                    .and_then(|a| serde_json::to_value(a).map_err(|_| ClusterError::new(Errno::EIO)))
+            }
+        };
+        match reply_json {
+            Ok(val) => {
+                if store.touch_alarm.get() {
+                    let _ = self.reschedule_alarm().await;
+                }
+                if store.notify.get() {
+                    self.notify_watchers().await;
+                }
+                Response::from_json(&val)
             }
             Err(err) => cluster_gateway::error_response(&err, false),
         }
@@ -2512,6 +2626,48 @@ impl ClusterState {
                 }
             }
         }
+    }
+}
+
+struct StateClusterStore<'a> {
+    state: &'a State,
+    notify: Cell<bool>,
+    touch_alarm: Cell<bool>,
+}
+
+impl os_cluster_state::ClusterStore for StateClusterStore<'_> {
+    fn rpc<'a>(
+        &'a self,
+        grant: &'a ClusterGrant,
+        call: ClusterCall,
+        now_secs: u64,
+    ) -> os_cluster_state::BoxFuture<'a, std::result::Result<ClusterReply, ClusterError>> {
+        let g = grant.clone();
+        let res = tx(self.state, move |db| dispatch_rpc_tx(db, &g, call, now_secs)).map(
+            |(reply, notify, touch_alarm)| {
+                if notify {
+                    self.notify.set(true);
+                }
+                if touch_alarm {
+                    self.touch_alarm.set(true);
+                }
+                reply
+            },
+        );
+        Box::pin(async move { res })
+    }
+
+    fn poll_watch<'a>(
+        &'a self,
+        _grant: &'a ClusterGrant,
+        _cursor: &'a mut os_cluster_state::WatchCursor,
+        _limit: u32,
+        _now_secs: u64,
+    ) -> os_cluster_state::BoxFuture<
+        'a,
+        std::result::Result<os_cluster_state::WatchBatch, ClusterError>,
+    > {
+        Box::pin(async { Err(ClusterError::new(Errno::EOPNOTSUPP)) })
     }
 }
 

@@ -9,10 +9,13 @@ use os_cluster_state::fencing::{
     build_register_node_txn, classify_fenced_publish_result, decode_record, encode_record,
     node_key, node_meta_key, outbox_key, result_key, workload_canceled_key,
 };
+use os_cluster_state::scheduler::{
+    BindingPhase, BindingStatusReport, SchedulerController, WorkloadBinding,
+};
 use os_cluster_state::{
     AttemptRecord, CLUSTER_LEASE_MAX_TTL_SECS, CLUSTER_LEASE_MIN_TTL_SECS, ClusterCall,
-    ClusterError, ClusterReply, Compare, CompareOp, CompareTarget, NodeMetaRecord, NodeRecord,
-    OutboxRecord, RangeEnd, ResultRecord, TxnOp, TxnOpReply, WorkloadRecord,
+    ClusterError, ClusterReply, Compare, CompareOp, CompareTarget, NodeCapacity, NodeMetaRecord,
+    NodeRecord, NodeTaint, OutboxRecord, RangeEnd, ResultRecord, TxnOp, TxnOpReply, WorkloadRecord,
 };
 use os_cluster_state::{BoxFuture, ClusterGrant, ClusterStore};
 use serde::{Deserialize, Serialize};
@@ -32,6 +35,14 @@ pub struct KubeletConfig {
     pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub capacity: NodeCapacity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taints: Vec<NodeTaint>,
     pub lease_ttl_secs: u64,
 }
 
@@ -245,6 +256,10 @@ impl<S: ClusterStore> KubeletEngine<S> {
             host_kind: config.host_kind.clone(),
             labels: config.labels.clone(),
             capabilities: config.capabilities.clone(),
+            capacity: config.capacity,
+            region: config.region.clone(),
+            zone: config.zone.clone(),
+            taints: config.taints.clone(),
             enrolled_at: 0,
         };
         meta.validate()?;
@@ -389,6 +404,10 @@ impl<S: ClusterStore> KubeletEngine<S> {
             host_kind: self.config.host_kind.clone(),
             labels,
             capabilities: self.config.capabilities.clone(),
+            capacity: self.config.capacity,
+            region: self.config.region.clone(),
+            zone: self.config.zone.clone(),
+            taints: self.config.taints.clone(),
             enrolled_at: prev_meta.map_or(now_secs, |m| m.enrolled_at.max(1)),
         };
         let status = if self.draining { "draining" } else { "ready" }.to_string();
@@ -539,6 +558,84 @@ impl<S: ClusterStore> KubeletEngine<S> {
                 .await;
         }
         Ok(())
+    }
+
+    /// List scheduler-assigned active [`WorkloadBinding`]s targeting this node's exact fenced
+    /// `(node_id, node_generation, lease_id)`. Returns empty when self-fenced or unregistered.
+    pub async fn list_assigned_bindings(
+        &self,
+        now_secs: u64,
+        now_mono_ms: u64,
+    ) -> Result<Vec<WorkloadBinding>, ClusterError>
+    where
+        S: Clone,
+    {
+        if self.is_self_fenced(now_mono_ms) {
+            return Ok(Vec::new());
+        }
+        let Some(ref lease) = self.lease else {
+            return Ok(Vec::new());
+        };
+        let ctrl = SchedulerController::new(self.store.clone(), self.grant.clone());
+        ctrl.list_bound_workloads_for_node(
+            &self.config.node_id,
+            lease.node_generation,
+            lease.lease_id,
+            now_secs,
+        )
+        .await
+    }
+
+    /// Report a fenced pod lifecycle transition (`Running`, `Ready`, `Succeeded`, `Failed`) for a
+    /// scheduler-assigned binding. Fails closed with `ESTALE` when locally self-fenced or when
+    /// superseded by a newer `(schedule_generation, lease_epoch)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn report_assigned_binding_status(
+        &self,
+        namespace: &str,
+        workload_id: &str,
+        schedule_generation: u64,
+        lease_epoch: u64,
+        phase: BindingPhase,
+        ready: bool,
+        pod_ip_v4: Option<String>,
+        pod_ip_v6: Option<String>,
+        now_secs: u64,
+        now_mono_ms: u64,
+    ) -> Result<WorkloadBinding, ClusterError>
+    where
+        S: Clone,
+    {
+        if self.is_self_fenced(now_mono_ms) {
+            return Err(ClusterError::because(
+                Errno::ESTALE,
+                "kubelet node is locally self-fenced",
+            ));
+        }
+        let Some(ref lease) = self.lease else {
+            return Err(ClusterError::because(
+                Errno::ESTALE,
+                "kubelet node has no active lease",
+            ));
+        };
+        let ctrl = SchedulerController::new(self.store.clone(), self.grant.clone());
+        ctrl.report_binding_status(
+            &BindingStatusReport {
+                namespace: namespace.to_string(),
+                workload_id: workload_id.to_string(),
+                node_id: self.config.node_id.clone(),
+                node_generation: lease.node_generation,
+                node_lease_id: lease.lease_id,
+                schedule_generation,
+                lease_epoch,
+                phase,
+                ready,
+                pod_ip_v4,
+                pod_ip_v6,
+            },
+            now_secs,
+        )
+        .await
     }
 
     /// Claim one eligible pending or orphaned-running workload, run it via `runner`, stage output

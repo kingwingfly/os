@@ -6,9 +6,11 @@
 //! - `GET  /api/cluster/watch`        — Hibernatable WebSocket watch stream (`?ticket=` or ServiceAuth headers)
 use crate::resources::{self, IoRequest};
 use abi::Errno;
+use os_cluster_state::discovery::{DnsRecordType, ServiceSpec};
+use os_cluster_state::scheduler::{BindingStatusReport, ScheduledWorkloadSpec};
 use os_cluster_state::{
-    CLUSTER_RPC_BODY_MAX_BYTES, ClusterCall, ClusterError, ClusterRpcRequest, WatchTicketReply,
-    WatchTicketRequest, default_cluster_name, valid_cluster_name,
+    CLUSTER_RPC_BODY_MAX_BYTES, ClusterCall, ClusterError, ClusterRpcRequest, NodeTaint,
+    WatchTicketReply, WatchTicketRequest, default_cluster_name, valid_cluster_name,
 };
 use futures_util::StreamExt;
 use os_cluster_state::ClusterGrant;
@@ -49,6 +51,58 @@ pub(crate) struct ClusterDoRpc {
     pub enrolled_cluster: Option<String>,
     pub cluster: String,
     pub call: ClusterCall,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ClusterControlAction {
+    ReconcileScheduler {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heartbeat_timeout_secs: Option<u64>,
+    },
+    SubmitWorkload {
+        spec: ScheduledWorkloadSpec,
+    },
+    HeartbeatNode {
+        node_id: String,
+        lease_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        taints: Option<Vec<NodeTaint>>,
+    },
+    ReportBindingStatus {
+        report: BindingStatusReport,
+    },
+    CreateService {
+        spec: ServiceSpec,
+    },
+    ReconcileServices {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heartbeat_timeout_secs: Option<u64>,
+    },
+    ResolveServiceDns {
+        qname: String,
+        #[serde(default)]
+        qtype: DnsRecordType,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClusterControlRequest {
+    #[serde(default = "default_cluster_name")]
+    pub cluster: String,
+    #[serde(flatten)]
+    pub action: ClusterControlAction,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ClusterDoControl {
+    pub grant: ClusterGrant,
+    pub enrolled_cluster: Option<String>,
+    pub cluster: String,
+    pub action: ClusterControlAction,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -329,6 +383,19 @@ pub async fn gateway(mut req: Request, env: &Env) -> Result<Response> {
             Ok(resp) => with_security_headers(resp),
             Err(err) => error_response(&err, false),
         },
+        (
+            Method::Post,
+            "/api/cluster/scheduler/reconcile"
+            | "/api/cluster/scheduler/workloads"
+            | "/api/cluster/nodes/heartbeat"
+            | "/api/cluster/bindings/status"
+            | "/api/cluster/services"
+            | "/api/cluster/services/reconcile"
+            | "/api/cluster/services/resolve",
+        ) => match handle_control(&mut req, &url, &path, env).await {
+            Ok(resp) => with_security_headers(resp),
+            Err(err) => error_response(&err, false),
+        },
         (Method::Post, "/api/cluster/watch-ticket") => {
             match handle_watch_ticket(&mut req, &url, env).await {
                 Ok(resp) => with_security_headers(resp),
@@ -345,7 +412,19 @@ pub async fn gateway(mut req: Request, env: &Env) -> Result<Response> {
             }
             Err(err) => error_response(&err, false),
         },
-        (_, "/api/cluster/rpc" | "/api/cluster/watch-ticket" | "/api/cluster/watch") => {
+        (
+            _,
+            "/api/cluster/rpc"
+            | "/api/cluster/watch-ticket"
+            | "/api/cluster/watch"
+            | "/api/cluster/scheduler/reconcile"
+            | "/api/cluster/scheduler/workloads"
+            | "/api/cluster/nodes/heartbeat"
+            | "/api/cluster/bindings/status"
+            | "/api/cluster/services"
+            | "/api/cluster/services/reconcile"
+            | "/api/cluster/services/resolve",
+        ) => {
             let err = ClusterError::because(Errno::EINVAL, "method not allowed");
             let mut resp = Response::from_json(&err)?.with_status(405);
             resp.headers_mut().set("X-OS-Errno", "EINVAL")?;
@@ -376,6 +455,62 @@ async fn handle_rpc(
     };
     let payload = serde_json::to_string(&cmd).map_err(|_| ClusterError::new(Errno::EINVAL))?;
     call_cluster_do_post(env, &rpc.cluster, "/internal/rpc", payload).await
+}
+
+async fn handle_control(
+    req: &mut Request,
+    url: &Url,
+    path: &str,
+    env: &Env,
+) -> std::result::Result<Response, ClusterError> {
+    check_origin(req, url)?;
+    let verified = verify_cluster(req, env).await?;
+    let body = read_bounded_body(req, CLUSTER_RPC_BODY_MAX_BYTES).await?;
+    let ctrl_req: ClusterControlRequest = serde_json::from_slice(&body)
+        .map_err(|_| ClusterError::because(Errno::EINVAL, "invalid cluster control request"))?;
+    if !valid_cluster_name(&ctrl_req.cluster) {
+        return Err(ClusterError::because(Errno::EINVAL, "invalid cluster name"));
+    }
+    let expected_match = matches!(
+        (path, &ctrl_req.action),
+        (
+            "/api/cluster/scheduler/reconcile",
+            ClusterControlAction::ReconcileScheduler { .. }
+        ) | (
+            "/api/cluster/scheduler/workloads",
+            ClusterControlAction::SubmitWorkload { .. }
+        ) | (
+            "/api/cluster/nodes/heartbeat",
+            ClusterControlAction::HeartbeatNode { .. }
+        ) | (
+            "/api/cluster/bindings/status",
+            ClusterControlAction::ReportBindingStatus { .. }
+        ) | (
+            "/api/cluster/services",
+            ClusterControlAction::CreateService { .. }
+        ) | (
+            "/api/cluster/services/reconcile",
+            ClusterControlAction::ReconcileServices { .. }
+        ) | (
+            "/api/cluster/services/resolve",
+            ClusterControlAction::ResolveServiceDns { .. }
+        )
+    );
+    if !expected_match {
+        return Err(ClusterError::because(
+            Errno::EINVAL,
+            "control action does not match endpoint path",
+        ));
+    }
+    verified.check_cluster(&ctrl_req.cluster)?;
+    let cmd = ClusterDoControl {
+        enrolled_cluster: verified.enrolled_cluster,
+        grant: verified.grant,
+        cluster: ctrl_req.cluster.clone(),
+        action: ctrl_req.action,
+    };
+    let payload = serde_json::to_string(&cmd).map_err(|_| ClusterError::new(Errno::EINVAL))?;
+    call_cluster_do_post(env, &ctrl_req.cluster, "/internal/control", payload).await
 }
 
 async fn handle_watch_ticket(

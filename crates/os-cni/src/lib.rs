@@ -18,7 +18,12 @@ use crate::spec::{
     CniError, CniInterface, CniIpConfig, CniNetConfig, CniResult, CniRoute, CniVersionResult,
     DriverMode, attachment_lock, load_attachment, remove_attachment,
 };
+use os_cluster_state::discovery::{
+    CLUSTER_DNS_DOMAIN, CLUSTER_SVC_SUFFIX, ClusterDnsAnswer, DnsRecordType, ServiceDiscovery,
+    ServiceEndpoint, ServiceRecord,
+};
 use os_cluster_state::{ClusterGrant, ClusterStore};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 pub struct OsCniPlugin<C: ClusterStore> {
@@ -43,6 +48,31 @@ impl<C: ClusterStore> OsCniPlugin<C> {
 
     fn now_secs(&self) -> u64 {
         (self.clock)()
+    }
+
+    /// Resolve a tenant-scoped `*.svc.cluster.local` DNS query (`A`, `AAAA`, `SRV`, or `Any`).
+    pub async fn resolve_service_dns(
+        &self,
+        qname: &str,
+        qtype: DnsRecordType,
+    ) -> Result<ClusterDnsAnswer, CniError> {
+        let discovery = ServiceDiscovery::new(Arc::clone(&self.store), self.grant.clone());
+        discovery
+            .resolve_dns(qname, qtype, self.now_secs())
+            .await
+            .map_err(|e| CniError::new(CNI_ERR_INTERNAL, "cluster DNS resolution failed", e.to_string()))
+    }
+
+    /// Look up the backing [`ServiceRecord`] and Ready [`ServiceEndpoint`]s for a tenant ClusterIP VIP.
+    pub async fn lookup_service_vip(
+        &self,
+        vip: IpAddr,
+    ) -> Result<Option<(ServiceRecord, Vec<ServiceEndpoint>)>, CniError> {
+        let discovery = ServiceDiscovery::new(Arc::clone(&self.store), self.grant.clone());
+        discovery
+            .lookup_vip_endpoints(vip, self.now_secs())
+            .await
+            .map_err(|e| CniError::new(CNI_ERR_INTERNAL, "cluster VIP lookup failed", e.to_string()))
     }
 
     fn driver_for(mode: DriverMode) -> Box<dyn NetnsDriver> {
@@ -184,7 +214,15 @@ impl<C: ClusterStore> OsCniPlugin<C> {
                         dst: alloc.cidr.to_string(),
                         gw: Some(alloc.gateway.to_string()),
                     }],
-                    dns: cfg.dns.clone().unwrap_or_else(CniDns::default),
+                    dns: cfg.dns.clone().unwrap_or_else(|| CniDns {
+                        nameservers: Vec::new(),
+                        domain: Some(CLUSTER_DNS_DOMAIN.to_string()),
+                        search: vec![
+                            CLUSTER_SVC_SUFFIX.to_string(),
+                            CLUSTER_DNS_DOMAIN.to_string(),
+                        ],
+                        options: Vec::new(),
+                    }),
                 };
                 let out = serde_json::to_string(&result).map_err(|e| {
                     CniError::new(CNI_ERR_INTERNAL, "encode CNI ADD result", e.to_string())
